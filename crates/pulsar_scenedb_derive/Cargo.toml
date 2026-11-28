@@ -11,4 +11,9 @@ proc-macro = true
 syn = { workspace = true, features = ["full", "extra-traits"] }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
-pulsar_reflection_codegen = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "25c37a3f54cda2bed8b4a15402b288305d5ba2ca" }
+pulsar_reflection_codegen = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "25c37a3f54cda2bed8b4a15402b288305d5ba2ca", optional = true }
+
+[features]
+default = ["reflection"]
+# `#[component_methods]`, which generates reflection registrations.
+reflection = ["dep:pulsar_reflection_codegen"]

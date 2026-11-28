@@ -1,0 +1,1290 @@
+//! Asset GPU store (design Rev 2 §3): write-once-at-load geometry residency.
+//! Unlike the per-frame scene SSBOs (`SceneGpuStore`), assets are uploaded
+//! once at load and freed only on unload — no per-frame churn — so a simple
+//! first-fit byte-range suballocator with free-span coalescing is sufficient.
+//! The arena retains no CPU copy of geometry; it is residency-only (the asset
+//! system owns the source blobs for any future re-upload).
+
+#[allow(unused_imports)]
+pub use pulsar_scenedb::gpu::assets::*;
+#[allow(unused_imports)]
+use crate::imps::*;
+use super::freelist::RangeList;
+use std::sync::Arc;
+use super::{BufferAccess, BufferKey, BufferRegistrationError, EngineGpuContext, GpuBufferRegistry, MirrorMode};
+
+
+
+
+
+
+
+
+
+
+
+// `RangeList` (first-fit byte-range suballocator, design Rev 2 §3) now
+// lives in `super::freelist` -- shared with `super::var_len_pool`'s
+// growable variable-length `#[gpu]` field pool, which reuses this exact,
+// already-proven algorithm instead of a second implementation. This
+// arena's own usage is unchanged: whole-mesh allocations at load, frees
+// only on asset unload, hard ceiling (`ArenaError::Exhausted`, never grown)
+// -- `RangeList::extend_total` exists for the growable consumer and is
+// never called here.
+
+
+
+pub(crate) trait GeometryArenaGpuAssetsImpl: Sized {
+    #[allow(dead_code, clippy::all)]
+    fn imp_new(ctx: &EngineGpuContext, vertex_bytes: u64, index_bytes: u64) -> Self;
+    #[allow(dead_code, clippy::all)]
+    fn imp_upload_vertices(&mut self, queue: &wgpu::Queue, bytes: &[u8]) -> Result<u32, ArenaError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_upload_indices(&mut self, queue: &wgpu::Queue, bytes: &[u8]) -> Result<u32, ArenaError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_free_vertices(&mut self, offset: u32, len: u32);
+    #[allow(dead_code, clippy::all)]
+    fn imp_free_indices(&mut self, offset: u32, len: u32);
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
+}
+
+impl GeometryArenaGpuAssetsImpl for GeometryArena {
+     fn imp_new(ctx: &EngineGpuContext, vertex_bytes: u64, index_bytes: u64) -> Self {
+        let _vram_owner = super::vram::owner();
+        let vertex = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("geometry-arena-vertex"),
+            size: vertex_bytes,
+            // `VERTEX` (alongside `STORAGE`): the classic vertex-fetch draw
+            // path is still the M3-α default (design Rev 2 §2) — VG/meshlet
+            // raster reads vertices via `STORAGE` instead, but non-VG meshes
+            // bind this buffer as a vertex buffer directly.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let _vram_owner = super::vram::owner();
+        let index = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("geometry-arena-index"),
+            size: index_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::INDEX,
+            mapped_at_creation: false,
+        });
+        Self {
+            vertex,
+            vfree: RangeList::imp_new(vertex_bytes),
+            index,
+            ifree: RangeList::imp_new(index_bytes),
+            upload_count: 0,
+        }
+    }
+
+    /// 4-byte-aligned first-fit alloc + `write_buffer`. Returns the byte
+    /// offset (the design §6.1 `vertex_offset` value). No CPU copy retained.
+     fn imp_upload_vertices(&mut self, queue: &wgpu::Queue, bytes: &[u8]) -> Result<u32, ArenaError> {
+        let offset = self.vfree.imp_alloc(bytes.len() as u64, 4).ok_or(ArenaError::Exhausted)?;
+        debug_assert!(offset <= u32::MAX as u64, "arena offset exceeds the u32 C5 contract");
+        queue.write_buffer(&self.vertex, offset, bytes);
+        self.upload_count += 1;
+        Ok(offset as u32)
+    }
+
+    /// 4-byte-aligned first-fit alloc + `write_buffer`. Returns the byte
+    /// offset (the design §6.1 `index_offset` value). No CPU copy retained.
+     fn imp_upload_indices(&mut self, queue: &wgpu::Queue, bytes: &[u8]) -> Result<u32, ArenaError> {
+        let offset = self.ifree.imp_alloc(bytes.len() as u64, 4).ok_or(ArenaError::Exhausted)?;
+        debug_assert!(offset <= u32::MAX as u64, "arena offset exceeds the u32 C5 contract");
+        queue.write_buffer(&self.index, offset, bytes);
+        self.upload_count += 1;
+        Ok(offset as u32)
+    }
+
+    /// Asset-unload path: return a previous `upload_vertices` range to the
+    /// free list (coalesced with adjacent free spans).
+     fn imp_free_vertices(&mut self, offset: u32, len: u32) {
+        self.vfree.imp_free(offset as u64, len as u64);
+    }
+
+    /// Asset-unload path: return a previous `upload_indices` range to the
+    /// free list (coalesced with adjacent free spans).
+     fn imp_free_indices(&mut self, offset: u32, len: u32) {
+        self.ifree.imp_free(offset as u64, len as u64);
+    }
+
+    /// Issue #41 Tier-2 collapse: register both arenas as *resource* entries
+    /// (not row buffers — a byte-range suballocator has no fixed-stride `T`)
+    /// under [`GEOMETRY_VERTEX_BUFFER_KEY`]/[`GEOMETRY_INDEX_BUFFER_KEY`] in
+    /// `registry`, so a renderer can resolve them the same way it resolves
+    /// any other keyed buffer — `upload_vertices`/`upload_indices`/`free_*`
+    /// stay this type's own API (module doc: "no CPU copy retained,
+    /// residency-only"; the collapse doesn't change the suballocator, only
+    /// makes its buffers reachable by key too).
+    ///
+    /// Both arenas are fixed-size (allocated once in [`Self::new`], never
+    /// reallocated — only their byte RANGES are suballocated/freed, the
+    /// underlying `wgpu::Buffer` identity never changes), so one call here
+    /// right after construction is a complete, permanent registration; no
+    /// further `sync` is ever needed for these two keys.
+     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
+        registry.imp_register_resource(
+            GEOMETRY_VERTEX_BUFFER_KEY,
+            self.vertex.size() as usize,
+            self.vertex.clone(),
+            BufferAccess::ReadOnly,
+        )?;
+        registry.imp_register_resource(
+            GEOMETRY_INDEX_BUFFER_KEY,
+            self.index.size() as usize,
+            self.index.clone(),
+            BufferAccess::ReadOnly,
+        )?;
+        Ok(())
+    }
+
+}
+
+pub(crate) const API_GPU_ASSETS_GEOMETRYARENA: pulsar_scenedb::gpu::assets::GeometryArenaGpuAssetsFns = pulsar_scenedb::gpu::assets::GeometryArenaGpuAssetsFns {
+    new: <GeometryArena as GeometryArenaGpuAssetsImpl>::imp_new,
+    upload_vertices: <GeometryArena as GeometryArenaGpuAssetsImpl>::imp_upload_vertices,
+    upload_indices: <GeometryArena as GeometryArenaGpuAssetsImpl>::imp_upload_indices,
+    free_vertices: <GeometryArena as GeometryArenaGpuAssetsImpl>::imp_free_vertices,
+    free_indices: <GeometryArena as GeometryArenaGpuAssetsImpl>::imp_free_indices,
+    register_key: <GeometryArena as GeometryArenaGpuAssetsImpl>::imp_register_key,
+};
+
+
+ // = 72 bytes (C5/§6.1)
+
+
+
+
+
+
+
+pub(crate) trait MeshRegistryGpuAssetsImpl: Sized {
+    #[allow(dead_code, clippy::all)]
+    fn imp_new(ctx: &EngineGpuContext, max_meshes: u32) -> Self;
+    #[allow(dead_code, clippy::all)]
+    fn imp_register(&mut self, queue: &wgpu::Queue, m: MeshMetadata) -> Result<u32, MeshError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_get(&self, mesh_index: u32) -> &MeshMetadata;
+    #[allow(dead_code, clippy::all)]
+    fn imp_rebuild(&mut self, queue: &wgpu::Queue);
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
+}
+
+impl MeshRegistryGpuAssetsImpl for MeshRegistry {
+     fn imp_new(ctx: &EngineGpuContext, max_meshes: u32) -> Self {
+        let _vram_owner = super::vram::owner();
+        let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh-registry"),
+            size: max_meshes as u64 * 72,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self { buf, entries: Vec::new(), max_meshes, upload_count: 0 }
+    }
+
+    /// C5 XOR rule: exactly one of `{lod_count, cluster_table_offset}` must
+    /// be non-zero (both zero and both non-zero are equally an error). On
+    /// success, uploads ONLY the new 72-byte entry — never a bulk re-upload.
+     fn imp_register(&mut self, queue: &wgpu::Queue, m: MeshMetadata) -> Result<u32, MeshError> {
+        if (m.lod_count != 0) == (m.cluster_table_offset != 0) {
+            return Err(MeshError::XorRule);
+        }
+        if self.entries.len() as u32 >= self.max_meshes {
+            return Err(MeshError::RegistryFull);
+        }
+        let index = self.entries.len() as u32;
+        queue.write_buffer(&self.buf, index as u64 * 72, super::as_bytes(std::slice::from_ref(&m)));
+        self.upload_count += 1;
+        self.entries.push(m);
+        Ok(index)
+    }
+
+     fn imp_get(&self, mesh_index: u32) -> &MeshMetadata {
+        &self.entries[mesh_index as usize]
+    }
+
+    /// Test 14 (C0 companion gate): bulk re-upload every entry from the
+    /// CPU-authoritative `entries` copy — device-loss re-materialization,
+    /// same shape as `SceneGpuStore::rebuild`. No-op on an empty registry
+    /// (`write_buffer` with a zero-length slice is fine, but skip the call).
+    /// Takes `&mut self` (not `&self`) solely so the Test 13 upload counter
+    /// can be incremented — the CPU-authoritative `entries` are read-only
+    /// here, same as before.
+     fn imp_rebuild(&mut self, queue: &wgpu::Queue) {
+        if self.entries.is_empty() {
+            return;
+        }
+        queue.write_buffer(&self.buf, 0, super::as_bytes(&self.entries));
+        self.upload_count += 1;
+    }
+
+    /// Issue #41 Tier-2 collapse: register this registry's buffer as a row
+    /// buffer of [`MeshMetadata`] under [`MESH_METADATA_BUFFER_KEY`] in
+    /// `registry`, reachable by key alongside the store's own `#[gpu]`
+    /// columns — `register`/`get`/`entries`/`rebuild` stay this type's own
+    /// CPU-side API (issue #41: "Their CPU-side APIs... stay, but they go
+    /// through the same transport"). `MirrorMode::Once` reflects this
+    /// registry's real write pattern: entries are appended at load and never
+    /// mutated in place. Fixed-capacity, allocated once in [`Self::new`] and
+    /// never reallocated — one call here is a complete, permanent
+    /// registration.
+     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
+        registry.register_row::<MeshMetadata>(
+            MESH_METADATA_BUFFER_KEY,
+            self.buf.clone(),
+            BufferAccess::ReadOnly,
+            MirrorMode::Once,
+        )
+    }
+
+}
+
+pub(crate) const API_GPU_ASSETS_MESHREGISTRY: pulsar_scenedb::gpu::assets::MeshRegistryGpuAssetsFns = pulsar_scenedb::gpu::assets::MeshRegistryGpuAssetsFns {
+    new: <MeshRegistry as MeshRegistryGpuAssetsImpl>::imp_new,
+    register: <MeshRegistry as MeshRegistryGpuAssetsImpl>::imp_register,
+    get: <MeshRegistry as MeshRegistryGpuAssetsImpl>::imp_get,
+    rebuild: <MeshRegistry as MeshRegistryGpuAssetsImpl>::imp_rebuild,
+    register_key: <MeshRegistry as MeshRegistryGpuAssetsImpl>::imp_register_key,
+};
+
+
+ // = 48 bytes (C5)
+
+
+
+
+
+
+
+pub(crate) trait ClusterBufferGpuAssetsImpl: Sized {
+    #[allow(dead_code, clippy::all)]
+    fn imp_new(ctx: &EngineGpuContext, max_nodes: u32) -> Self;
+    #[allow(dead_code, clippy::all)]
+    fn imp_append(&mut self, queue: &wgpu::Queue, nodes: &[ClusterNode]) -> Result<u32, ClusterError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_get(&self, node_index: u32) -> &ClusterNode;
+    #[allow(dead_code, clippy::all)]
+    fn imp_rebuild(&mut self, queue: &wgpu::Queue);
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
+}
+
+impl ClusterBufferGpuAssetsImpl for ClusterBuffer {
+    /// `max_nodes` includes the reserved sentinel node at index 0 (see
+    /// below) — a buffer meant to hold N real appended nodes must be sized
+    /// `max_nodes = N + 1`.
+     fn imp_new(ctx: &EngineGpuContext, max_nodes: u32) -> Self {
+        let _vram_owner = super::vram::owner();
+        let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cluster-buffer"),
+            size: max_nodes as u64 * 48,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        // Node 0 is reserved: `cluster_table_offset == 0` means "no table"
+        // under the C5 XOR rule (enforced in `MeshRegistry::register`), so a
+        // real virtualized-geometry mesh's cluster table can never validly
+        // start at offset 0 — without this sentinel the FIRST VG mesh ever
+        // registered would produce an unrepresentable (and thus rejected)
+        // table. Seed an all-zero sentinel node directly into `nodes`/`buf`
+        // (bypassing `append`'s validation — it is never validated because
+        // it never goes through `append`), so real tables always start at
+        // offset 1 or later.
+        let sentinel = ClusterNode {
+            meshlet_offset: 0,
+            meshlet_count: 0,
+            parent_error: 0.0,
+            self_error: 0.0,
+            group_id: 0,
+            child_offset: 0,
+            child_count: 0,
+            padding: 0,
+            bounding_sphere: [0.0, 0.0, 0.0, 0.0],
+        };
+        ctx.queue().write_buffer(&buf, 0, super::as_bytes(std::slice::from_ref(&sentinel)));
+        Self { buf, nodes: vec![sentinel], max_nodes, upload_count: 1 }
+    }
+
+    /// Appends a mesh's DAG nodes; returns the starting node offset (the C5
+    /// cluster_table_offset unit). Validates self_error < parent_error and
+    /// padding == 0 for EVERY node BEFORE reserving space (a rejected batch
+    /// must not consume offsets). Checks capacity (BufferFull), then writes
+    /// the batch at `node_offset as u64 * 48` and returns the starting offset.
+     fn imp_append(&mut self, queue: &wgpu::Queue, nodes: &[ClusterNode]) -> Result<u32, ClusterError> {
+        // Validate EVERY node before allocating offsets.
+        for node in nodes {
+            // Deliberate `!(a < b)` form (not `a >= b`): IEEE-754 makes every
+            // comparison with NaN false, so `>=` would silently ACCEPT a NaN
+            // in either field. `!(a < b)` routes NaN to the rejecting branch
+            // — matches the crate's conservative-NaN convention
+            // (spatial.rs/simd.rs).
+            if !(node.self_error < node.parent_error) {
+                return Err(ClusterError::ErrorMonotonicity);
+            }
+            if node.padding != 0 {
+                return Err(ClusterError::PaddingNonZero);
+            }
+        }
+
+        // Check capacity BEFORE modifying state.
+        let current_len = self.nodes.len() as u32;
+        if current_len + nodes.len() as u32 > self.max_nodes {
+            return Err(ClusterError::BufferFull);
+        }
+
+        // Record the starting offset, then upload the whole contiguous batch
+        // in one write (destinations are contiguous — matches rebuild's bulk
+        // style).
+        let start_offset = current_len;
+        queue.write_buffer(&self.buf, start_offset as u64 * 48, super::as_bytes(nodes));
+        self.upload_count += 1;
+        self.nodes.extend_from_slice(nodes);
+
+        Ok(start_offset)
+    }
+
+     fn imp_get(&self, node_index: u32) -> &ClusterNode {
+        &self.nodes[node_index as usize]
+    }
+
+    /// Test 14 (C0 companion gate): bulk re-upload every node from the
+    /// CPU-authoritative `nodes` copy — device-loss re-materialization,
+    /// same shape as `SceneGpuStore::rebuild`. No-op on an empty buffer
+    /// (`write_buffer` with a zero-length slice is fine, but skip the call).
+    /// Takes `&mut self` (not `&self`) solely so the Test 13 upload counter
+    /// can be incremented — the CPU-authoritative `nodes` are read-only
+    /// here, same as before. (`nodes` is never actually empty in practice —
+    /// the reserved sentinel from `new` always occupies index 0 — but the
+    /// guard is kept for symmetry with the other stores' `rebuild`.)
+     fn imp_rebuild(&mut self, queue: &wgpu::Queue) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        queue.write_buffer(&self.buf, 0, super::as_bytes(&self.nodes));
+        self.upload_count += 1;
+    }
+
+    /// Issue #41 Tier-2 collapse: register this buffer as a row buffer of
+    /// [`ClusterNode`] under [`CLUSTER_BUFFER_KEY`] in `registry` — see
+    /// [`MeshRegistry::register_key`]'s doc for the shared rationale
+    /// (`append`/`get`/`nodes`/`rebuild` stay this type's own API;
+    /// `MirrorMode::Once` matches the append-only write pattern; fixed
+    /// capacity, one call here is a complete, permanent registration).
+     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
+        registry.register_row::<ClusterNode>(
+            CLUSTER_BUFFER_KEY,
+            self.buf.clone(),
+            BufferAccess::ReadOnly,
+            MirrorMode::Once,
+        )
+    }
+
+}
+
+pub(crate) const API_GPU_ASSETS_CLUSTERBUFFER: pulsar_scenedb::gpu::assets::ClusterBufferGpuAssetsFns = pulsar_scenedb::gpu::assets::ClusterBufferGpuAssetsFns {
+    new: <ClusterBuffer as ClusterBufferGpuAssetsImpl>::imp_new,
+    append: <ClusterBuffer as ClusterBufferGpuAssetsImpl>::imp_append,
+    get: <ClusterBuffer as ClusterBufferGpuAssetsImpl>::imp_get,
+    rebuild: <ClusterBuffer as ClusterBufferGpuAssetsImpl>::imp_rebuild,
+    register_key: <ClusterBuffer as ClusterBufferGpuAssetsImpl>::imp_register_key,
+};
+
+
+ // = 32 bytes (spec §19 / R12)
+
+
+
+
+
+
+
+pub(crate) trait MeshletBufferGpuAssetsImpl: Sized {
+    #[allow(dead_code, clippy::all)]
+    fn imp_new(ctx: &EngineGpuContext, max_entries: u32) -> Self;
+    #[allow(dead_code, clippy::all)]
+    fn imp_append(&mut self, queue: &wgpu::Queue, entries: &[MeshletEntry]) -> Result<u32, MeshletError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_get(&self, entry_index: u32) -> &MeshletEntry;
+    #[allow(dead_code, clippy::all)]
+    fn imp_rebuild(&mut self, queue: &wgpu::Queue);
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
+}
+
+impl MeshletBufferGpuAssetsImpl for MeshletBuffer {
+     fn imp_new(ctx: &EngineGpuContext, max_entries: u32) -> Self {
+        let _vram_owner = super::vram::owner();
+        let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("meshlet-buffer"),
+            size: max_entries as u64 * 32,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self { buf, entries: Vec::new(), max_entries, upload_count: 0 }
+    }
+
+    /// Appends a batch of meshlet entries; returns the starting entry offset
+    /// (the C5 meshlet-offset unit, `ClusterNode::meshlet_offset`'s index
+    /// space). Validates EVERY entry (radius, reserved fields, nonzero
+    /// counts) BEFORE reserving space (a rejected batch must not consume
+    /// offsets). Checks capacity (`BufferFull`), then writes the batch at
+    /// `entry_offset as u64 * 32` and returns the starting offset.
+     fn imp_append(&mut self, queue: &wgpu::Queue, entries: &[MeshletEntry]) -> Result<u32, MeshletError> {
+        // Validate EVERY entry before allocating offsets.
+        for entry in entries {
+            // Deliberate `!(r > 0.0)` form (not `r <= 0.0`): IEEE-754 makes
+            // every comparison with NaN false, so `r <= 0.0` would silently
+            // ACCEPT a NaN radius. `!(r > 0.0)` routes NaN to the rejecting
+            // branch — matches the crate's conservative-NaN convention
+            // (spatial.rs/simd.rs, ClusterBuffer::append).
+            if !(entry.sphere_radius > 0.0) {
+                return Err(MeshletError::InvalidRadius);
+            }
+            if entry.reserved != 0 {
+                return Err(MeshletError::ReservedNonZero);
+            }
+            if (entry.counts_packed >> 16) & 0xFFFF != 0 {
+                return Err(MeshletError::CountsReservedNonZero);
+            }
+            let vertex_count = entry.counts_packed & 0xFF;
+            let triangle_count = (entry.counts_packed >> 8) & 0xFF;
+            if vertex_count == 0 || triangle_count == 0 {
+                return Err(MeshletError::EmptyCounts);
+            }
+        }
+
+        // Check capacity BEFORE modifying state.
+        let current_len = self.entries.len() as u32;
+        if current_len + entries.len() as u32 > self.max_entries {
+            return Err(MeshletError::BufferFull);
+        }
+
+        // Record the starting offset, then upload the whole contiguous batch
+        // in one write (destinations are contiguous — matches rebuild's bulk
+        // style).
+        let start_offset = current_len;
+        queue.write_buffer(&self.buf, start_offset as u64 * 32, super::as_bytes(entries));
+        self.upload_count += 1;
+        self.entries.extend_from_slice(entries);
+
+        Ok(start_offset)
+    }
+
+     fn imp_get(&self, entry_index: u32) -> &MeshletEntry {
+        &self.entries[entry_index as usize]
+    }
+
+    /// Test 14 (C0 companion gate): bulk re-upload every entry from the
+    /// CPU-authoritative `entries` copy — device-loss re-materialization,
+    /// same shape as `ClusterBuffer::rebuild`. No-op on an empty buffer
+    /// (`write_buffer` with a zero-length slice is fine, but skip the call).
+    /// Takes `&mut self` (not `&self`) solely so the Test 13 upload counter
+    /// can be incremented — the CPU-authoritative `entries` are read-only
+    /// here, same as before.
+     fn imp_rebuild(&mut self, queue: &wgpu::Queue) {
+        if self.entries.is_empty() {
+            return;
+        }
+        queue.write_buffer(&self.buf, 0, super::as_bytes(&self.entries));
+        self.upload_count += 1;
+    }
+
+    /// Issue #41 Tier-2 collapse: register this buffer as a row buffer of
+    /// [`MeshletEntry`] under [`MESHLET_BUFFER_KEY`] in `registry` — see
+    /// [`MeshRegistry::register_key`]'s doc for the shared rationale.
+     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
+        registry.register_row::<MeshletEntry>(
+            MESHLET_BUFFER_KEY,
+            self.buf.clone(),
+            BufferAccess::ReadOnly,
+            MirrorMode::Once,
+        )
+    }
+
+}
+
+pub(crate) const API_GPU_ASSETS_MESHLETBUFFER: pulsar_scenedb::gpu::assets::MeshletBufferGpuAssetsFns = pulsar_scenedb::gpu::assets::MeshletBufferGpuAssetsFns {
+    new: <MeshletBuffer as MeshletBufferGpuAssetsImpl>::imp_new,
+    append: <MeshletBuffer as MeshletBufferGpuAssetsImpl>::imp_append,
+    get: <MeshletBuffer as MeshletBufferGpuAssetsImpl>::imp_get,
+    rebuild: <MeshletBuffer as MeshletBufferGpuAssetsImpl>::imp_rebuild,
+    register_key: <MeshletBuffer as MeshletBufferGpuAssetsImpl>::imp_register_key,
+};
+
+
+ // = 64 bytes (C5/§10.1, Rev 2.4 R8)
+
+
+
+
+
+
+
+pub(crate) trait MaterialRegistryGpuAssetsImpl: Sized {
+    #[allow(dead_code, clippy::all)]
+    fn imp_new(ctx: &EngineGpuContext, max_materials: u32) -> Self;
+    #[allow(dead_code, clippy::all)]
+    fn imp_register(&mut self, queue: &wgpu::Queue, m: MaterialRow) -> Result<u32, MaterialError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_get(&self, material_index: u32) -> &MaterialRow;
+    #[allow(dead_code, clippy::all)]
+    fn imp_rebuild(&mut self, queue: &wgpu::Queue);
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
+}
+
+impl MaterialRegistryGpuAssetsImpl for MaterialRegistry {
+     fn imp_new(ctx: &EngineGpuContext, max_materials: u32) -> Self {
+        let _vram_owner = super::vram::owner();
+        let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material-registry"),
+            size: max_materials as u64 * 64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self { buf, entries: Vec::new(), max_materials, upload_count: 0 }
+    }
+
+    /// R8 validation: `metallic`, `roughness`, `alpha_cutoff` ∈ [0, 1]
+    /// (NaN-rejecting form) and `reserved == 0` and `flags` bits 4-31 zero.
+    /// On success, uploads ONLY the new 64-byte entry — never a bulk
+    /// re-upload.
+     fn imp_register(&mut self, queue: &wgpu::Queue, m: MaterialRow) -> Result<u32, MaterialError> {
+        // Deliberate `!(x >= 0.0 && x <= 1.0)` form (not `x < 0.0 || x >
+        // 1.0`): IEEE-754 makes every comparison with NaN false, so the
+        // negated form would silently ACCEPT a NaN scalar (`NaN < 0.0` and
+        // `NaN > 1.0` are both false). The `!(a && b)` form used here routes
+        // NaN to the rejecting branch — matches the crate's conservative-NaN
+        // convention (spatial.rs/simd.rs, ClusterBuffer::append,
+        // MeshletBuffer::append) and R8's own stated validation rule.
+        if !(m.metallic >= 0.0 && m.metallic <= 1.0) {
+            return Err(MaterialError::InvalidMetallic);
+        }
+        if !(m.roughness >= 0.0 && m.roughness <= 1.0) {
+            return Err(MaterialError::InvalidRoughness);
+        }
+        if !(m.alpha_cutoff >= 0.0 && m.alpha_cutoff <= 1.0) {
+            return Err(MaterialError::InvalidAlphaCutoff);
+        }
+        if m.reserved != 0 {
+            return Err(MaterialError::ReservedNonZero);
+        }
+        if m.flags & !0xFu32 != 0 {
+            return Err(MaterialError::FlagsReservedNonZero);
+        }
+        if self.entries.len() as u32 >= self.max_materials {
+            return Err(MaterialError::RegistryFull);
+        }
+        let index = self.entries.len() as u32;
+        queue.write_buffer(&self.buf, index as u64 * 64, super::as_bytes(std::slice::from_ref(&m)));
+        self.upload_count += 1;
+        self.entries.push(m);
+        Ok(index)
+    }
+
+     fn imp_get(&self, material_index: u32) -> &MaterialRow {
+        &self.entries[material_index as usize]
+    }
+
+    /// Test 14 (C0 companion gate): bulk re-upload every entry from the
+    /// CPU-authoritative `entries` copy — device-loss re-materialization,
+    /// same shape as `MeshRegistry::rebuild`. No-op on an empty registry
+    /// (`write_buffer` with a zero-length slice is fine, but skip the call).
+    /// Takes `&mut self` (not `&self`) solely so the Test 13 upload counter
+    /// can be incremented — the CPU-authoritative `entries` are read-only
+    /// here, same as before.
+     fn imp_rebuild(&mut self, queue: &wgpu::Queue) {
+        if self.entries.is_empty() {
+            return;
+        }
+        queue.write_buffer(&self.buf, 0, super::as_bytes(&self.entries));
+        self.upload_count += 1;
+    }
+
+    /// Issue #41 Tier-2 collapse: register this buffer as a row buffer of
+    /// [`MaterialRow`] under [`MATERIAL_BUFFER_KEY`] in `registry` — see
+    /// [`MeshRegistry::register_key`]'s doc for the shared rationale. A
+    /// `#[gpu(buffer = "builtin_material", mirror = Once)]` component field
+    /// declaring the SAME key lands in this exact physical buffer (issue
+    /// #41's worked `MaterialComponent` example) — `GpuBufferRegistry`'s
+    /// element/stride/access/mode validation at registration is what makes
+    /// that safe rather than a silent alias.
+     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
+        registry.register_row::<MaterialRow>(
+            MATERIAL_BUFFER_KEY,
+            self.buf.clone(),
+            BufferAccess::ReadOnly,
+            MirrorMode::Once,
+        )
+    }
+
+}
+
+pub(crate) const API_GPU_ASSETS_MATERIALREGISTRY: pulsar_scenedb::gpu::assets::MaterialRegistryGpuAssetsFns = pulsar_scenedb::gpu::assets::MaterialRegistryGpuAssetsFns {
+    new: <MaterialRegistry as MaterialRegistryGpuAssetsImpl>::imp_new,
+    register: <MaterialRegistry as MaterialRegistryGpuAssetsImpl>::imp_register,
+    get: <MaterialRegistry as MaterialRegistryGpuAssetsImpl>::imp_get,
+    rebuild: <MaterialRegistry as MaterialRegistryGpuAssetsImpl>::imp_rebuild,
+    register_key: <MaterialRegistry as MaterialRegistryGpuAssetsImpl>::imp_register_key,
+};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/// The smallest band a time budget shrinks to, bytes.
+const MIN_BAND: usize = 64 * 1024;
+/// Bytes a nanosecond until a band has been timed (1 GB/s: slow on purpose).
+const FIRST_BAND_RATE: f64 = 1.0;
+
+
+
+pub(crate) trait StagedUploadGpuAssetsImpl: Sized {
+    #[allow(dead_code, clippy::all)]
+    fn write_band(&mut self, queue: &wgpu::Queue, max_bytes: usize) -> Option<usize>;
+}
+
+impl StagedUploadGpuAssetsImpl for StagedUpload {
+    /// Write the next band: whole rows of blocks of the current level, about
+    /// `max_bytes` of them and at least one row. The bytes written, or `None`
+    /// when every level is in.
+    fn write_band(&mut self, queue: &wgpu::Queue, max_bytes: usize) -> Option<usize> {
+        let (physical, bytes_per_row, rows) = *self.layouts.get(self.level as usize)?;
+        let rows_that_fit = (max_bytes as u64 / u64::from(bytes_per_row)).max(1);
+        let band_rows = rows_that_fit.min(u64::from(rows - self.row)) as u32;
+        let (_, block_height) = self.texture.format().block_dimensions();
+        let start = self.row as usize * bytes_per_row as usize;
+        let end = start + band_rows as usize * bytes_per_row as usize;
+        let data = &self.source.level(self.level)[start..end];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: self.level,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: self.row * block_height,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(band_rows),
+            },
+            wgpu::Extent3d {
+                width: physical.width,
+                height: band_rows * block_height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.row += band_rows;
+        if self.row == rows {
+            self.level += 1;
+            self.row = 0;
+        }
+        self.written += data.len() as u64;
+        Some(data.len())
+    }
+
+}
+
+
+/// Per level of `desc`: the physical extent, bytes per row of blocks and rows
+/// of blocks of tightly packed data.
+fn mip_layouts(desc: &wgpu::TextureDescriptor<'_>) -> Vec<(wgpu::Extent3d, u32, u32)> {
+    let (block_width, block_height) = desc.format.block_dimensions();
+    let block_size = desc
+        .format
+        .block_copy_size(None)
+        .expect("depth-stencil and multi-planar formats have no single block_copy_size");
+    (0..desc.mip_level_count)
+        .map(|level| {
+            let logical = desc
+                .mip_level_size(level)
+                .expect("level is within the descriptor's mip count");
+            let physical = logical.physical_size(desc.format);
+            (
+                physical,
+                (physical.width / block_width) * block_size,
+                physical.height / block_height,
+            )
+        })
+        .collect()
+}
+
+
+
+pub(crate) trait TextureStoreGpuAssetsImpl: Sized {
+    #[allow(dead_code, clippy::all)]
+    fn imp_new(max_slots: u32) -> Self;
+    #[allow(dead_code, clippy::all)]
+    fn imp_with_reserved_slots(max_slots: u32, reserved: u32) -> Self;
+    #[allow(dead_code, clippy::all)]
+    fn imp_register(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, data: &[u8]) -> Result<u32, TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, mips: &[&[u8]]) -> Result<u32, TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>) -> Result<u32, TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_staged_keys(&self) -> Vec<u128>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_staged_backlog(&self) -> (usize, u64);
+    #[allow(dead_code, clippy::all)]
+    fn imp_advance_uploads(&mut self, queue: &wgpu::Queue, budget: UploadBudget, priority: Option<&UploadPriorityFn<'_>>) -> UploadReport;
+    #[allow(dead_code, clippy::all)]
+    fn allocate_slot(&mut self) -> Result<u32, TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_shared(&mut self, texture: wgpu::Texture) -> Result<u32, TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_unregister(&mut self, slot: u32) -> Result<(), TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_texture(&self, slot: u32) -> Option<&wgpu::Texture>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
+}
+
+impl TextureStoreGpuAssetsImpl for TextureStore {
+    /// `max_slots` must not exceed [`MAX_TEXTURE_SLOTS`] (spec §10 G4
+    /// bindless ceiling) — asserted here, not softly clamped.
+     fn imp_new(max_slots: u32) -> Self {
+        assert!(
+            max_slots <= MAX_TEXTURE_SLOTS,
+            "max_slots ({max_slots}) exceeds the MAX_TEXTURE_SLOTS bindless ceiling ({MAX_TEXTURE_SLOTS})"
+        );
+        Self {
+            textures: Vec::new(),
+            free: Vec::new(),
+            next: 0,
+            max_slots,
+            reserved: 0,
+            upload_count: 0,
+            staged: Vec::new(),
+            upload_rate: 0.0,
+        }
+    }
+
+    /// A store whose first `reserved` slots are never handed out: they hold no
+    /// texture (`texture(slot)` is `None`, `unregister` refuses them) but count
+    /// in [`Self::slot_count`], so a bindless table covering the store covers
+    /// them. A reader binds its own fallback view at a reserved slot and maps
+    /// "no texture" to it (Helio: `helio_core::TEXTURE_TABLE_RESERVED_SLOTS`).
+    /// `reserved` must not exceed `max_slots`.
+     fn imp_with_reserved_slots(max_slots: u32, reserved: u32) -> Self {
+        assert!(
+            reserved <= max_slots,
+            "reserved slots ({reserved}) exceed max_slots ({max_slots})"
+        );
+        let mut store = Self::imp_new(max_slots);
+        store.next = reserved;
+        store.textures.resize_with(reserved as usize, || None);
+        store.reserved = reserved;
+        store
+    }
+
+    /// Allocates a slot (LIFO free-list reuse, else the next fresh index;
+    /// `SlotsExhausted` once `max_slots` is reached with nothing to recycle),
+    /// creates the `wgpu::Texture` from `desc`, and uploads `data` at mip 0
+    /// via `queue.write_texture` with a tightly-packed layout derived from
+    /// `desc` (`bytes_per_row = format.block_copy_size(None) * size.width`;
+    /// single-mip M3-α scope — mip chains ride to the asset pipeline; only
+    /// uncompressed (1×1 block) formats are supported here — see the
+    /// `block_dimensions() == (1, 1)` guard below. Block-compressed formats
+    /// (BC/ETC2/ASTC) need `ceil(width / block_width)` row arithmetic, not
+    /// the plain `width` multiply used here, so they are out of scope until
+    /// a later task adds it.
+    ///
+    /// Owns the resulting `wgpu::Texture` (C0/§10 G4 — Test 13: textures
+    /// survive renderer teardown). Caller retains source data for
+    /// device-loss re-registration (Test 14; this store is residency only).
+     fn imp_register(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        desc: &wgpu::TextureDescriptor<'_>,
+        data: &[u8],
+    ) -> Result<u32, TextureError> {
+        let slot = self.allocate_slot()?;
+
+        let _vram_owner = super::vram::owner();
+        let texture = device.create_texture(desc);
+
+        // `block_copy_size(None)` returns `Some(_)` for essentially every
+        // format (BC/ETC2/ASTC included — only depth/multi-planar formats
+        // return `None`), so it cannot itself distinguish "uncompressed" —
+        // guard on the block dimensions instead: uncompressed formats are
+        // exactly the ones with a 1x1 texel block (see `block_dimensions`'s
+        // own doc). A compressed format here would otherwise silently get
+        // the wrong `bytes_per_row` (this arithmetic assumes one block per
+        // texel) and panic deep inside `write_texture` instead of at this
+        // well-documented boundary.
+        assert_eq!(
+            desc.format.block_dimensions(),
+            (1, 1),
+            "TextureStore::register (M3-α scope): only uncompressed (1x1 block) formats are \
+             supported — block-compressed formats (BC/ETC2/ASTC) need block-aware row \
+             arithmetic, not yet implemented"
+        );
+        let block_size = desc
+            .format
+            .block_copy_size(None)
+            // Reachable only by 1x1-block formats WITHOUT a defined copy
+            // size: aspect-ambiguous depth-stencil (Depth24Plus[Stencil8],
+            // Depth32FloatStencil8) and multi-planar (NV12/P010) formats —
+            // out of M3-α scope, and loud here rather than a garbage
+            // bytes_per_row downstream.
+            .expect(
+                "depth-stencil and multi-planar formats are out of TextureStore's M3-\u{3b1} scope \
+                 (no single block_copy_size)",
+            );
+        let bytes_per_row = block_size * desc.size.width;
+        queue.write_texture(
+            texture.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(desc.size.height),
+            },
+            desc.size,
+        );
+        self.upload_count += 1;
+
+        let slot_idx = slot as usize;
+        if slot_idx >= self.textures.len() {
+            self.textures.resize_with(slot_idx + 1, || None);
+        }
+        self.textures[slot_idx] = Some(texture);
+
+        Ok(slot)
+    }
+
+    /// Like [`Self::register`], for a texture with a mip chain and/or a
+    /// block-compressed format (BC, ETC2, ASTC).
+    ///
+    /// `mips[i]` is the bytes of level `i`, tightly packed rows of blocks (a
+    /// texel for an uncompressed format): `ceil(width_i / block_width)` blocks
+    /// per row, `ceil(height_i / block_height)` rows, each block
+    /// `format.block_copy_size` bytes. Its length is checked against that, and
+    /// the count of levels against `desc.mip_level_count`, before a slot is
+    /// taken, so a bad call costs nothing.
+    ///
+    /// For a compressed format the device must have been created with the
+    /// matching feature (`TEXTURE_COMPRESSION_BC` and so on), and the level 0
+    /// extent must be a multiple of the block size: both are wgpu rules, and
+    /// wgpu reports them when the texture is created. Smaller levels round up
+    /// to whole blocks.
+     fn imp_register_mips(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        desc: &wgpu::TextureDescriptor<'_>,
+        mips: &[&[u8]],
+    ) -> Result<u32, TextureError> {
+        assert_eq!(
+            (desc.dimension, desc.size.depth_or_array_layers, desc.sample_count),
+            (wgpu::TextureDimension::D2, 1, 1),
+            "TextureStore::register_mips takes a single-layer, single-sample 2D texture"
+        );
+        if mips.len() != desc.mip_level_count as usize {
+            return Err(TextureError::MipCountMismatch);
+        }
+        let layouts = mip_layouts(desc);
+        for (data, (_, bytes_per_row, rows)) in mips.iter().zip(&layouts) {
+            if data.len() != (*bytes_per_row as usize) * (*rows as usize) {
+                return Err(TextureError::MipSizeMismatch);
+            }
+        }
+
+        let slot = self.allocate_slot()?;
+        let _vram_owner = super::vram::owner();
+        let texture = device.create_texture(desc);
+        for (level, (data, (physical, bytes_per_row, rows))) in
+            mips.iter().zip(&layouts).enumerate()
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(*bytes_per_row),
+                    rows_per_image: Some(*rows),
+                },
+                *physical,
+            );
+        }
+        self.upload_count += 1;
+        let index = slot as usize;
+        if index >= self.textures.len() {
+            self.textures.resize_with(index + 1, || None);
+        }
+        self.textures[index] = Some(texture);
+        Ok(slot)
+    }
+
+    /// Start uploading `source` as a texture described by `desc` without
+    /// copying it now. With `replace: Some(slot)` the texture swaps into that
+    /// slot once complete (the slot keeps its current texture until then);
+    /// otherwise a slot is taken, vacant (`texture(slot)` is `None`) until the
+    /// upload completes. A staged upload already waiting for the slot is
+    /// replaced. `priority` orders waiting uploads (lowest first; see
+    /// [`UploadPriorityFn`]); `on_complete` runs, under the store's lock, when
+    /// the texture is whole.
+    ///
+    /// The same checks as [`Self::register_mips`] run before any slot is taken.
+     fn imp_register_mips_staged(
+        &mut self,
+        device: &wgpu::Device,
+        desc: &wgpu::TextureDescriptor<'_>,
+        source: Arc<dyn MipSource>,
+        replace: Option<u32>,
+        key: u128,
+        on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
+    ) -> Result<u32, TextureError> {
+        assert_eq!(
+            (desc.dimension, desc.size.depth_or_array_layers, desc.sample_count),
+            (wgpu::TextureDimension::D2, 1, 1),
+            "TextureStore::register_mips_staged takes a single-layer, single-sample 2D texture"
+        );
+        if source.level_count() != desc.mip_level_count {
+            return Err(TextureError::MipCountMismatch);
+        }
+        let layouts = mip_layouts(desc);
+        for (level, (_, bytes_per_row, rows)) in layouts.iter().enumerate() {
+            if source.level(level as u32).len() != (*bytes_per_row as usize) * (*rows as usize) {
+                return Err(TextureError::MipSizeMismatch);
+            }
+        }
+        let slot = match replace {
+            Some(slot) => {
+                if slot >= self.next {
+                    return Err(TextureError::SlotOutOfRange);
+                }
+                slot
+            }
+            None => self.allocate_slot()?,
+        };
+        let index = slot as usize;
+        if index >= self.textures.len() {
+            self.textures.resize_with(index + 1, || None);
+        }
+        // A newer upload for the slot makes an older, unfinished one moot.
+        self.staged.retain(|job| job.slot != slot);
+        let _vram_owner = super::vram::owner();
+        let texture = device.create_texture(desc);
+        let total: u64 = layouts
+            .iter()
+            .map(|(_, bytes_per_row, rows)| u64::from(*bytes_per_row) * u64::from(*rows))
+            .sum();
+        self.staged.push(StagedUpload {
+            slot,
+            key,
+            texture,
+            source,
+            layouts,
+            level: 0,
+            row: 0,
+            total,
+            written: 0,
+            on_complete,
+        });
+        Ok(slot)
+    }
+
+    /// The keys the waiting uploads were staged with.
+     fn imp_staged_keys(&self) -> Vec<u128> {
+        self.staged.iter().map(|job| job.key).collect()
+    }
+
+    /// How many staged uploads wait, and the bytes they still have to write.
+     fn imp_staged_backlog(&self) -> (usize, u64) {
+        (
+            self.staged.len(),
+            self.staged.iter().map(|job| job.total - job.written).sum(),
+        )
+    }
+
+    /// Write staged uploads, most urgent first, until `budget` is spent; each
+    /// finished texture takes its slot. Always writes at least one band, so a
+    /// zero budget still makes progress. `priority` ranks a waiting upload by
+    /// the key it was staged with (lower is more urgent); `None` keeps the
+    /// order they were staged in.
+     fn imp_advance_uploads(
+        &mut self,
+        queue: &wgpu::Queue,
+        budget: UploadBudget,
+        priority: Option<&UploadPriorityFn<'_>>,
+    ) -> UploadReport {
+        let started = std::time::Instant::now();
+        let mut report = UploadReport::default();
+        if self.staged.is_empty() {
+            return report;
+        }
+        if let Some(priority) = priority {
+            // Rank once per call; ties keep staging order (the sort is stable).
+            self.staged.sort_by(|a, b| {
+                priority(a.key)
+                    .partial_cmp(&priority(b.key))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        let mut finished: Vec<StagedUpload> = Vec::new();
+        'jobs: while let Some(job) = self.staged.first_mut() {
+            loop {
+                let spent = report.bytes >= budget.bytes
+                    || budget.time.is_some_and(|limit| started.elapsed() >= limit);
+                if spent && report.bytes > 0 {
+                    break 'jobs;
+                }
+                // A band is no bigger than what is left of the byte budget, nor
+                // than the time left should take at the rate seen so far: the
+                // clock is read between bands, so one big band would overshoot it.
+                let mut room = budget.bytes.saturating_sub(report.bytes).max(1);
+                if let Some(limit) = budget.time {
+                    let left = limit.saturating_sub(started.elapsed()).as_nanos() as f64;
+                    let rate = if self.upload_rate > 0.0 { self.upload_rate } else { FIRST_BAND_RATE };
+                    room = room.min(((left * rate) as usize).max(MIN_BAND));
+                }
+                let band_started = std::time::Instant::now();
+                let Some(written) = job.write_band(queue, room) else {
+                    break;
+                };
+                report.bytes += written;
+                let took = band_started.elapsed().as_nanos().max(1) as f64;
+                if written >= MIN_BAND / 4 {
+                    let rate = written as f64 / took;
+                    self.upload_rate = if self.upload_rate > 0.0 {
+                        self.upload_rate * 0.8 + rate * 0.2
+                    } else {
+                        rate
+                    };
+                }
+            }
+            // `write_band` has nothing left to write: the texture is whole.
+            let job = self.staged.remove(0);
+            report.finished += 1;
+            finished.push(job);
+        }
+        for job in finished {
+            self.upload_count += 1;
+            if let Some(on_complete) = job.on_complete {
+                on_complete(&job.texture);
+            }
+            self.textures[job.slot as usize] = Some(job.texture);
+        }
+        report.waiting = self.staged.len();
+        report
+    }
+
+    /// The next free slot (LIFO reuse, else a fresh index), or
+    /// `SlotsExhausted`.
+    fn allocate_slot(&mut self) -> Result<u32, TextureError> {
+        match self.free.pop() {
+            Some(slot) => Ok(slot),
+            None => {
+                if self.next >= self.max_slots {
+                    return Err(TextureError::SlotsExhausted);
+                }
+                let slot = self.next;
+                self.next += 1;
+                Ok(slot)
+            }
+        }
+    }
+
+    /// Gives an *existing* texture a slot in this store, with no upload.
+    ///
+    /// A texture is a device resource, not a scene resource: scenes on the
+    /// same device (two viewports of one level) can show the same image from
+    /// one GPU allocation. `wgpu::Texture` is reference-counted, so the store
+    /// holds a clone and the memory is freed when the last store (and the
+    /// caller's cache) lets go. The caller is responsible for `texture` being
+    /// from this store's device and suitable for the bindless array
+    /// (`TEXTURE_BINDING`); nothing here checks either.
+     fn imp_register_shared(&mut self, texture: wgpu::Texture) -> Result<u32, TextureError> {
+        let slot = self.allocate_slot()?;
+        let index = slot as usize;
+        if index >= self.textures.len() {
+            self.textures.resize_with(index + 1, || None);
+        }
+        self.textures[index] = Some(texture);
+        Ok(slot)
+    }
+
+    /// Drops `slot`'s texture and returns the slot id to the LIFO free list
+    /// (the next `register` call recycles it first). `SlotOutOfRange` if
+    /// `slot` was never allocated; `SlotVacant` if it was already freed.
+     fn imp_unregister(&mut self, slot: u32) -> Result<(), TextureError> {
+        if slot >= self.next {
+            return Err(TextureError::SlotOutOfRange);
+        }
+        if slot < self.reserved {
+            return Err(TextureError::SlotVacant);
+        }
+        // An upload still being written has no texture in the slot yet; leaving
+        // cancels it.
+        let staged = self.staged.len();
+        self.staged.retain(|job| job.slot != slot);
+        let was_staged = self.staged.len() != staged;
+        let entry = self
+            .textures
+            .get_mut(slot as usize)
+            .ok_or(TextureError::SlotOutOfRange)?;
+        if entry.take().is_none() && !was_staged {
+            return Err(TextureError::SlotVacant);
+        }
+        self.free.push(slot);
+        Ok(())
+    }
+
+    /// Helio builds VIEWS from these — the store never hands out a view
+    /// itself (C0/§10 G4: SceneDB owns the texture, not the render-side use
+    /// of it).
+     fn imp_texture(&self, slot: u32) -> Option<&wgpu::Texture> {
+        self.textures.get(slot as usize).and_then(Option::as_ref)
+    }
+
+    /// Issue #41 Tier-2 collapse: reserve [`TEXTURE_STORE_KEY`] in
+    /// `registry` as a *texture array* ([`GpuBufferRegistry::register_texture_array`])
+    /// — a bind-group array of `wgpu::Texture`s has no single `wgpu::Buffer`
+    /// to hand back, so this only reserves the key's namespace (blocking a
+    /// row buffer or byte-range resource from ever claiming
+    /// `"builtin_texture"`) and records the current slot extent. Texture
+    /// access itself stays entirely through this store's own API
+    /// ([`Self::texture`]) — see issue #41's "What legitimately stays
+    /// bespoke" section and [`GpuBufferRegistry::register_texture_array`]'s
+    /// doc.
+    ///
+    /// Unlike the fixed-capacity asset stores above, [`Self::slot_count`]
+    /// can grow after this call (each [`Self::register`] past the current
+    /// high-water mark advances it) — call this again whenever the recorded
+    /// capacity should reflect a new high-water mark; it is a cheap,
+    /// idempotent-on-no-growth re-registration
+    /// ([`GpuBufferRegistry::register_texture_array`] handles the update).
+     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
+        registry.imp_register_texture_array(TEXTURE_STORE_KEY, self.slot_count(), BufferAccess::ReadWrite)
+    }
+
+}
+
+pub(crate) const API_GPU_ASSETS_TEXTURESTORE: pulsar_scenedb::gpu::assets::TextureStoreGpuAssetsFns = pulsar_scenedb::gpu::assets::TextureStoreGpuAssetsFns {
+    new: <TextureStore as TextureStoreGpuAssetsImpl>::imp_new,
+    with_reserved_slots: <TextureStore as TextureStoreGpuAssetsImpl>::imp_with_reserved_slots,
+    register: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register,
+    register_mips: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_mips,
+    register_mips_staged: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_mips_staged,
+    staged_keys: <TextureStore as TextureStoreGpuAssetsImpl>::imp_staged_keys,
+    staged_backlog: <TextureStore as TextureStoreGpuAssetsImpl>::imp_staged_backlog,
+    advance_uploads: <TextureStore as TextureStoreGpuAssetsImpl>::imp_advance_uploads,
+    register_shared: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_shared,
+    unregister: <TextureStore as TextureStoreGpuAssetsImpl>::imp_unregister,
+    texture: <TextureStore as TextureStoreGpuAssetsImpl>::imp_texture,
+    register_key: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_key,
+};
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_fit_returns_disjoint_offsets_from_a_single_span() {
+        let mut r = RangeList::new(1024);
+        let a = r.alloc(100, 4).unwrap();
+        let b = r.alloc(200, 4).unwrap();
+        assert_eq!(a, 0, "first alloc starts at 0");
+        assert_eq!(b, 100, "second alloc packed right after the first");
+    }
+
+    #[test]
+    fn alignment_padding_is_inserted_as_free_space() {
+        let mut r = RangeList::new(1024);
+        let a = r.alloc(10, 4).unwrap(); // offset 0, consumes [0,10)
+        assert_eq!(a, 0);
+        // Next alloc at align 16 must skip to 16, leaving [10,16) as a
+        // reclaimable pad rather than being silently lost.
+        let b = r.alloc(8, 16).unwrap();
+        assert_eq!(b, 16, "aligned alloc skips the pad rather than starting at 10");
+        // A small alloc that fits exactly in the [10,16) pad must succeed,
+        // proving the pad was tracked as free space (not leaked).
+        let c = r.alloc(6, 1).unwrap();
+        assert_eq!(c, 10, "pad space is still allocatable");
+    }
+
+    #[test]
+    fn coalescing_merges_both_neighbors_on_free() {
+        let mut r = RangeList::new(300);
+        let a = r.alloc(100, 1).unwrap(); // [0,100)
+        let b = r.alloc(100, 1).unwrap(); // [100,200)
+        let c = r.alloc(100, 1).unwrap(); // [200,300)
+        assert_eq!((a, b, c), (0, 100, 200));
+        r.free(a, 100);
+        r.free(c, 100);
+        // Freeing the middle span must coalesce with BOTH neighbors into one
+        // [0,300) span — provable by a single alloc of the full size.
+        r.free(b, 100);
+        let whole = r.alloc(300, 1);
+        assert_eq!(whole, Some(0), "all three adjacent frees coalesced into one span");
+    }
+
+    #[test]
+    fn exhausted_arena_returns_none() {
+        let mut r = RangeList::new(16);
+        assert!(r.alloc(16, 1).is_some());
+        assert_eq!(r.alloc(1, 1), None, "no space left");
+    }
+
+    #[test]
+    fn free_then_realloc_reuses_the_space() {
+        let mut r = RangeList::new(64);
+        let a = r.alloc(32, 1).unwrap();
+        r.free(a, 32);
+        let b = r.alloc(32, 1).unwrap();
+        assert_eq!(a, b, "freed space reused by the next alloc of the same size");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "double-free or overlapping free range")]
+    fn double_free_panics_in_debug() {
+        let mut r = RangeList::new(64);
+        let a = r.alloc(32, 1).unwrap();
+        r.free(a, 32);
+        // Same range freed twice: without the guard this silently corrupts
+        // the free list into two overlapping [a, a+32) spans, and a
+        // subsequent alloc would hand out overlapping (aliased) offsets.
+        r.free(a, 32);
+    }
+}

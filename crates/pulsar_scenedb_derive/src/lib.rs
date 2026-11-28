@@ -2,6 +2,7 @@ use proc_macro::TokenStream;
 use syn::{parse_macro_input, DeriveInput, ItemImpl};
 
 mod cell;
+#[cfg(feature = "reflection")]
 mod component_methods;
 mod gpu;
 mod replicate;
@@ -129,6 +130,7 @@ pub fn subsystem_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     pub fn transfer(world: &mut World, entity: Entity, to: Entity, amount: f32) { .. }
 /// }
 /// ```
+#[cfg(feature = "reflection")]
 #[proc_macro_attribute]
 pub fn component_methods(attr: TokenStream, item: TokenStream) -> TokenStream {
     let impl_block = parse_macro_input!(item as ItemImpl);

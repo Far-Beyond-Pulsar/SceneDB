@@ -1,0 +1,48 @@
+[package]
+name = "scenedb_impl"
+version = "0.1.0"
+edition = "2021"
+description = "SceneDB's implementation: every non-generic body and all state, loaded by scenedb_api at run time. Nothing depends on it."
+
+[lib]
+crate-type = ["cdylib"]
+
+# The same features as the API, forwarding to it, and gating the same dependencies. The build must
+# give this crate the set the rest of the build gives the API (tools/plugin_builder does); a
+# mismatch does not compile (the assertion in src/lib.rs).
+[features]
+default = ["reflection"]
+reflection = ["dep:pulsar_reflection", "pulsar_scenedb/reflection"]
+gpu = ["reflection", "dep:wgpu", "dep:serde_json", "pulsar_scenedb/gpu"]
+telemetry = ["gpu", "dep:socket2", "dep:serde", "pulsar_scenedb/telemetry"]
+
+[dependencies]
+pulsar_scenedb = { package = "scenedb_api", path = "../scenedb_api", default-features = false }
+pulsar_boundary = { path = "../../../pulsar-boundary" }
+# Pulsar-Reflection `main` (PR #8, merged): the TypeId-keyed method registry
+# (`pulsar_reflection::methods`) that component methods are built on, plus the
+# built-in array registrations from 1c64758. Keep in step with the
+# `pulsar_reflection_codegen` pin in pulsar_scenedb_derive.
+pulsar_reflection = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "25c37a3f54cda2bed8b4a15402b288305d5ba2ca", optional = true }
+serde_json        = { workspace = true, optional = true }
+socket2           = { workspace = true, optional = true }
+serde             = { workspace = true, optional = true }
+inventory         = "0.3"
+ahash             = "0.8"
+profiling         = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "71f94766f0899ddbe2d5121c6de653fde432a692" }
+tracing           = { workspace = true }
+wgpu              = { version = "30", optional = true }
+# Real (non-dev) dependency so `pub use pulsar_scenedb_derive::SceneStore`
+# below can re-export it -- downstream crates that already depend on
+# `pulsar_scenedb` (which is every real consumer) get `#[derive(SceneStore)]`
+# for free instead of also needing a direct `pulsar_scenedb_derive`
+# dependency of their own, the same facade pattern `serde`/`serde_derive`
+# use. Was a dev-dependency only (this crate's own benches/examples/tests
+# used it directly, pre-re-export); still exercised by those, so this is a
+# promotion, not a new relationship.
+pulsar_scenedb_derive = { path = "../pulsar_scenedb_derive", default-features = false }
+
+[dev-dependencies]
+rand = "0.8"
+pollster = "1.0"
+naga = { version = "30", features = ["wgsl-in"] }

@@ -446,7 +446,7 @@ fn generate_handle_registration(
                 #extra_call
             }
 
-            ::pulsar_scenedb::pulsar_reflection::inventory::submit! {
+            ::pulsar_scenedb::inventory::submit! {
                 ::pulsar_scenedb::handle_ledger::HandleLedgerRegistration {
                     component_id: ::pulsar_scenedb::component::component_id::<#name #ty_generics>,
                     collect_from_value: #collect_fn_name,

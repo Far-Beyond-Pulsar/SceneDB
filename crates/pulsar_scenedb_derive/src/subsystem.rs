@@ -148,7 +148,7 @@ pub fn expand(attr: TokenStream, impl_block: ItemImpl) -> syn::Result<TokenStrea
                 category: #category_expr,
                 params: vec![#(#param_metadata),*],
                 return_type: #return_metadata,
-                method_type: pulsar_reflection::MethodType::Fn,
+                flags: pulsar_reflection::MethodFlags::NONE,
                 caller: #caller,
             }
         });

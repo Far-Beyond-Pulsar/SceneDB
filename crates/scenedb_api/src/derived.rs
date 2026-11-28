@@ -1,0 +1,164 @@
+//! A derived-data cache on disk: the Disk tier of an asset.
+//!
+//! An asset's loader turns a source file (a JPEG, a model) into the form the
+//! engine wants (mips, compressed blocks, parsed geometry). That conversion
+//! can be expensive and its result depends only on the source and some
+//! settings, so it is done once and kept: [`derive_cached`] returns the cached result
+//! when the source and settings are unchanged, and runs the kind's `build`
+//! function and stores what it returns when they are not.
+//!
+//! Together with [`crate::Residency`] this gives the asset layer its tiers.
+//! The source file is the cold copy, the derived file is the warm one, the
+//! residency cache is RAM, and a texture store is VRAM. A value dropped from
+//! RAM is rebuilt by reading the derived file, which costs a read, where
+//! rebuilding from the source costs a decode and an encode.
+//!
+//! The cache knows nothing about what it stores. The payload is opaque bytes;
+//! the kind owns the format and bumps `version` when it changes.
+//!
+//! # Keys
+//!
+//! A key is a 128-bit FNV-1a hash of the kind, the source path, the source's
+//! length and modification time, the settings string and the format version.
+//! It does not read the source's contents: a file whose length and mtime are
+//! unchanged is assumed unchanged. That is the usual build-system trade, and
+//! it makes a cache hit cost one `stat` and one read.
+//!
+//! # Files
+//!
+//! `<dir>/<kind>/<key as 32 hex digits>.pdd`, a 32-byte header (magic, format
+//! version, payload length, key) followed by the payload. Files are written to
+//! a temporary name and renamed into place, so a reader sees a whole file or
+//! none. A file whose header does not match is treated as a miss and replaced.
+//! The payload is not checksummed; truncation is caught by the length check.
+
+#![allow(unused_imports)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+/// Process-wide cache settings and counters, reached through the asset
+/// registries so every statically linked copy of this crate shares them.
+#[derive(Default)]
+#[doc(hidden)] pub struct State {
+    #[doc(hidden)] pub dir: Option<PathBuf>,
+    #[doc(hidden)] pub hits: u64,
+    #[doc(hidden)] pub misses: u64,
+    #[doc(hidden)] pub bytes_read: u64,
+    #[doc(hidden)] pub bytes_written: u64,
+    #[doc(hidden)] pub errors: u64,
+    /// Makes temporary file names unique within the process.
+    #[doc(hidden)] pub temp: u64,
+}
+
+/// Counters since the process started, for diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DerivedStats {
+    /// Requests answered from a file.
+    pub hits: u64,
+    /// Requests that ran `build`.
+    pub misses: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    /// Cache files that could not be read or written (the request still
+    /// succeeded by building).
+    pub errors: u64,
+}
+
+/// What to derive: the kind, the source, and everything else the result
+/// depends on.
+#[derive(Clone, Copy, Debug)]
+pub struct DerivedRequest<'a> {
+    /// The asset kind; also the folder the file goes in.
+    pub kind: &'a str,
+    pub source: &'a Path,
+    /// Every setting the result depends on, as a string (a size cap, a target
+    /// format). A change makes a new key.
+    pub settings: &'a str,
+    /// The kind's format version: bump it when `build` changes what it returns.
+    pub version: u32,
+}
+
+/// The derived form of `request.source`: read from the cache when the source
+/// and settings are unchanged, otherwise built by `build` and stored. With no
+/// cache directory set this is just `build()`. A cache file that cannot be
+/// read or written never fails the request; it is counted in
+/// [`DerivedStats::errors`] and `build` runs.
+pub fn derive_cached(
+    request: &DerivedRequest,
+    build: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let Some(dir) = derived_cache_dir() else {
+        return build();
+    };
+    let (length, modified) = source_stamp(request.source)?;
+    let key = key_of(request, length, modified);
+    let path = file_of(&dir, request.kind, key);
+
+    if let Some(payload) = read_cached(&path, key, request.version) {
+        // Recently used files are the last to be pruned.
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        let mut state = state();
+        state.hits += 1;
+        state.bytes_read += payload.len() as u64;
+        return Ok(payload);
+    }
+
+    let payload = build()?;
+    let unique = {
+        let mut state = state();
+        state.temp += 1;
+        state.temp
+    };
+    let written = write_cached(&path, key, request.version, &payload, unique);
+    let mut state = state();
+    state.misses += 1;
+    match written {
+        Ok(()) => state.bytes_written += payload.len() as u64,
+        Err(_) => state.errors += 1,
+    }
+    Ok(payload)
+}
+
+/// What [`prune_derived_cache`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub removed_files: usize,
+    pub removed_bytes: u64,
+    pub kept_bytes: u64,
+}
+
+pulsar_boundary::boundary! {
+    #[doc(hidden)]
+    pub struct DerivedFreeFns via (crate::boundary::api().derived_free);
+    free {
+        #[doc(hidden)]
+        pub fn state() -> std::sync::MutexGuard<'static, State>;
+        /// Where derived files go; `None` (the default) turns the cache off and makes
+        /// [`derive_cached`] always run `build`.
+        pub fn set_derived_cache_dir(dir: Option<PathBuf>);
+        pub fn derived_cache_dir() -> Option<PathBuf>;
+        pub fn derived_stats() -> DerivedStats;
+        #[doc(hidden)]
+        pub fn source_stamp(source: &Path) -> Result<(u64, u128), String>;
+        /// The key of `request` for a source with the given length and mtime.
+        #[doc(hidden)]
+        pub fn key_of(request: &DerivedRequest, length: u64, modified: u128) -> u128;
+        #[doc(hidden)]
+        pub fn file_of(dir: &Path, kind: &str, key: u128) -> PathBuf;
+        #[doc(hidden)]
+        pub fn read_cached(path: &Path, key: u128, version: u32) -> Option<Vec<u8>>;
+        #[doc(hidden)]
+        pub fn write_cached(path: &Path, key: u128, version: u32, payload: &[u8], unique: u64) -> std::io::Result<()>;
+        /// Delete the least recently used derived files until the cache is at most
+        /// `max_bytes`. Recency is the file's modification time, which [`derive_cached`]
+        /// refreshes on every hit.
+        pub fn prune_derived_cache(max_bytes: u64) -> std::io::Result<PruneReport>;
+        /// Delete the cached result for `request`, if there is one. For a caller that
+        /// finds a payload it cannot use (a format the cache's own checks cannot
+        /// judge): the next [`derive_cached`] builds a fresh one.
+        pub fn forget_derived(request: &DerivedRequest);
+    }
+}

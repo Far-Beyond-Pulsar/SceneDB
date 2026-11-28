@@ -1418,7 +1418,6 @@ Reallocation preserves existing bytes via a `copy_buffer_to_buffer`, and bumps `
 
 - **pulsar_scenedb** — the core library (ECS + spatial + GPU + replication). `replication` is always available (no feature gate, C0-compatible).
 - **pulsar_scenedb_derive** — `#[derive(SceneStore)]` for Pod impls and GPU dispatch boilerplate; `#[scenedb_subsystem]`/`#[subsystem_method]` for reflection-database method registration (see [Integrating with SceneDB](#integrating-with-scenedb)).
-- **scenedb_dashboard** — runtime TUI monitoring dashboard.
 
 ## FAQ
 
