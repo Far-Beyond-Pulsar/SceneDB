@@ -272,7 +272,6 @@ impl<F: Copy + 'static> AppendTable<F> {
 /// another one, and taking copies would run a component's dispatch once for
 /// each.
 pub fn refresh() {
-    eprintln!("rebuild-check-marker");
     #[cfg(feature = "reflection")]
     {
         let reflected = pulsar_reflection::runtime::refresh();

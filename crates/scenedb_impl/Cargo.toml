@@ -23,13 +23,13 @@ pulsar_boundary = { path = "../../../pulsar-boundary" }
 # (`pulsar_reflection::methods`) that component methods are built on, plus the
 # built-in array registrations from 1c64758. Keep in step with the
 # `pulsar_reflection_codegen` pin in pulsar_scenedb_derive.
-pulsar_reflection = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "25c37a3f54cda2bed8b4a15402b288305d5ba2ca", optional = true }
+pulsar_reflection = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "0c4970b14fa01bd73e65b7e14281f473bad02bca", optional = true }
 serde_json        = { workspace = true, optional = true }
 socket2           = { workspace = true, optional = true }
 serde             = { workspace = true, optional = true }
 inventory         = "0.3"
 ahash             = "0.8"
-profiling         = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "71f94766f0899ddbe2d5121c6de653fde432a692" }
+profiling         = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea" }
 tracing           = { workspace = true }
 wgpu              = { version = "30", optional = true }
 # Real (non-dev) dependency so `pub use pulsar_scenedb_derive::SceneStore`

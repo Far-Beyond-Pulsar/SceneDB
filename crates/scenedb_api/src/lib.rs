@@ -65,8 +65,8 @@
 
 // Linked, not just depended on: a crate this library shares with another shared library must
 // come from that library, or it would be in both (rustc: "only shows up once"). `wgpu` comes
-// from `wgpui_dylib`, reflection from `reflection_dylib`, the profiler from `profiling_dylib`.
-use profiling_dylib as _;
+// from `wgpui_dylib`, reflection from `reflection_dylib`, the profiler from `profiling_api` (this crate's `profiling`).
+use profiling as _;
 #[cfg(feature = "reflection")]
 use reflection_dylib as _;
 #[cfg(feature = "gpu")]
