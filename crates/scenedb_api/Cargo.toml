@@ -25,7 +25,7 @@ reflection_dylib = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflecti
 # (`pulsar_reflection::methods`) that component methods are built on, plus the
 # built-in array registrations from 1c64758. Keep in step with the
 # `pulsar_reflection_codegen` pin in pulsar_scenedb_derive.
-pulsar_reflection = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "0c4970b14fa01bd73e65b7e14281f473bad02bca", optional = true }
+pulsar_reflection = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "ae2b40d9b1859a61ce0914baed82f91c9ad1622f", optional = true }
 serde_json        = { workspace = true, optional = true }
 inventory         = "0.3"
 serde             = { workspace = true, optional = true }
