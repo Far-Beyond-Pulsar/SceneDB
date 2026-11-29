@@ -1167,11 +1167,23 @@ impl SceneGpuStore {
         // `VarLenGpuPool`-backed storage, Pulsar-Native#561 Phase D: the
         // SAME pool this call creates for `StaticMeshComponent::vertices`
         // is what Helio's draw calls end up bound to).
+        // On a ray-tracing device the pool is also a build input, so an
+        // acceleration structure is built from the pooled geometry where it is.
+        // Without this a builder has to copy each range it traces into a
+        // buffer of its own: the mesh's size again, for every build.
+        let mut usage =
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX;
+        if device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        {
+            usage |= wgpu::BufferUsages::BLAS_INPUT;
+        }
         let pool = Arc::new(crate::gpu::VarLenGpuPool::<T>::new_with_usage(
             Arc::clone(device),
             &format!("scenedb-var-len-pool-{key:?}"),
             initial_capacity,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
+            usage,
         ));
         let weak_pool = Arc::downgrade(&pool);
         crate::gpu::vram::track(weak_pool);
