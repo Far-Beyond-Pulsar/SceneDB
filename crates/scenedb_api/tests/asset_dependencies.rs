@@ -339,6 +339,8 @@ mod release {
             asset,
             variant: 0,
             revision: 1,
+            first_level: 0,
+            total_levels: 1,
         }
     }
 

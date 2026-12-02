@@ -156,6 +156,7 @@ fn a_staged_texture_arrives_in_bands_and_reads_back_whole() {
             None,
             7,
             Some(Box::new(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst))),
+            None,
         )
         .unwrap();
     assert!(store.texture(slot).is_none(), "vacant until whole");
@@ -171,6 +172,11 @@ fn a_staged_texture_arrives_in_bands_and_reads_back_whole() {
         assert!(frames < 200, "the upload never finished");
     }
     assert!(frames >= 4, "16 KB at 4 KB a frame took {frames} frames");
+    // Finishing collects the completion; it runs once the caller has let go of the lock.
+    assert!(!completed.load(std::sync::atomic::Ordering::SeqCst), "not run under the store's lock");
+    for done in store.take_completed() {
+        done.run();
+    }
     assert!(completed.load(std::sync::atomic::Ordering::SeqCst), "the completion ran");
     let texture = store.texture(slot).expect("whole now");
     for (level, expected) in source.0.iter().enumerate() {
@@ -188,7 +194,7 @@ fn a_replacing_upload_keeps_the_old_texture_until_it_is_whole() {
     let (small_desc, small) = rgba_chain(8, 8);
     let mut store = TextureStore::new(4);
     let slot = store
-        .register_mips_staged(&gpu.device, &small_desc, small.clone(), None, 1, None)
+        .register_mips_staged(&gpu.device, &small_desc, small.clone(), None, 1, None, None)
         .unwrap();
     store.advance_uploads(&gpu.queue, UploadBudget { bytes: usize::MAX, time: None }, None);
     let coarse = store.texture(slot).unwrap().clone();
@@ -196,7 +202,7 @@ fn a_replacing_upload_keeps_the_old_texture_until_it_is_whole() {
 
     let (big_desc, big) = rgba_chain(64, 64);
     let again = store
-        .register_mips_staged(&gpu.device, &big_desc, big.clone(), Some(slot), 1, None)
+        .register_mips_staged(&gpu.device, &big_desc, big.clone(), Some(slot), 1, None, None)
         .unwrap();
     assert_eq!(again, slot, "the same slot");
     store.advance_uploads(&gpu.queue, UploadBudget { bytes: 2048, time: None }, None);
@@ -217,8 +223,8 @@ fn the_nearest_upload_is_written_first_and_leaving_cancels() {
     };
     let (desc, source) = rgba_chain(16, 16);
     let mut store = TextureStore::new(4);
-    let far = store.register_mips_staged(&gpu.device, &desc, source.clone(), None, 10, None).unwrap();
-    let near = store.register_mips_staged(&gpu.device, &desc, source.clone(), None, 20, None).unwrap();
+    let far = store.register_mips_staged(&gpu.device, &desc, source.clone(), None, 10, None, None).unwrap();
+    let near = store.register_mips_staged(&gpu.device, &desc, source.clone(), None, 20, None, None).unwrap();
     // Key 20 is nearer than key 10.
     let rank = |key: u128| if key == 20 { 1.0 } else { 9.0 };
     let report = store.advance_uploads(
@@ -248,8 +254,8 @@ fn a_bad_source_is_refused_before_a_slot_is_taken() {
     short[0].pop();
     let mut store = TextureStore::new(1);
     assert!(store
-        .register_mips_staged(&gpu.device, &desc, Arc::new(Levels(short)), None, 1, None)
+        .register_mips_staged(&gpu.device, &desc, Arc::new(Levels(short)), None, 1, None, None)
         .is_err());
     // The one slot is still free.
-    assert!(store.register_mips_staged(&gpu.device, &desc, source, None, 1, None).is_ok());
+    assert!(store.register_mips_staged(&gpu.device, &desc, source, None, 1, None, None).is_ok());
 }

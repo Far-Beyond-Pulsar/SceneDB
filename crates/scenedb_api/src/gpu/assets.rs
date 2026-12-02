@@ -671,7 +671,60 @@ pub type UploadPriorityFn<'a> = dyn Fn(u128) -> f32 + 'a;
     #[doc(hidden)] pub row: u32,
     #[doc(hidden)] pub total: u64,
     #[doc(hidden)] pub written: u64,
+    /// Levels below this are written band by band; the levels from it on are
+    /// copied from the base texture (`copy`), on the GPU.
+    #[doc(hidden)] pub end_level: u32,
+    /// The copy from the base texture, encoded when the upload was staged and
+    /// submitted once, before the first band.
+    #[doc(hidden)] pub copy: Option<wgpu::CommandBuffer>,
     #[doc(hidden)] pub on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
+}
+
+/// A staged upload that became whole. It already is in its slot; what is left
+/// is its completion callback, which must not run under the store's lock
+/// (the callback takes the shared-texture table's lock, which is taken
+/// before the store's everywhere else). [`TextureStore::take_completed`]
+/// hands these out; [`CompletedUpload::run`] runs the callback.
+pub struct CompletedUpload {
+    #[doc(hidden)] pub slot: u32,
+    #[doc(hidden)] pub texture: wgpu::Texture,
+    #[doc(hidden)] pub on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
+}
+
+impl CompletedUpload {
+    /// The slot the texture is in.
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    /// Runs the completion callback. Call it with no store lock held.
+    pub fn run(mut self) {
+        if let Some(on_complete) = self.on_complete.take() {
+            on_complete(&self.texture);
+        }
+    }
+
+    /// Gives the completion up without running it.
+    #[doc(hidden)]
+    pub fn cancel(mut self) {
+        self.on_complete = None;
+    }
+}
+
+impl Drop for CompletedUpload {
+    /// A completion nobody ran means a texture that is in its slot but never
+    /// became shareable on its device: say so, loudly.
+    fn drop(&mut self) {
+        if self.on_complete.is_some() {
+            eprintln!(
+                "scenedb: the finished upload of texture slot {} was dropped without running \
+                 its completion; after TextureStore::advance_uploads call take_completed and \
+                 run every CompletedUpload (World::advance_texture_uploads and \
+                 shared_textures::advance do)",
+                self.slot
+            );
+        }
+    }
 }
 
 /// SceneDB-owned bindless texture residency (Ownership Law, CONTRACTS C0,
@@ -693,12 +746,30 @@ pub struct TextureStore {
     /// Bytes per nanosecond a band has been written at (a moving average; 0 =
     /// not measured yet): what turns a time budget into a size for the next band.
     #[doc(hidden)] pub upload_rate: f64,
+    /// Uploads that became whole and whose callbacks have not run
+    /// ([`Self::take_completed`]).
+    #[doc(hidden)] pub completed: Vec<CompletedUpload>,
+}
+
+impl Drop for TextureStore {
+    fn drop(&mut self) {
+        // A store going away has nothing to publish its finished uploads to.
+        for done in &mut self.completed {
+            done.on_complete = None;
+        }
+    }
 }
 
 impl TextureStore {
     /// Whether staged uploads are waiting.
     pub fn has_staged_uploads(&self) -> bool {
         !self.staged.is_empty()
+    }
+
+    /// Whether finished uploads wait for their completion to be taken
+    /// ([`Self::take_completed`]).
+    pub fn has_completed_uploads(&self) -> bool {
+        !self.completed.is_empty()
     }
 
     /// The bindless slot table's current extent (one past the highest slot
@@ -770,11 +841,54 @@ pulsar_boundary::boundary! {
         /// otherwise a slot is taken, vacant (`texture(slot)` is `None`) until the
         /// upload completes. A staged upload already waiting for the slot is
         /// replaced. `priority` orders waiting uploads (lowest first; see
-        /// [`UploadPriorityFn`]); `on_complete` runs, under the store's lock, when
-        /// the texture is whole.
+        /// [`UploadPriorityFn`]); `on_complete` runs when the texture is whole, from
+        /// [`CompletedUpload::run`] after [`Self::take_completed`].
         ///
         /// The same checks as [`Self::register_mips`] run before any slot is taken.
-        pub fn register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>) -> Result<u32, TextureError>;
+        ///
+        /// `base` is a whole texture of the same image over a different range of
+        /// levels, and its offset: level `n` of the new texture is level `n - offset`
+        /// of the base (a positive offset grows the range finer, a negative one
+        /// trims it). The levels both cover are copied GPU to GPU, in one command
+        /// buffer encoded now and submitted before the first band; only the levels
+        /// the base lacks are written from `source` (levels the base covers are not
+        /// read from it). A base that cannot be copied (no `COPY_SRC`, another
+        /// format, extents that disagree, levels at the small end it lacks) is
+        /// ignored and everything is written. Textures made here carry `COPY_SRC`
+        /// and `COPY_DST` in addition to the descriptor's usage, so they can be a
+        /// base. `on_complete` runs from [`CompletedUpload::run`], not under the lock.
+        pub fn register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>, base: Option<(wgpu::Texture, i32)>) -> Result<u32, TextureError>;
+        /// A whole texture over `desc`'s levels, made and written before the call
+        /// returns, touching no store: the CPU-heavy half of an in-place change of
+        /// a slot's texture, so no lock need be held while it runs. `base` is as
+        /// for [`Self::register_mips_staged`]. Install the result with
+        /// [`Self::replace`] or [`Self::register_shared`].
+        pub fn make_mips(device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, source: &dyn MipSource, base: Option<(wgpu::Texture, i32)>) -> Result<wgpu::Texture, TextureError>;
+        /// Puts `texture` into the already allocated `slot`, which stays the same
+        /// slot: rows holding its id keep reading the slot, now the new texture.
+        /// The slot's old texture is dropped by the store (a reader holding a
+        /// clone keeps it alive), and an upload staged for the slot, or finished
+        /// but not yet taken, is cancelled. `SlotOutOfRange` if `slot` was never
+        /// allocated, `SlotVacant` for a reserved slot. This is the contract
+        /// in-place changes build on; it does not depend on the free list's order.
+        pub fn replace(&mut self, slot: u32, texture: wgpu::Texture) -> Result<(), TextureError>;
+        /// Drops `slot`'s texture and any upload staged for it, and keeps the
+        /// slot allocated: [`Self::texture`] is `None`, so rows holding its id read
+        /// the reader's fallback, and no other texture can be given the id. Unlike
+        /// [`Self::unregister`], which returns the id for reuse. Vacating a vacant
+        /// slot is fine. `SlotOutOfRange` if never allocated, `SlotVacant` for a
+        /// reserved slot.
+        pub fn vacate(&mut self, slot: u32) -> Result<(), TextureError>;
+        /// Bytes of the staged upload for `slot` already written; `None` if none
+        /// is staged. Zero means no band has been written yet.
+        pub fn staged_written(&self, slot: u32) -> Option<u64>;
+        /// Uploads that became whole since the last call, to be run with no lock
+        /// held ([`CompletedUpload::run`]). [`Self::advance_uploads`] only collects
+        /// them. `World::advance_texture_uploads` and
+        /// `shared_textures::advance` do both.
+        pub fn take_completed(&mut self) -> Vec<CompletedUpload>;
+        /// What `texture` takes in video memory: its levels' blocks, tightly packed.
+        pub fn bytes_of(texture: &wgpu::Texture) -> u64;
         /// The keys the waiting uploads were staged with.
         pub fn staged_keys(&self) -> Vec<u128>;
         /// How many staged uploads wait, and the bytes they still have to write.
@@ -783,7 +897,8 @@ pulsar_boundary::boundary! {
         /// finished texture takes its slot. Always writes at least one band, so a
         /// zero budget still makes progress. `priority` ranks a waiting upload by
         /// the key it was staged with (lower is more urgent); `None` keeps the
-        /// order they were staged in.
+        /// order they were staged in. A finished texture is in its slot when this
+        /// returns, but its `on_complete` has not run: [`Self::take_completed`].
         pub fn advance_uploads(&mut self, queue: &wgpu::Queue, budget: UploadBudget, priority: Option<&UploadPriorityFn<'_>>) -> UploadReport;
         /// Gives an *existing* texture a slot in this store, with no upload.
         ///

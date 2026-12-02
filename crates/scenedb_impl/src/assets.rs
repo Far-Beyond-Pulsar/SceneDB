@@ -915,6 +915,18 @@ impl WorldAssetsImpl for World {
             Err(_) => return Default::default(),
         };
         if staged.is_empty() {
+            // Nothing to write, but a texture finished by a direct
+            // `TextureStore::advance_uploads` may be waiting for its completion.
+            let waiting = store.read().is_ok_and(|store| store.has_completed_uploads());
+            if waiting {
+                let completed = match store.write() {
+                    Ok(mut store) => store.imp_take_completed(),
+                    Err(_) => Vec::new(),
+                };
+                for done in completed {
+                    done.run();
+                }
+            }
             return Default::default();
         }
         self.refresh_scores(&staged);
@@ -932,7 +944,13 @@ impl WorldAssetsImpl for World {
             Some(&priority as &crate::gpu::UploadPriorityFn<'_>),
         );
         let waiting: HashSet<u128> = guard.imp_staged_keys().into_iter().collect();
+        // Completions run with no store lock held: they take the shared-texture
+        // table's lock, which is taken before the store's everywhere else.
+        let completed = guard.imp_take_completed();
         drop(guard);
+        for done in completed {
+            done.run();
+        }
         for id in staged {
             if !waiting.contains(&id.0) {
                 self.assets.scores.remove(&id);

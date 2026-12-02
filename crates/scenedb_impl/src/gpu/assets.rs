@@ -675,6 +675,9 @@ impl StagedUploadGpuAssetsImpl for StagedUpload {
     /// `max_bytes` of them and at least one row. The bytes written, or `None`
     /// when every level is in.
     fn write_band(&mut self, queue: &wgpu::Queue, max_bytes: usize) -> Option<usize> {
+        if self.level >= self.end_level {
+            return None;
+        }
         let (physical, bytes_per_row, rows) = *self.layouts.get(self.level as usize)?;
         let rows_that_fit = (max_bytes as u64 / u64::from(bytes_per_row)).max(1);
         let band_rows = rows_that_fit.min(u64::from(rows - self.row)) as u32;
@@ -719,7 +722,7 @@ impl StagedUploadGpuAssetsImpl for StagedUpload {
 
 /// Per level of `desc`: the physical extent, bytes per row of blocks and rows
 /// of blocks of tightly packed data.
-fn mip_layouts(desc: &wgpu::TextureDescriptor<'_>) -> Vec<(wgpu::Extent3d, u32, u32)> {
+pub(crate) fn mip_layouts(desc: &wgpu::TextureDescriptor<'_>) -> Vec<(wgpu::Extent3d, u32, u32)> {
     let (block_width, block_height) = desc.format.block_dimensions();
     let block_size = desc
         .format
@@ -740,7 +743,140 @@ fn mip_layouts(desc: &wgpu::TextureDescriptor<'_>) -> Vec<(wgpu::Extent3d, u32, 
         .collect()
 }
 
+/// `desc` with the usages a texture needs to be copied from (a base of a later
+/// range change) and written to.
+fn copyable<'a>(desc: &wgpu::TextureDescriptor<'a>) -> wgpu::TextureDescriptor<'a> {
+    let mut desc = desc.clone();
+    desc.usage |= wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    desc
+}
 
+/// The physical extent of level `level` of a texture whose level 0 is `size`.
+fn physical_level(size: wgpu::Extent3d, format: wgpu::TextureFormat, level: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: (size.width >> level).max(1),
+        height: (size.height >> level).max(1),
+        depth_or_array_layers: 1,
+    }
+    .physical_size(format)
+}
+
+/// What copying a base texture into a new one does: the new levels `copy_from..
+/// copy_to` come from the base's levels `n - offset`, the levels below
+/// `copy_from` are written from the texels.
+struct BasePlan {
+    copy_from: u32,
+    copy_to: u32,
+}
+
+/// Which levels of a texture over `desc` a `base` can supply, or `None` when it
+/// cannot supply the levels up to the last one (a block-aligned, whole-level GPU
+/// copy needs the same format and the same extent at each level, and the base
+/// must allow `COPY_SRC`).
+fn plan_base(desc: &wgpu::TextureDescriptor<'_>, base: &(wgpu::Texture, i32)) -> Option<BasePlan> {
+    let (texture, offset) = base;
+    let new_count = i64::from(desc.mip_level_count);
+    let offset = i64::from(*offset);
+    if texture.format() != desc.format
+        || texture.dimension() != wgpu::TextureDimension::D2
+        || texture.sample_count() != 1
+        || !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+    {
+        return None;
+    }
+    let from = offset.max(0);
+    let to = new_count.min(i64::from(texture.mip_level_count()) + offset);
+    // The small end must be covered: only the large levels are written.
+    if to != new_count || from >= to {
+        return None;
+    }
+    let mut copy_from = from as u32;
+    for level in from as u32..to as u32 {
+        let base_level = (i64::from(level) - offset) as u32;
+        if physical_level(desc.size, desc.format, level)
+            != physical_level(texture.size(), texture.format(), base_level)
+        {
+            copy_from = level + 1;
+        }
+    }
+    (i64::from(copy_from) < to).then_some(BasePlan { copy_from, copy_to: to as u32 })
+}
+
+/// The command buffer copying `plan`'s levels of `base` into `texture`.
+fn encode_base_copy(
+    device: &wgpu::Device,
+    texture: &wgpu::Texture,
+    desc: &wgpu::TextureDescriptor<'_>,
+    base: &(wgpu::Texture, i32),
+    plan: &BasePlan,
+) -> wgpu::CommandBuffer {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("scenedb texture range change"),
+    });
+    for level in plan.copy_from..plan.copy_to {
+        let base_level = (i64::from(level) - i64::from(base.1)) as u32;
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &base.0,
+                mip_level: base_level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            physical_level(desc.size, desc.format, level),
+        );
+    }
+    encoder.finish()
+}
+
+/// Checks `source` against `desc` the way [`TextureStore::register_mips`] checks
+/// its levels, and returns the layouts.
+fn check_source(
+    desc: &wgpu::TextureDescriptor<'_>,
+    source: &dyn MipSource,
+) -> Result<Vec<(wgpu::Extent3d, u32, u32)>, TextureError> {
+    assert_eq!(
+        (desc.dimension, desc.size.depth_or_array_layers, desc.sample_count),
+        (wgpu::TextureDimension::D2, 1, 1),
+        "TextureStore takes a single-layer, single-sample 2D texture"
+    );
+    if source.level_count() != desc.mip_level_count {
+        return Err(TextureError::MipCountMismatch);
+    }
+    let layouts = mip_layouts(desc);
+    for (level, (_, bytes_per_row, rows)) in layouts.iter().enumerate() {
+        if source.level(level as u32).len() != (*bytes_per_row as usize) * (*rows as usize) {
+            return Err(TextureError::MipSizeMismatch);
+        }
+    }
+    Ok(layouts)
+}
+
+/// Drops the finished uploads waiting for `slot`, their callbacks unrun (the
+/// slot was replaced or given up, so there is nothing to publish).
+fn cancel_completed(completed: &mut Vec<CompletedUpload>, slot: u32) {
+    let mut index = 0;
+    while index < completed.len() {
+        if completed[index].slot == slot {
+            completed.remove(index).cancel();
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// What a texture over `desc` takes in video memory: its levels' blocks.
+pub(crate) fn descriptor_bytes(desc: &wgpu::TextureDescriptor<'_>) -> u64 {
+    mip_layouts(desc)
+        .iter()
+        .map(|(_, bytes_per_row, rows)| u64::from(*bytes_per_row) * u64::from(*rows))
+        .sum()
+}
 
 pub(crate) trait TextureStoreGpuAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
@@ -752,7 +888,19 @@ pub(crate) trait TextureStoreGpuAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_register_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, mips: &[&[u8]]) -> Result<u32, TextureError>;
     #[allow(dead_code, clippy::all)]
-    fn imp_register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>) -> Result<u32, TextureError>;
+    fn imp_register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>, base: Option<(wgpu::Texture, i32)>) -> Result<u32, TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_make_mips(device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, source: &dyn MipSource, base: Option<(wgpu::Texture, i32)>) -> Result<wgpu::Texture, TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_replace(&mut self, slot: u32, texture: wgpu::Texture) -> Result<(), TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_vacate(&mut self, slot: u32) -> Result<(), TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_staged_written(&self, slot: u32) -> Option<u64>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_take_completed(&mut self) -> Vec<CompletedUpload>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_bytes_of(texture: &wgpu::Texture) -> u64;
     #[allow(dead_code, clippy::all)]
     fn imp_staged_keys(&self) -> Vec<u128>;
     #[allow(dead_code, clippy::all)]
@@ -788,6 +936,7 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             upload_count: 0,
             staged: Vec::new(),
             upload_rate: 0.0,
+            completed: Vec::new(),
         }
     }
 
@@ -925,7 +1074,7 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
 
         let slot = self.allocate_slot()?;
         let _vram_owner = super::vram::owner();
-        let texture = device.create_texture(desc);
+        let texture = device.create_texture(&copyable(desc));
         for (level, (data, (physical, bytes_per_row, rows))) in
             mips.iter().zip(&layouts).enumerate()
         {
@@ -960,8 +1109,8 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
     /// otherwise a slot is taken, vacant (`texture(slot)` is `None`) until the
     /// upload completes. A staged upload already waiting for the slot is
     /// replaced. `priority` orders waiting uploads (lowest first; see
-    /// [`UploadPriorityFn`]); `on_complete` runs, under the store's lock, when
-    /// the texture is whole.
+    /// [`UploadPriorityFn`]); `on_complete` runs when the texture is whole, from
+    /// [`CompletedUpload::run`] after [`Self::take_completed`].
     ///
     /// The same checks as [`Self::register_mips`] run before any slot is taken.
      fn imp_register_mips_staged(
@@ -972,21 +1121,9 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
         replace: Option<u32>,
         key: u128,
         on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
+        base: Option<(wgpu::Texture, i32)>,
     ) -> Result<u32, TextureError> {
-        assert_eq!(
-            (desc.dimension, desc.size.depth_or_array_layers, desc.sample_count),
-            (wgpu::TextureDimension::D2, 1, 1),
-            "TextureStore::register_mips_staged takes a single-layer, single-sample 2D texture"
-        );
-        if source.level_count() != desc.mip_level_count {
-            return Err(TextureError::MipCountMismatch);
-        }
-        let layouts = mip_layouts(desc);
-        for (level, (_, bytes_per_row, rows)) in layouts.iter().enumerate() {
-            if source.level(level as u32).len() != (*bytes_per_row as usize) * (*rows as usize) {
-                return Err(TextureError::MipSizeMismatch);
-            }
-        }
+        let layouts = check_source(desc, &*source)?;
         let slot = match replace {
             Some(slot) => {
                 if slot >= self.next {
@@ -1000,12 +1137,24 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
         if index >= self.textures.len() {
             self.textures.resize_with(index + 1, || None);
         }
-        // A newer upload for the slot makes an older, unfinished one moot.
+        // A newer upload for the slot makes an older, unfinished one moot, and
+        // so a finished one whose completion was not taken yet.
         self.staged.retain(|job| job.slot != slot);
+        cancel_completed(&mut self.completed, slot);
         let _vram_owner = super::vram::owner();
-        let texture = device.create_texture(desc);
+        let desc = copyable(desc);
+        let texture = device.create_texture(&desc);
+        let plan = base.as_ref().and_then(|base| plan_base(&desc, base));
+        let (end_level, copy) = match (&base, &plan) {
+            (Some(base), Some(plan)) => (
+                plan.copy_from,
+                Some(encode_base_copy(device, &texture, &desc, base, plan)),
+            ),
+            _ => (desc.mip_level_count, None),
+        };
         let total: u64 = layouts
             .iter()
+            .take(end_level as usize)
             .map(|(_, bytes_per_row, rows)| u64::from(*bytes_per_row) * u64::from(*rows))
             .sum();
         self.staged.push(StagedUpload {
@@ -1018,9 +1167,118 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             row: 0,
             total,
             written: 0,
+            end_level,
+            copy,
             on_complete,
         });
         Ok(slot)
+    }
+
+    /// A whole texture over `desc`'s levels, made and written before the call
+    /// returns, touching no store.
+     fn imp_make_mips(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        desc: &wgpu::TextureDescriptor<'_>,
+        source: &dyn MipSource,
+        base: Option<(wgpu::Texture, i32)>,
+    ) -> Result<wgpu::Texture, TextureError> {
+        let layouts = check_source(desc, source)?;
+        let _vram_owner = super::vram::owner();
+        let desc = copyable(desc);
+        let texture = device.create_texture(&desc);
+        let plan = base.as_ref().and_then(|base| plan_base(&desc, base));
+        let end_level = match (&base, &plan) {
+            (Some(base), Some(plan)) => {
+                queue.submit([encode_base_copy(device, &texture, &desc, base, plan)]);
+                plan.copy_from
+            }
+            _ => desc.mip_level_count,
+        };
+        for (level, (physical, bytes_per_row, rows)) in
+            layouts.iter().enumerate().take(end_level as usize)
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                source.level(level as u32),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(*bytes_per_row),
+                    rows_per_image: Some(*rows),
+                },
+                *physical,
+            );
+        }
+        Ok(texture)
+    }
+
+    /// Puts `texture` into the allocated `slot`, which stays that slot.
+     fn imp_replace(&mut self, slot: u32, texture: wgpu::Texture) -> Result<(), TextureError> {
+        if slot >= self.next {
+            return Err(TextureError::SlotOutOfRange);
+        }
+        if slot < self.reserved {
+            return Err(TextureError::SlotVacant);
+        }
+        let index = slot as usize;
+        if index >= self.textures.len() {
+            self.textures.resize_with(index + 1, || None);
+        }
+        self.staged.retain(|job| job.slot != slot);
+        cancel_completed(&mut self.completed, slot);
+        self.textures[index] = Some(texture);
+        Ok(())
+    }
+
+    /// Drops `slot`'s texture and keeps the slot allocated.
+     fn imp_vacate(&mut self, slot: u32) -> Result<(), TextureError> {
+        if slot >= self.next {
+            return Err(TextureError::SlotOutOfRange);
+        }
+        if slot < self.reserved {
+            return Err(TextureError::SlotVacant);
+        }
+        self.staged.retain(|job| job.slot != slot);
+        cancel_completed(&mut self.completed, slot);
+        if let Some(entry) = self.textures.get_mut(slot as usize) {
+            *entry = None;
+        }
+        Ok(())
+    }
+
+    /// Bytes of the staged upload for `slot` already written.
+     fn imp_staged_written(&self, slot: u32) -> Option<u64> {
+        self.staged
+            .iter()
+            .find(|job| job.slot == slot)
+            .map(|job| job.written)
+    }
+
+    /// Uploads that became whole since the last call.
+     fn imp_take_completed(&mut self) -> Vec<CompletedUpload> {
+        std::mem::take(&mut self.completed)
+    }
+
+    /// What `texture` takes in video memory.
+     fn imp_bytes_of(texture: &wgpu::Texture) -> u64 {
+        let format = texture.format();
+        let (block_width, block_height) = format.block_dimensions();
+        let Some(block_size) = format.block_copy_size(None) else {
+            return 0;
+        };
+        (0..texture.mip_level_count())
+            .map(|level| {
+                let physical = physical_level(texture.size(), format, level);
+                u64::from(physical.width / block_width)
+                    * u64::from(physical.height / block_height)
+                    * u64::from(block_size)
+            })
+            .sum()
     }
 
     /// The keys the waiting uploads were staged with.
@@ -1078,6 +1336,11 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
                     room = room.min(((left * rate) as usize).max(MIN_BAND));
                 }
                 let band_started = std::time::Instant::now();
+                // The levels a base texture supplies are copied on the GPU, in
+                // one submission, before the first band is written.
+                if let Some(copy) = job.copy.take() {
+                    queue.submit([copy]);
+                }
                 let Some(written) = job.write_band(queue, room) else {
                     break;
                 };
@@ -1097,12 +1360,17 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             report.finished += 1;
             finished.push(job);
         }
+        // The texture is in its slot now. Its completion is kept for the caller
+        // to run once the store's lock is released: the callback takes the
+        // shared-texture table's lock, which is taken before this store's.
         for job in finished {
             self.upload_count += 1;
-            if let Some(on_complete) = job.on_complete {
-                on_complete(&job.texture);
-            }
-            self.textures[job.slot as usize] = Some(job.texture);
+            self.textures[job.slot as usize] = Some(job.texture.clone());
+            self.completed.push(CompletedUpload {
+                slot: job.slot,
+                texture: job.texture,
+                on_complete: job.on_complete,
+            });
         }
         report.waiting = self.staged.len();
         report
@@ -1157,6 +1425,7 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
         // cancels it.
         let staged = self.staged.len();
         self.staged.retain(|job| job.slot != slot);
+        cancel_completed(&mut self.completed, slot);
         let was_staged = self.staged.len() != staged;
         let entry = self
             .textures
@@ -1205,6 +1474,12 @@ pub(crate) const API_GPU_ASSETS_TEXTURESTORE: pulsar_scenedb::gpu::assets::Textu
     register: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register,
     register_mips: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_mips,
     register_mips_staged: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_mips_staged,
+    make_mips: <TextureStore as TextureStoreGpuAssetsImpl>::imp_make_mips,
+    replace: <TextureStore as TextureStoreGpuAssetsImpl>::imp_replace,
+    vacate: <TextureStore as TextureStoreGpuAssetsImpl>::imp_vacate,
+    staged_written: <TextureStore as TextureStoreGpuAssetsImpl>::imp_staged_written,
+    take_completed: <TextureStore as TextureStoreGpuAssetsImpl>::imp_take_completed,
+    bytes_of: <TextureStore as TextureStoreGpuAssetsImpl>::imp_bytes_of,
     staged_keys: <TextureStore as TextureStoreGpuAssetsImpl>::imp_staged_keys,
     staged_backlog: <TextureStore as TextureStoreGpuAssetsImpl>::imp_staged_backlog,
     advance_uploads: <TextureStore as TextureStoreGpuAssetsImpl>::imp_advance_uploads,

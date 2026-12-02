@@ -16,6 +16,7 @@ pub use assets::ArenaError;
 pub use assets::ClusterBuffer;
 pub use assets::ClusterError;
 pub use assets::ClusterNode;
+pub use assets::CompletedUpload;
 pub use assets::GeometryArena;
 pub use assets::MaterialError;
 pub use assets::MaterialRegistry;

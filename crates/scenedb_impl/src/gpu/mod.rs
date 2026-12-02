@@ -73,7 +73,7 @@ pub(crate) fn test_device() -> (wgpu::Device, wgpu::Queue) {
 }
 
 pub use assets::{
-    ArenaError, ClusterBuffer, ClusterError, ClusterNode, GeometryArena, MaterialError,
+    ArenaError, ClusterBuffer, ClusterError, ClusterNode, CompletedUpload, GeometryArena, MaterialError,
     MaterialRegistry, MaterialRow, MeshError, MeshMetadata, MeshRegistry, MeshletBuffer,
     MeshletEntry, MeshletError, MipSource, TextureError, TextureStore, UploadBudget,
     UploadPriorityFn, UploadReport, CLUSTER_BUFFER_KEY,
