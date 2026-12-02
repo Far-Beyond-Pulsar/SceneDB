@@ -943,21 +943,24 @@ impl TextureStore {
         self.max_slots.saturating_sub(self.reserved)
     }
 
-    /// The old name of [`Self::id_count`]: before ids were virtual, a row's slot
-    /// was its index in the bound table and this was the extent a table had to
-    /// cover. Kept until the consumers read the journal (phase C): a consumer that
-    /// loops `0..slot_count()` calling `texture(slot)` still finds every texture
-    /// whose handle has generation 0 (a handle is the id while its generation is
-    /// 0), but sees none whose id was released and reused, and sizes its table by
-    /// ids, not by the physical table. Use [`Self::changes_since`] and
-    /// [`Self::texture_at`].
-    pub fn slot_count(&self) -> u32 {
-        self.id_count()
-    }
-
     /// How many released ids wait before they can be handed out again.
     pub fn quarantined_ids(&self) -> usize {
         self.quarantine.len()
+    }
+
+    /// Ids held by a texture right now (a texture that gave its video memory back
+    /// still holds its id): allocated, not released. Ids are not scarce
+    /// ([`MAX_TEXTURE_IDS`]); this is what a report says next to the physical
+    /// slots ([`Self::slots_in_use`]).
+    pub fn ids_in_use(&self) -> u32 {
+        let spoken_for = 1 + self.free_ids.len() + self.quarantine.len();
+        (self.entries.len()).saturating_sub(spoken_for) as u32
+    }
+
+    /// How many [`Self::advance_uploads`] calls a released id waits before it can be
+    /// handed out again ([`Self::set_id_quarantine`]).
+    pub fn id_quarantine(&self) -> u32 {
+        self.quarantine_ticks
     }
 
     /// Test 13 instrumentation: the teardown gate asserts these do not move

@@ -135,7 +135,7 @@ pub enum SharedTextureError {
     /// request.
     Produce(String),
     /// The store refused the texture; `slots` is the size of its physical table
-    /// (`TextureStore::physical_capacity`). `PhysicalSlotsExhausted` is the table
+    /// (`TextureStore::slot_capacity`: the reserved ones excluded). `PhysicalSlotsExhausted` is the table
     /// being full: the owner evicts something and asks again; the owner's
     /// `produce` has not run for a request that needed a new physical slot.
     Store { error: TextureError, slots: u32 },

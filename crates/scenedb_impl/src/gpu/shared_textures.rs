@@ -75,7 +75,7 @@ fn normalize(request: TextureRequest) -> Result<TextureRequest, SharedTextureErr
 fn store_error(store: &TextureStore, error: TextureError) -> SharedTextureError {
     SharedTextureError::Store {
         error,
-        slots: store.physical_capacity(),
+        slots: store.slot_capacity(),
     }
 }
 
@@ -219,7 +219,7 @@ fn finish(
     // New level n is the base's level n - (base first - new first).
     let base = base.map(|(texture, first)| (texture, first as i32 - request.first_level as i32));
     let owner = Arc::downgrade(&texture_store);
-    let slots_now = || texture_store.read().map_or(0, |store| store.physical_capacity());
+    let slots_now = || texture_store.read().map_or(0, |store| store.slot_capacity());
 
     match upload {
         TextureUpload::Whole => {

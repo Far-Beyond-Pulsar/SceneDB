@@ -250,7 +250,7 @@ fn a_new_revision_takes_the_old_ones_place_and_release_gives_slots_back() {
     assert!(
         matches!(
             full,
-            Err(SharedTextureError::Store { error: TextureError::PhysicalSlotsExhausted, slots: 3 })
+            Err(SharedTextureError::Store { error: TextureError::PhysicalSlotsExhausted, slots: 2 })
         ),
         "{full:?}"
     );
@@ -1463,7 +1463,7 @@ fn a_request_that_needs_a_physical_slot_is_refused_before_the_owner_makes_texels
         assert!(
             matches!(
                 refused,
-                Err(SharedTextureError::Store { error: TextureError::PhysicalSlotsExhausted, slots: 3 })
+                Err(SharedTextureError::Store { error: TextureError::PhysicalSlotsExhausted, slots: 2 })
             ),
             "{refused:?}"
         );
