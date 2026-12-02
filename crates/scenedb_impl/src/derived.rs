@@ -131,6 +131,37 @@ fn read_cached(path: &Path, key: u128, version: u32) -> Option<Vec<u8>> {
     Some(bytes[HEADER_LEN..].to_vec())
 }
 
+/// Byte ranges `(offset, length)` of the payload of the cache file at `path`, read without
+/// reading the rest: `None` when the file is not a whole cache file for `key` and `version`, or a
+/// range lies past the payload. The header is checked as [`read_cached`] checks it.
+fn read_cached_ranges(path: &Path, key: u128, version: u32, ranges: &[(u64, usize)]) -> Option<Vec<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_length = file.metadata().ok()?.len();
+    let mut header = [0u8; HEADER_LEN];
+    file.read_exact(&mut header).ok()?;
+    if header[..4] != MAGIC {
+        return None;
+    }
+    let stored_version = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    let length = u64::from_le_bytes(header[8..16].try_into().ok()?);
+    let stored_key = u64::from_le_bytes(header[16..24].try_into().ok()?);
+    if stored_version != version || stored_key != key as u64 || file_length != HEADER_LEN as u64 + length {
+        return None;
+    }
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(offset, count) in ranges {
+        if offset.checked_add(count as u64)? > length {
+            return None;
+        }
+        file.seek(SeekFrom::Start(HEADER_LEN as u64 + offset)).ok()?;
+        let mut bytes = vec![0u8; count];
+        file.read_exact(&mut bytes).ok()?;
+        out.push(bytes);
+    }
+    Some(out)
+}
+
 fn write_cached(
     path: &Path,
     key: u128,
@@ -223,6 +254,7 @@ pub(crate) const API_DERIVED_FREE: pulsar_scenedb::derived::DerivedFreeFns = pul
     key_of,
     file_of,
     read_cached,
+    read_cached_ranges,
     write_cached,
     prune_derived_cache,
     forget_derived,

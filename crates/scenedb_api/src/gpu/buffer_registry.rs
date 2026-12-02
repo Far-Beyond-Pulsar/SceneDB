@@ -353,13 +353,13 @@ pulsar_boundary::boundary! {
         /// stays bespoke" section.
         ///
         /// `slot_capacity` is the array's current slot-table extent (e.g.
-        /// `TextureStore::slot_count()`) — stored for introspection via
+        /// `TextureStore::physical_extent()`) — stored for introspection via
         /// [`Self::texture_array_slot_capacity`], not bounds-checked here. Safe
         /// to call again with a larger `slot_capacity` as the table grows (a
         /// compatible re-registration, same as a row buffer's growth) — smaller
         /// or equal is also accepted (never shrinks the stored value below what
         /// growth already recorded is not enforced; callers should pass the
-        /// current true extent each time, matching `TextureStore::slot_count`'s
+        /// current true extent each time, matching `TextureStore::physical_extent`'s
         /// own monotonically-nondecreasing contract).
         pub fn register_texture_array(&self, key: BufferKey, slot_capacity: u32, access: BufferAccess) -> Result<(), BufferRegistrationError>;
         /// Whether `key` is registered as a texture array (see

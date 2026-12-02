@@ -8,6 +8,7 @@
 extern crate scenedb_api as pulsar_scenedb;
 
 use pulsar_scenedb::gpu::{ArenaError, ClusterBuffer, ClusterError, ClusterNode, EngineGpuContext, GeometryArena, MaterialError, MaterialRegistry, MaterialRow, MeshError, MeshMetadata, MeshRegistry, MeshletBuffer, MeshletEntry, MeshletError, TextureError, TextureStore};
+use pulsar_scenedb::gpu::texture_entry;
 use std::sync::Arc;
 
 /// Byte view of `MeshMetadata` entries for readback comparison. Mirrors the
@@ -925,7 +926,7 @@ fn readback_texture(
 }
 
 #[test]
-fn register_two_textures_get_slots_0_and_1() {
+fn register_two_textures_get_distinct_ids_and_physical_slots() {
     let ctx = test_context();
     let mut store = TextureStore::new(16);
     let slot_a = store
@@ -934,8 +935,12 @@ fn register_two_textures_get_slots_0_and_1() {
     let slot_b = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[5u8, 6, 7, 8])
         .expect("second register");
-    assert_eq!((slot_a, slot_b), (0, 1));
-    assert_eq!(store.slot_count(), 2);
+    // Id 0 is the fallback and never handed out; the generation starts at 0.
+    assert_eq!((slot_a, slot_b), (1, 2));
+    assert_eq!(store.id_count(), 3, "the fallback id counts");
+    // Physical slot 0 is never handed out either: it means "no texture".
+    assert_eq!(store.entry(1).unwrap().physical, 1);
+    assert_eq!(store.entry(2).unwrap().physical, 2);
     assert_eq!(store.upload_count(), 2);
 }
 
@@ -946,23 +951,23 @@ fn texture_is_present_after_register_and_absent_after_unregister() {
     let slot = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[9u8, 9, 9, 9])
         .expect("register");
-    assert!(store.texture(slot).is_some(), "texture(slot) present right after register");
+    assert!(store.texture(slot).is_some(), "texture(handle) present right after register");
 
     store.unregister(slot).expect("unregister");
-    assert!(store.texture(slot).is_none(), "texture(slot) absent after unregister — dropped, not just marked");
+    assert!(store.texture(slot).is_none(), "texture(handle) absent after unregister — dropped, not just marked");
 }
 
 #[test]
-fn unregister_then_register_recycles_the_slot_lifo() {
+fn unregister_then_register_recycles_the_id_lifo_with_a_new_generation() {
     let ctx = test_context();
     let mut store = TextureStore::new(16);
+    store.set_id_quarantine(0);
     let slot_a = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[1u8, 1, 1, 1])
         .expect("first register");
     let slot_b = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[2u8, 2, 2, 2])
         .expect("second register");
-    assert_eq!((slot_a, slot_b), (0, 1));
 
     // Free b then a (LIFO order: a freed last, so a is recycled first).
     store.unregister(slot_b).expect("unregister b");
@@ -971,25 +976,31 @@ fn unregister_then_register_recycles_the_slot_lifo() {
     let slot_c = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[3u8, 3, 3, 3])
         .expect("recycled register");
-    assert_eq!(slot_c, slot_a, "LIFO free list hands back the most-recently-freed slot first");
-    assert_eq!(store.slot_count(), 2, "recycling must not grow the slot table extent");
+    assert_eq!(texture_entry::handle_id(slot_c), texture_entry::handle_id(slot_a), "LIFO free list hands back the most-recently-freed id first");
+    assert_eq!(texture_entry::handle_generation(slot_c), texture_entry::handle_generation(slot_a) + 1, "a reused id has a new generation");
+    assert!(store.texture(slot_a).is_none(), "the old handle is stale: it does not show the new texture");
+    assert!(store.texture(slot_c).is_some());
+    assert_eq!(store.id_count(), 3, "recycling must not grow the id table");
 }
 
 #[test]
 fn small_store_exhaustion_is_a_hard_error() {
     let ctx = test_context();
-    let mut store = TextureStore::new(1);
+    // Two physical slots, one reserved: one texture can be bound.
+    let mut store = TextureStore::new(2);
     assert!(store.register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[0u8; 4]).is_ok());
     assert_eq!(store.upload_count(), 1);
+    let ids = store.id_count();
     let err = store.register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[0u8; 4]);
-    assert_eq!(err, Err(TextureError::SlotsExhausted));
+    assert_eq!(err, Err(TextureError::PhysicalSlotsExhausted));
     // Test 13 (M3-α T7): a rejected registration (no `write_texture` ever
-    // reached) must not move the counter.
-    assert_eq!(store.upload_count(), 1, "rejected registration (slots exhausted) does not increment");
+    // reached) must not move the counter, and takes no id.
+    assert_eq!(store.upload_count(), 1, "rejected registration (table full) does not increment");
+    assert_eq!(store.id_count(), ids, "a refused registration allocates no id");
 }
 
 #[test]
-fn unregister_an_already_vacant_slot_is_an_error() {
+fn unregister_an_already_released_handle_is_an_error() {
     let ctx = test_context();
     let mut store = TextureStore::new(16);
     let slot = store
@@ -997,20 +1008,20 @@ fn unregister_an_already_vacant_slot_is_an_error() {
         .expect("register");
     store.unregister(slot).expect("first unregister succeeds");
     let err = store.unregister(slot);
-    assert_eq!(err, Err(TextureError::SlotVacant), "second unregister of the same slot must fail");
+    assert_eq!(err, Err(TextureError::StaleHandle), "second unregister of the same handle must fail");
 }
 
 #[test]
-fn unregister_a_slot_beyond_the_allocated_range_is_an_error() {
+fn unregister_a_handle_beyond_the_allocated_range_is_an_error() {
     let ctx = test_context();
     let mut store = TextureStore::new(16);
     store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[0u8; 4])
         .expect("register");
-    // Only slot 0 has ever been allocated — slot 5 is out of range, not
-    // merely vacant.
-    let err = store.unregister(5);
+    // Only id 1 has ever been allocated — id 5 is out of range, not merely stale.
+    let err = store.unregister(texture_entry::pack_handle(5, 0));
     assert_eq!(err, Err(TextureError::SlotOutOfRange));
+    assert_eq!(store.unregister(0), Err(TextureError::SlotVacant), "the fallback id cannot be released");
 }
 
 #[test]
@@ -1035,15 +1046,15 @@ fn registered_texture_readback_is_byte_exact_with_row_padding() {
 }
 
 /// Task 5 review follow-up: a free-list-duplication regression test. Kills an
-/// implementation that pushes a slot onto the free list BEFORE its
-/// `SlotVacant`/`SlotOutOfRange` check fails — such a bug would make
-/// `unregister`'s SECOND (erroring) call on an already-vacant slot silently
-/// duplicate that slot in the free list, so two subsequent `register` calls
-/// would hand out the SAME slot id twice instead of two distinct ones.
+/// implementation that queues an id for reuse BEFORE its `StaleHandle` check
+/// fails — such a bug would make `unregister`'s SECOND (erroring) call on an
+/// already-released handle silently duplicate that id in the free list, so two
+/// subsequent `register` calls would hand out the SAME id twice.
 #[test]
 fn unregister_error_paths_do_not_duplicate_the_free_list() {
     let ctx = test_context();
     let mut store = TextureStore::new(16);
+    store.set_id_quarantine(0);
 
     let slot_a = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[1u8, 1, 1, 1])
@@ -1051,35 +1062,28 @@ fn unregister_error_paths_do_not_duplicate_the_free_list() {
     let slot_b = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[2u8, 2, 2, 2])
         .expect("register b");
-    assert_eq!((slot_a, slot_b), (0, 1));
+    assert_ne!(slot_a, slot_b);
 
     store.unregister(slot_a).expect("first unregister of a succeeds");
-    // Second unregister of the same (now-vacant) slot must error AND must
-    // not push a second copy of `slot_a` onto the free list.
+    // Second unregister of the same (now-released) handle must error AND must
+    // not queue a second copy of a's id.
     let err = store.unregister(slot_a);
-    assert_eq!(err, Err(TextureError::SlotVacant));
+    assert_eq!(err, Err(TextureError::StaleHandle));
 
-    // `slot_b` stays REGISTERED. The free list must now hold exactly one
-    // entry: {slot_a}. A dup-push bug would make it {slot_a, slot_a}, and
-    // because recycling is LIFO, unregistering anything else here would
-    // stack on top and BURY the duplicate — two registers would then pop
-    // distinct slots and this test would pass vacuously (the flaw in this
-    // test's first version, caught by mutation in the Task 6 review).
-    // With only the (possibly duplicated) slot_a entry present, the second
-    // register below is forced to hit either the mint path (correct: a new
-    // slot id) or the duplicate (bug: slot_a again).
+    // `slot_b` stays REGISTERED. Only a's id is free (possibly twice, in a
+    // buggy store); the second register below must mint a new id.
     let slot_c = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[3u8, 3, 3, 3])
         .expect("register c (recycled)");
     let slot_d = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[4u8, 4, 4, 4])
         .expect("register d (minted)");
-    assert_eq!(slot_c, slot_a, "c must recycle a's slot (LIFO)");
-    assert_ne!(slot_c, slot_d, "a duplicated free-list entry would hand out the same slot twice");
+    assert_eq!(texture_entry::handle_id(slot_c), texture_entry::handle_id(slot_a), "c must recycle a's id (LIFO)");
+    assert_ne!(texture_entry::handle_id(slot_c), texture_entry::handle_id(slot_d), "a duplicated free-list entry would hand out the same id twice");
     assert_eq!(
-        store.slot_count(),
-        3,
-        "d must be a freshly minted slot (extent grows to 3) — a dup-push impl would recycle slot_a twice and leave the extent at 2"
+        store.id_count(),
+        4,
+        "d must be a freshly minted id (extent grows to 4) — a dup-push impl would recycle a's id twice and leave the extent at 3"
     );
 }
 
@@ -1488,12 +1492,13 @@ fn a_texture_can_be_shared_between_stores_without_a_second_upload() {
     let ctx = test_context();
     let mut first = TextureStore::new(16);
     let mut second = TextureStore::new(16);
+    second.set_id_quarantine(0);
     let slot_a = first
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[1u8, 2, 3, 4])
         .expect("first register uploads");
     let shared = first.texture(slot_a).expect("resident").clone();
 
-    let slot_b = second.register_shared(shared).expect("adopt");
+    let slot_b = second.register_shared(shared, 0).expect("adopt");
     assert_eq!(first.upload_count(), 1);
     assert_eq!(second.upload_count(), 0, "adopting a texture uploads nothing");
     assert_eq!(
@@ -1502,15 +1507,15 @@ fn a_texture_can_be_shared_between_stores_without_a_second_upload() {
         "both stores hold the same GPU texture"
     );
 
-    // The adopted slot behaves like any other: it can be dropped and recycled,
+    // The adopted id behaves like any other: it can be dropped and recycled,
     // and dropping it from one store leaves the other's texture alive.
     second.unregister(slot_b).expect("unregister");
     assert!(second.texture(slot_b).is_none());
     assert!(first.texture(slot_a).is_some());
     let reused = second
-        .register_shared(first.texture(slot_a).unwrap().clone())
+        .register_shared(first.texture(slot_a).unwrap().clone(), 0)
         .expect("recycled");
-    assert_eq!(reused, slot_b, "the freed slot is reused");
+    assert_eq!(texture_entry::handle_id(reused), texture_entry::handle_id(slot_b), "the freed id is reused");
 }
 
 #[test]
@@ -1521,29 +1526,32 @@ fn adopting_a_texture_into_a_full_store_is_a_hard_error() {
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[0u8; 4])
         .expect("register");
     let texture = source.texture(slot).unwrap().clone();
-    let mut tiny = TextureStore::new(1);
-    tiny.register_shared(texture.clone()).expect("fits");
-    assert_eq!(tiny.register_shared(texture), Err(TextureError::SlotsExhausted));
+    // Two physical slots, one reserved.
+    let mut tiny = TextureStore::new(2);
+    tiny.register_shared(texture.clone(), 0).expect("fits");
+    assert_eq!(tiny.register_shared(texture, 0), Err(TextureError::PhysicalSlotsExhausted));
 }
 
 #[test]
 fn reserved_slots_are_never_handed_out_or_recycled() {
     let ctx = test_context();
-    let mut store = TextureStore::with_reserved_slots(16, 1);
-    assert_eq!(store.slot_count(), 1, "the reserved slot is part of the table's extent");
-    assert!(store.texture(0).is_none(), "a reserved slot holds no texture");
-    assert_eq!(store.unregister(0), Err(TextureError::SlotVacant), "a reserved slot cannot be released into the free list");
+    let mut store = TextureStore::with_reserved_slots(16, 2);
+    store.set_id_quarantine(0);
+    assert_eq!(store.physical_extent(), 2, "the reserved slots are part of the table's extent");
+    assert!(store.texture_at(0).is_none() && store.texture_at(1).is_none(), "a reserved slot holds no texture");
+    assert!(store.texture(0).is_none(), "id 0 is the fallback");
+    assert_eq!(store.unregister(0), Err(TextureError::SlotVacant), "the fallback id cannot be released");
 
     let first = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[1u8, 1, 1, 1])
         .expect("register");
-    assert_eq!(first, 1, "the first texture takes the first slot after the reserved ones");
+    assert_eq!(store.entry(texture_entry::handle_id(first)).unwrap().physical, 2, "the first texture takes the first slot after the reserved ones");
     store.unregister(first).expect("unregister");
     let again = store
         .register(ctx.device(), ctx.queue(), &rgba_desc(1, 1), &[2u8, 2, 2, 2])
         .expect("recycled register");
-    assert_eq!(again, 1, "recycling hands back the freed slot, never a reserved one");
-    assert_eq!(store.slot_count(), 2);
+    assert_eq!(store.entry(texture_entry::handle_id(again)).unwrap().physical, 2, "recycling hands back the freed slot, never a reserved one");
+    assert_eq!(store.physical_extent(), 3);
 }
 
 #[test]

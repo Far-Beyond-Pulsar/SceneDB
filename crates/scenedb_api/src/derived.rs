@@ -122,6 +122,22 @@ pub fn derive_cached(
     Ok(payload)
 }
 
+/// Byte ranges `(offset, length)` of the derived payload of `request`, read from its cache file
+/// without reading the rest of the file: how a consumer that needs a part of a large derived
+/// form (a tile of a cooked texture) does not load the whole. `None` when no cache is set, the
+/// file is not there or does not match the source and settings ([`derive_cached`] makes it), or a
+/// range lies past the payload.
+pub fn derived_ranges(request: &DerivedRequest, ranges: &[(u64, usize)]) -> Option<Vec<Vec<u8>>> {
+    let dir = derived_cache_dir()?;
+    let (length, modified) = source_stamp(request.source).ok()?;
+    let key = key_of(request, length, modified);
+    let path = file_of(&dir, request.kind, key);
+    let bytes = read_cached_ranges(&path, key, request.version, ranges)?;
+    let mut state = state();
+    state.bytes_read += bytes.iter().map(|part| part.len() as u64).sum::<u64>();
+    Some(bytes)
+}
+
 /// What [`prune_derived_cache`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruneReport {
@@ -150,6 +166,10 @@ pulsar_boundary::boundary! {
         pub fn file_of(dir: &Path, kind: &str, key: u128) -> PathBuf;
         #[doc(hidden)]
         pub fn read_cached(path: &Path, key: u128, version: u32) -> Option<Vec<u8>>;
+        /// Ranges `(offset, length)` of a cache file's payload, read without the rest of it
+        /// ([`derived_ranges`] is the call for a request).
+        #[doc(hidden)]
+        pub fn read_cached_ranges(path: &Path, key: u128, version: u32, ranges: &[(u64, usize)]) -> Option<Vec<Vec<u8>>>;
         #[doc(hidden)]
         pub fn write_cached(path: &Path, key: u128, version: u32, payload: &[u8], unique: u64) -> std::io::Result<()>;
         /// Delete the least recently used derived files until the cache is at most

@@ -245,3 +245,26 @@ fn a_forgotten_result_is_built_again() {
     // Forgetting something that is not there is fine.
     pulsar_scenedb::forget_derived(&request(&scratch.0.join("absent.bin"), "", 1));
 }
+
+/// A byte range of the payload is read without the rest, and a file that does not match the
+/// request (another source, a stale version, a range past the payload) answers `None`.
+#[test]
+fn ranges_of_a_derived_payload_are_read_without_the_rest() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let scratch = Scratch::new("ranges");
+    set_derived_cache_dir(Some(scratch.0.join("cache")));
+    let source = source(&scratch.0, b"source");
+    let payload: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let request = request(&source, "", 1);
+    assert!(pulsar_scenedb::derived_ranges(&request, &[(0, 4)]).is_none(), "nothing cached yet");
+    derive_counting(&request, &builds, &payload).unwrap();
+    let parts = pulsar_scenedb::derived_ranges(&request, &[(0, 4), (250, 10), (4990, 10)]).expect("cached");
+    assert_eq!(parts[0], payload[0..4]);
+    assert_eq!(parts[1], payload[250..260]);
+    assert_eq!(parts[2], payload[4990..5000]);
+    assert!(pulsar_scenedb::derived_ranges(&request, &[(4995, 10)]).is_none(), "past the payload");
+    assert!(pulsar_scenedb::derived_ranges(&self::request(&source, "", 2), &[(0, 4)]).is_none(), "another version");
+    assert!(pulsar_scenedb::derived_ranges(&self::request(&source, "other", 1), &[(0, 4)]).is_none(), "other settings");
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "a ranged read builds nothing");
+}

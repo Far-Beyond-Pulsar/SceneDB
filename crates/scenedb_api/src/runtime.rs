@@ -34,7 +34,7 @@ use crate::handle_ledger::HandleLedgerRegistration;
 
 /// Version of [`Runtime`]'s ABI. Bump it on any change to `Runtime`'s fields
 /// or to a type passed through them.
-pub const ABI_VERSION: u64 = 6;
+pub const ABI_VERSION: u64 = 11;
 
 /// The process-wide state of this crate, as the functions of the copy that
 /// owns it. See the module doc.

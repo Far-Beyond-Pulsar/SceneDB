@@ -242,3 +242,8 @@ required-features = ["gpu"]
 [[test]]
 name = "gpu_texture_staged"
 required-features = ["gpu"]
+
+# Needs wgpu (shared textures and their resident range): gated like gpu_texture_mips.
+[[test]]
+name = "gpu_shared_textures"
+required-features = ["gpu"]

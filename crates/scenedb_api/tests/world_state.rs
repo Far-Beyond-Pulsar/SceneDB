@@ -43,6 +43,11 @@ const LISTED: &[(&str, usize, &str)] = &[
         "the test device shared by one copy's GPU unit tests",
     ),
     (
+        "gpu/shared_textures.rs",
+        1,
+        "NEXT_TICKET: tells one in-flight texture upload from a later one for the same slot; made and compared by the one implementation",
+    ),
+    (
         "gpu/tier_layout.rs",
         1,
         "per-copy segment layouts by TypeId, derived from the type alone",

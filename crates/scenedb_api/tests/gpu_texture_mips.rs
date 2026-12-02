@@ -190,9 +190,9 @@ fn a_bad_chain_is_refused_before_it_takes_a_slot() {
         Err(TextureError::MipSizeMismatch)
     );
 
-    assert_eq!(store.slot_count(), 0, "neither failure took a slot");
+    assert_eq!(store.id_count(), 1, "neither failure took an id (the fallback is the only one)");
     let ok: Vec<&[u8]> = good.iter().map(Vec::as_slice).collect();
-    assert_eq!(store.register_mips(&gpu.device, &gpu.queue, &desc, &ok), Ok(0));
+    assert_eq!(store.register_mips(&gpu.device, &gpu.queue, &desc, &ok), Ok(1));
 }
 
 #[test]
@@ -208,7 +208,7 @@ fn a_mip_texture_can_be_shared_between_stores() {
     let slot = first
         .register_mips(&gpu.device, &gpu.queue, &desc, &[&level0, &level1])
         .unwrap();
-    let shared = second.register_shared(first.texture(slot).unwrap().clone()).unwrap();
+    let shared = second.register_shared(first.texture(slot).unwrap().clone(), 0).unwrap();
     assert_eq!(second.texture(shared).unwrap().mip_level_count(), 2);
     assert_eq!(read_level(&gpu, second.texture(shared).unwrap(), 1), level1);
     assert_eq!(second.upload_count(), 0);
