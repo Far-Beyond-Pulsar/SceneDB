@@ -1145,6 +1145,16 @@ pulsar_boundary::boundary! {
         /// Sets the entry's payload (27 bits; mode 2: the base of the texture's
         /// page-table block). No texture work.
         pub fn set_payload(&mut self, handle: u32, payload: u32) -> Result<(), TextureError>;
+        /// A tiled texture's id: no texture and no physical slot of its own. Its entry reads the
+        /// physical slot of `pool` (the page pool, a texture registered here: one slot shared by
+        /// every tiled texture), [`texture_entry::MODE_TILED`], and a payload naming `table`'s
+        /// physical slot (the page-table texture, registered here too) and the block `base_units`
+        /// ([`texture_entry::TILED_BASE_UNIT`] words each) of the texture's page table in it
+        /// ([`texture_entry::pack_tiled_payload`]). `SlotVacant` where `pool` or `table` holds no
+        /// texture, `InvalidEntry` where a number does not fit, `StaleHandle` for a released one.
+        /// Release it with [`Self::unregister`]; it never takes or gives a physical slot, and
+        /// `vacate`, `replace` and the staged uploads are not for it.
+        pub fn register_tiled(&mut self, pool: u32, table: u32, base_units: u32) -> Result<u32, TextureError>;
         /// What changed since `cursor`, appended to `out`, and the cursor to pass
         /// next time. Each id's entry and each physical slot appears once, with
         /// its value now. A reader that is new ([`TextureCursor::NEW`]) or that

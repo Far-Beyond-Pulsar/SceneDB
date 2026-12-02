@@ -206,6 +206,8 @@ pub mod shared_textures;
 
 pub mod texture_entry;
 
+pub mod tile_pool;
+
 #[doc(hidden)] pub mod tier;
 
 #[doc(hidden)] pub mod tier_layout;

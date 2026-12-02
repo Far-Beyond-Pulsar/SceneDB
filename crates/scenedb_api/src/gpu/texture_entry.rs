@@ -21,7 +21,17 @@
 //!                 bits 27..30 mode (0 plain, 1 normal from two channels, 2 tiled)
 //!                 bits 30..32 reserved, zero
 //! entry word 1:   bits  0..5  first resident level of the chain
-//!                 bits  5..32 payload (mode 2: base of the texture's page-table block)
+//!                 bits  5..32 payload (mode 2: see below)
+//! ```
+//!
+//! # Tiled textures
+//!
+//! A tiled texture ([`MODE_TILED`], `TextureStore::register_tiled`) owns no physical slot of its
+//! own: its entry's `physical` is the slot of the *page pool* (one texture of pages, shared by
+//! every tiled texture of the store), and its **word 1 is not a level and a payload** but
+//! ([`pack_tiled_word`]): the physical slot of the *page-table texture* (bits 20..32) and the base
+//! of the texture's block in it ([`TILED_BASE_UNIT`] words a unit, bits 0..20). The reader's
+//! shader finds the pool, the table and the block from the one entry it already fetched.
 //! ```
 
 /// Bits of a handle that name the id.
@@ -49,6 +59,32 @@ pub const MODE_NORMAL_RG: u32 = 1;
 pub const MODE_TILED: u32 = 2;
 /// Largest mode the field holds.
 pub const MODE_MAX: u32 = 7;
+
+/// Bits of a tiled entry's word 1 that name the base of the texture's page-table block.
+pub const TILED_BASE_BITS: u32 = 20;
+/// Words a page-table block base counts in: a block starts on a multiple of this.
+pub const TILED_BASE_UNIT: u32 = 4;
+/// Bits of a tiled entry's word 1 that name the page-table texture's physical slot.
+pub const TILED_TABLE_SLOT_BITS: u32 = 12;
+/// The largest page-table block base, in [`TILED_BASE_UNIT`]s.
+pub const TILED_BASE_MAX: u32 = (1 << TILED_BASE_BITS) - 1;
+/// The largest physical slot of a page-table texture a tiled entry can name.
+pub const TILED_TABLE_SLOT_MAX: u32 = (1 << TILED_TABLE_SLOT_BITS) - 1;
+
+/// A tiled entry's word 1: the physical slot of the page-table texture and the base of the
+/// texture's block in it, in [`TILED_BASE_UNIT`]s. `None` where either does not fit.
+pub const fn pack_tiled_word(table_slot: u32, base_units: u32) -> Option<u32> {
+    if table_slot > TILED_TABLE_SLOT_MAX || base_units > TILED_BASE_MAX {
+        return None;
+    }
+    Some(base_units | (table_slot << TILED_BASE_BITS))
+}
+
+/// The page-table texture's physical slot and the block base (in [`TILED_BASE_UNIT`]s) a tiled
+/// entry's word 1 names.
+pub const fn unpack_tiled_word(word: u32) -> (u32, u32) {
+    (word >> TILED_BASE_BITS, word & TILED_BASE_MAX)
+}
 
 /// Most levels a chain can have for [`TextureEntry::first_level`].
 pub const FIRST_LEVEL_MAX: u32 = 31;
@@ -153,7 +189,10 @@ pub fn wgsl_constants() -> String {
          const TEXTURE_ENTRY_PAYLOAD_SHIFT: u32 = 5u;\n\
          const TEXTURE_MODE_PLAIN: u32 = {}u;\n\
          const TEXTURE_MODE_NORMAL_RG: u32 = {}u;\n\
-         const TEXTURE_MODE_TILED: u32 = {}u;\n",
+         const TEXTURE_MODE_TILED: u32 = {}u;\n\
+         const TEXTURE_TILED_BASE_BITS: u32 = {}u;\n\
+         const TEXTURE_TILED_BASE_MASK: u32 = {}u;\n\
+         const TEXTURE_TILED_BASE_UNIT: u32 = {}u;\n",
         HANDLE_ID_MASK,
         HANDLE_ID_BITS,
         NONE_HANDLE,
@@ -161,6 +200,9 @@ pub fn wgsl_constants() -> String {
         MODE_PLAIN,
         MODE_NORMAL_RG,
         MODE_TILED,
+        TILED_BASE_BITS,
+        TILED_BASE_MAX,
+        TILED_BASE_UNIT,
     )
 }
 
@@ -198,6 +240,17 @@ mod tests {
             assert_eq!(words[1], all[1]);
             assert_eq!(words[0], all[0] & 0x3FFF_FFFF, "word {bit}");
         }
+    }
+
+    #[test]
+    fn the_tiled_payload_round_trips_and_refuses_what_does_not_fit() {
+        for (slot, base) in [(0, 0), (1, 1), (TILED_TABLE_SLOT_MAX, TILED_BASE_MAX), (77, 12345)] {
+            let word = pack_tiled_word(slot, base).expect("fits");
+            assert_eq!(unpack_tiled_word(word), (slot, base));
+        }
+        assert_eq!(pack_tiled_word(TILED_TABLE_SLOT_MAX + 1, 0), None);
+        assert_eq!(pack_tiled_word(0, TILED_BASE_MAX + 1), None);
+        assert_eq!(TILED_BASE_BITS + TILED_TABLE_SLOT_BITS, 32, "the two fields are the whole word");
     }
 
     #[test]

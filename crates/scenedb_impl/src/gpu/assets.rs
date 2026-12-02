@@ -1128,6 +1128,8 @@ pub(crate) trait TextureStoreGpuAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_set_payload(&mut self, handle: u32, payload: u32) -> Result<(), TextureError>;
     #[allow(dead_code, clippy::all)]
+    fn imp_register_tiled(&mut self, pool: u32, table: u32, base_units: u32) -> Result<u32, TextureError>;
+    #[allow(dead_code, clippy::all)]
     fn imp_changes_since(&self, cursor: TextureCursor, out: &mut Vec<TextureChange>) -> TextureCursor;
     #[allow(dead_code, clippy::all)]
     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
@@ -1561,6 +1563,28 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
         })
     }
 
+    fn imp_register_tiled(&mut self, pool: u32, table: u32, base_units: u32) -> Result<u32, TextureError> {
+        let pool_id = validate(self, pool)?;
+        let table_id = validate(self, table)?;
+        let (pool_slot, table_slot) = (entry_of(self, pool_id).physical, entry_of(self, table_id).physical);
+        if pool_slot == 0 || table_slot == 0 {
+            return Err(TextureError::SlotVacant);
+        }
+        let word1 = texture_entry::pack_tiled_word(table_slot, base_units).ok_or(TextureError::InvalidEntry)?;
+        let id = allocate_id(self)?;
+        // The id owns no physical slot: `physical` of the record stays 0, so releasing it gives
+        // none back, and the entry names the pool's.
+        let entry = TextureEntry {
+            physical: pool_slot,
+            generation: entry_of(self, id).generation,
+            mode: texture_entry::MODE_TILED,
+            ..TextureEntry::default()
+        };
+        // Word 1 is the table slot and the block base whole, not a level and a payload.
+        set_entry(self, id, [entry.pack()[0], word1]);
+        Ok(handle_for(self, id))
+    }
+
     fn imp_changes_since(&self, cursor: TextureCursor, out: &mut Vec<TextureChange>) -> TextureCursor {
         let head = self.journal_head;
         let oldest = head - self.journal.len() as u64;
@@ -1624,6 +1648,7 @@ pub(crate) const API_GPU_ASSETS_TEXTURESTORE: pulsar_scenedb::gpu::assets::Textu
     set_sampler: <TextureStore as TextureStoreGpuAssetsImpl>::imp_set_sampler,
     set_mode: <TextureStore as TextureStoreGpuAssetsImpl>::imp_set_mode,
     set_payload: <TextureStore as TextureStoreGpuAssetsImpl>::imp_set_payload,
+    register_tiled: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_tiled,
     changes_since: <TextureStore as TextureStoreGpuAssetsImpl>::imp_changes_since,
     register_key: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_key,
 };
