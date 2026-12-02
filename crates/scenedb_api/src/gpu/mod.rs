@@ -29,6 +29,8 @@ pub use assets::MeshletEntry;
 pub use assets::MeshletError;
 pub use assets::MipSource;
 pub use assets::TextureError;
+pub use assets::TextureChange;
+pub use assets::TextureCursor;
 pub use assets::TextureStore;
 pub use assets::UploadBudget;
 pub use assets::UploadPriorityFn;
@@ -38,6 +40,9 @@ pub use assets::GEOMETRY_INDEX_BUFFER_KEY;
 pub use assets::GEOMETRY_VERTEX_BUFFER_KEY;
 pub use assets::MATERIAL_BUFFER_KEY;
 pub use assets::MAX_TEXTURE_SLOTS;
+pub use assets::MAX_TEXTURE_IDS;
+pub use assets::DEFAULT_ID_QUARANTINE_TICKS;
+pub use assets::JOURNAL_CAPACITY;
 pub use assets::MESHLET_BUFFER_KEY;
 pub use assets::MESH_METADATA_BUFFER_KEY;
 pub use assets::TEXTURE_STORE_KEY;
@@ -198,6 +203,8 @@ pub mod shared_textures;
 #[doc(hidden)] pub mod slot_allocator;
 
 #[doc(hidden)] pub mod system_binding;
+
+pub mod texture_entry;
 
 #[doc(hidden)] pub mod tier;
 

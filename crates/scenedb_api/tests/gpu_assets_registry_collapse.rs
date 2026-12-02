@@ -83,7 +83,7 @@ fn every_asset_store_registers_its_key_and_resolves_from_one_shared_registry() {
     // namespace entry instead, per GpuBufferRegistry::register_texture_array.
     assert!(registry.resolve(TEXTURE_STORE_KEY).is_none(), "texture arrays never resolve to a buffer");
     assert!(registry.is_texture_array(TEXTURE_STORE_KEY));
-    assert_eq!(registry.texture_array_slot_capacity(TEXTURE_STORE_KEY), Some(0), "no textures registered yet");
+    assert_eq!(registry.texture_array_slot_capacity(TEXTURE_STORE_KEY), Some(1), "no textures registered yet: only the reserved physical slot 0");
 
     // Seven distinct keys, seven distinct entries — no accidental aliasing.
     assert_eq!(registry.len(), 7);
@@ -149,7 +149,7 @@ fn texture_store_re_registering_after_growth_updates_the_recorded_slot_capacity(
     let registry = GpuBufferRegistry::new();
     let mut textures = TextureStore::new(4);
     textures.register_key(&registry).expect("initial registration");
-    assert_eq!(registry.texture_array_slot_capacity(TEXTURE_STORE_KEY), Some(0));
+    assert_eq!(registry.texture_array_slot_capacity(TEXTURE_STORE_KEY), Some(1), "the reserved slot 0 only");
 
     let desc = wgpu::TextureDescriptor {
         label: Some("t"),
@@ -164,7 +164,7 @@ fn texture_store_re_registering_after_growth_updates_the_recorded_slot_capacity(
     let pixels = [0u8; 16];
     textures.register(ctx.device(), ctx.queue(), &desc, &pixels).expect("register texture");
     textures.register_key(&registry).expect("re-registration after growth");
-    assert_eq!(registry.texture_array_slot_capacity(TEXTURE_STORE_KEY), Some(1));
+    assert_eq!(registry.texture_array_slot_capacity(TEXTURE_STORE_KEY), Some(2), "the reserved slot and one texture");
 }
 
 #[test]

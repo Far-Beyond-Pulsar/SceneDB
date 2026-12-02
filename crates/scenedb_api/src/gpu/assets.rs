@@ -599,22 +599,35 @@ pulsar_boundary::boundary! {
     }
 }
 
-/// Bindless texture slot ceiling (spec §10 G4 / recon ceiling). `TextureStore`
-/// asserts `max_slots <= MAX_TEXTURE_SLOTS` in `new`.
+/// The physical table's ceiling (spec §10 G4 / recon ceiling). `TextureStore`
+/// asserts `max_slots <= MAX_TEXTURE_SLOTS` in `new`. It bounds the *bound*
+/// textures only; the ids rows hold are bounded by [`MAX_TEXTURE_IDS`].
 pub const MAX_TEXTURE_SLOTS: u32 = 16384;
+
+pub use crate::gpu::texture_entry::MAX_TEXTURE_IDS;
+
+/// How many [`TextureStore::advance_uploads`] calls an id waits after its release
+/// before it can be handed out again, unless the owner says otherwise
+/// ([`TextureStore::set_id_quarantine`]). The owner sets it above the depth of
+/// its feedback readback ring, so a word written for the old texture is read
+/// before the id names another.
+pub const DEFAULT_ID_QUARANTINE_TICKS: u32 = 8;
+
+/// How many changes the store's journal keeps. A reader that falls further
+/// behind is told to resync ([`TextureChange::Resync`]) and reads everything.
+pub const JOURNAL_CAPACITY: usize = 1 << 16;
 
 /// Hard texture-store errors (§8): surfaced to the caller, never silently
 /// coerced or retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureError {
-    /// The slot table is at `max_slots` capacity and the free list (recycled
-    /// via `unregister`) is empty — no slot available (spec §10 G4 bindless
-    /// ceiling).
+    /// Every id is in use or in quarantine ([`MAX_TEXTURE_IDS`]): in practice
+    /// never.
     SlotsExhausted,
-    /// `slot` is within the allocated range but currently holds no texture
-    /// (already unregistered).
+    /// The handle names an id that is reserved (the fallback, id 0) or, for an
+    /// operation that needs a texture, holds none.
     SlotVacant,
-    /// `slot` was never allocated (`>= slot_count()`).
+    /// The handle names an id that was never allocated.
     SlotOutOfRange,
     /// [`TextureStore::register_mips`] was given a different number of mip
     /// levels than the descriptor declares.
@@ -622,6 +635,16 @@ pub enum TextureError {
     /// [`TextureStore::register_mips`] was given a level whose byte length is
     /// not `blocks wide x blocks high x block size` for its extent and format.
     MipSizeMismatch,
+    /// Every physical slot of the bound table is taken. The texture was not
+    /// made (or, for a texture handed in, is dropped) and no id was allocated:
+    /// evict something and ask again.
+    PhysicalSlotsExhausted,
+    /// The handle's generation is not the id's current one: the id was
+    /// released (and possibly reused) since the handle was made.
+    StaleHandle,
+    /// A value does not fit the entry field it was meant for (sampler class,
+    /// mode, payload, first level).
+    InvalidEntry,
 }
 
 /// Where a staged upload reads its texels from: the levels of a texture, in
@@ -661,7 +684,8 @@ pub type UploadPriorityFn<'a> = dyn Fn(u128) -> f32 + 'a;
 
 /// A texture being written in bands.
 #[doc(hidden)] pub struct StagedUpload {
-    #[doc(hidden)] pub slot: u32,
+    /// The id the texture is for (the handle's low 24 bits).
+    #[doc(hidden)] pub id: u32,
     #[doc(hidden)] pub key: u128,
     #[doc(hidden)] pub texture: wgpu::Texture,
     #[doc(hidden)] pub source: Arc<dyn MipSource>,
@@ -674,25 +698,29 @@ pub type UploadPriorityFn<'a> = dyn Fn(u128) -> f32 + 'a;
     /// Levels below this are written band by band; the levels from it on are
     /// copied from the base texture (`copy`), on the GPU.
     #[doc(hidden)] pub end_level: u32,
+    /// The finest level of the image's chain the texture holds: what the entry
+    /// says once the texture is bound.
+    #[doc(hidden)] pub first_level: u32,
     /// The copy from the base texture, encoded when the upload was staged and
     /// submitted once, before the first band.
     #[doc(hidden)] pub copy: Option<wgpu::CommandBuffer>,
     #[doc(hidden)] pub on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
 }
 
-/// A staged upload that became whole. It already is in its slot; what is left
-/// is its completion callback, which must not run under the store's lock
-/// (the callback takes the shared-texture table's lock, which is taken
-/// before the store's everywhere else). [`TextureStore::take_completed`]
-/// hands these out; [`CompletedUpload::run`] runs the callback.
+/// A staged upload that became whole. It already is bound; what is left is its
+/// completion callback, which must not run under the store's lock (the callback
+/// takes the shared-texture table's lock, which is taken before the store's
+/// everywhere else). [`TextureStore::take_completed`] hands these out;
+/// [`CompletedUpload::run`] runs the callback.
 pub struct CompletedUpload {
+    /// The texture's handle.
     #[doc(hidden)] pub slot: u32,
     #[doc(hidden)] pub texture: wgpu::Texture,
     #[doc(hidden)] pub on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
 }
 
 impl CompletedUpload {
-    /// The slot the texture is in.
+    /// The handle of the texture that became whole.
     pub fn slot(&self) -> u32 {
         self.slot
     }
@@ -712,12 +740,12 @@ impl CompletedUpload {
 }
 
 impl Drop for CompletedUpload {
-    /// A completion nobody ran means a texture that is in its slot but never
+    /// A completion nobody ran means a texture that is bound but never
     /// became shareable on its device: say so, loudly.
     fn drop(&mut self) {
         if self.on_complete.is_some() {
             eprintln!(
-                "scenedb: the finished upload of texture slot {} was dropped without running \
+                "scenedb: the finished upload of texture handle {} was dropped without running \
                  its completion; after TextureStore::advance_uploads call take_completed and \
                  run every CompletedUpload (World::advance_texture_uploads and \
                  shared_textures::advance do)",
@@ -727,19 +755,95 @@ impl Drop for CompletedUpload {
     }
 }
 
+/// One virtual id of a [`TextureStore`]. Hidden: read through the store.
+#[doc(hidden)] pub struct IdRecord {
+    /// The texture, bound or not (a bound one is in the table at `physical`).
+    #[doc(hidden)] pub texture: Option<wgpu::Texture>,
+    /// The physical slot this id holds: 0 for none. An id with an upload in
+    /// flight holds its slot already, so the upload cannot find the table full
+    /// when it finishes; the entry shows it only once the texture is bound.
+    #[doc(hidden)] pub physical: u32,
+    /// Allocated and not released.
+    #[doc(hidden)] pub live: bool,
+}
+
+/// One change in the store's journal: what changed, not its value (the value is
+/// read when the journal is).
+#[doc(hidden)] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalOp {
+    #[doc(hidden)] Entry(u32),
+    #[doc(hidden)] Physical(u32),
+}
+
+/// Where a reader is in a store's change journal ([`TextureStore::changes_since`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureCursor(pub u64);
+
+impl TextureCursor {
+    /// A reader that has read nothing: its first read is a [`TextureChange::Resync`].
+    pub const NEW: TextureCursor = TextureCursor(u64::MAX);
+}
+
+/// A change a renderer applies to its copy of a store's tables
+/// ([`TextureStore::changes_since`]).
+#[derive(Clone, Debug)]
+pub enum TextureChange {
+    /// The reader is new, or fell behind the journal: read every entry
+    /// ([`TextureStore::entries`]) and every physical slot
+    /// ([`TextureStore::texture_at`], `0..physical_extent()`), then carry on.
+    Resync,
+    /// Id `id`'s entry is now `words` (the two words the GPU reads).
+    Entry { id: u32, words: [u32; 2] },
+    /// What the physical slot holds changed: the texture now there, `None` when
+    /// it is empty.
+    Physical { slot: u32, texture: Option<wgpu::Texture> },
+}
+
 /// SceneDB-owned bindless texture residency (Ownership Law, CONTRACTS C0,
 /// spec §10 G4): SceneDB owns ALL scene data GPU-side. This store holds the
 /// `wgpu::Texture` objects themselves — not views — so they survive renderer
-/// teardown (Test 13); Helio only ever builds VIEWS from `texture(slot)`.
-/// Slot ids recycle LIFO on `unregister`, same shape as the crate's other
-/// slot-recycling stores.
+/// teardown (Test 13); Helio only ever builds VIEWS from `texture_at(physical)`.
+///
+/// # Ids, handles, the physical table
+///
+/// What a row holds is a **handle** ([`texture_entry`](crate::gpu::texture_entry)):
+/// a virtual id of 24 bits and a generation of 8. The id is allocated here, is
+/// stable while the texture is held, and is never tied to video memory. A
+/// separate **physical table** (`physical_capacity()` slots, slot 0 never
+/// handed out) is what a renderer binds; a texture is in it only while it has a
+/// `wgpu::Texture`. Per id the store keeps an **entry** (two words) a renderer
+/// copies to the GPU: physical slot, generation, sampler class, mode, first
+/// level, payload. Every change to an entry or a physical slot goes in a
+/// bounded journal, so a renderer's per-frame work is what changed
+/// ([`Self::changes_since`]), never the size of either table.
+///
+/// An id is reused only after a quarantine ([`Self::set_id_quarantine`]) and
+/// every reuse bumps its generation, so a row that outlived its texture reads
+/// the fallback instead of another texture.
 pub struct TextureStore {
-    #[doc(hidden)] pub textures: Vec<Option<wgpu::Texture>>,
-    #[doc(hidden)] pub free: Vec<u32>,
-    #[doc(hidden)] pub next: u32,
+    /// By id; `ids[0]` is the fallback and never allocated.
+    #[doc(hidden)] pub ids: Vec<IdRecord>,
+    /// By id: the entry the GPU reads (also holds the id's current generation).
+    #[doc(hidden)] pub entries: Vec<[u32; 2]>,
+    /// By physical slot: the id holding it, 0 for none (reserved slots too).
+    #[doc(hidden)] pub physical_owner: Vec<u32>,
+    /// Physical slots given back, LIFO.
+    #[doc(hidden)] pub free_physical: Vec<u32>,
+    /// One past the highest physical slot ever handed out (reserved included).
+    #[doc(hidden)] pub physical_next: u32,
     #[doc(hidden)] pub max_slots: u32,
-    /// Slots from 0 that are never allocated ([`Self::with_reserved_slots`]).
+    /// Physical slots from 0 that are never allocated (at least slot 0).
     #[doc(hidden)] pub reserved: u32,
+    /// Ids ready to be handed out, LIFO.
+    #[doc(hidden)] pub free_ids: Vec<u32>,
+    /// Released ids and the tick they may be reused from.
+    #[doc(hidden)] pub quarantine: std::collections::VecDeque<(u32, u64)>,
+    #[doc(hidden)] pub quarantine_ticks: u32,
+    /// Counts [`Self::advance_uploads`] calls.
+    #[doc(hidden)] pub tick: u64,
+    #[doc(hidden)] pub journal: std::collections::VecDeque<JournalOp>,
+    /// Sequence number one past the newest journal op.
+    #[doc(hidden)] pub journal_head: u64,
     #[doc(hidden)] pub upload_count: u64,
     /// Uploads written a band at a time ([`Self::register_mips_staged`]).
     #[doc(hidden)] pub staged: Vec<StagedUpload>,
@@ -772,12 +876,88 @@ impl TextureStore {
         !self.completed.is_empty()
     }
 
-    /// The bindless slot table's current extent (one past the highest slot
-    /// id ever allocated) — the size Helio's bindless array must cover, not
-    /// the count of currently-occupied slots (recycled/vacant slots leave
-    /// holes within this range).
+    /// One past the highest id ever allocated (id 0, the fallback, included):
+    /// how many entries a renderer's copy of the entry table must hold, and
+    /// what a per-id buffer is sized to. Never shrinks.
+    pub fn id_count(&self) -> u32 {
+        self.entries.len() as u32
+    }
+
+    /// The physical table's size: how many slots a renderer binds at most
+    /// (reserved ones included).
+    pub fn physical_capacity(&self) -> u32 {
+        self.max_slots
+    }
+
+    /// One past the highest physical slot ever handed out (reserved included):
+    /// the extent of the physical table a renderer has to cover so far. Never
+    /// shrinks.
+    pub fn physical_extent(&self) -> u32 {
+        self.physical_next
+    }
+
+    /// Physical slots that can still be given to a texture.
+    pub fn physical_free(&self) -> u32 {
+        (self.max_slots - self.physical_next) + self.free_physical.len() as u32
+    }
+
+    /// Changes whenever the journal gets an entry: a reader that saw this value
+    /// and sees it again has nothing to apply.
+    pub fn version(&self) -> u64 {
+        self.journal_head
+    }
+
+    /// Every entry, by id: the table a reader copies to the GPU on a resync.
+    pub fn entries(&self) -> &[[u32; 2]] {
+        &self.entries
+    }
+
+    /// Id `id`'s entry, unpacked; `None` past [`Self::id_count`].
+    pub fn entry(&self, id: u32) -> Option<crate::gpu::texture_entry::TextureEntry> {
+        self.entries
+            .get(id as usize)
+            .map(|words| crate::gpu::texture_entry::TextureEntry::unpack(*words))
+    }
+
+    /// The texture bound at physical slot `slot`, `None` when it is empty (or
+    /// reserved, or never handed out).
+    pub fn texture_at(&self, slot: u32) -> Option<&wgpu::Texture> {
+        let id = *self.physical_owner.get(slot as usize)?;
+        let record = self.ids.get(id as usize)?;
+        if id == 0 || record.physical != slot || self.entries[id as usize][0] & crate::gpu::texture_entry::PHYSICAL_SLOT_MAX != slot {
+            return None;
+        }
+        record.texture.as_ref()
+    }
+
+    /// Physical slots in use: handed to a texture (bound, or held for an upload in
+    /// flight), the reserved ones excluded. A texture that gave its memory back
+    /// ([`TextureStore::vacate`]) holds none.
+    pub fn slots_in_use(&self) -> u32 {
+        (self.physical_next - self.reserved).saturating_sub(self.free_physical.len() as u32)
+    }
+
+    /// Physical slots a texture can ever hold: the table's size less the reserved
+    /// ones.
+    pub fn slot_capacity(&self) -> u32 {
+        self.max_slots.saturating_sub(self.reserved)
+    }
+
+    /// The old name of [`Self::id_count`]: before ids were virtual, a row's slot
+    /// was its index in the bound table and this was the extent a table had to
+    /// cover. Kept until the consumers read the journal (phase C): a consumer that
+    /// loops `0..slot_count()` calling `texture(slot)` still finds every texture
+    /// whose handle has generation 0 (a handle is the id while its generation is
+    /// 0), but sees none whose id was released and reused, and sizes its table by
+    /// ids, not by the physical table. Use [`Self::changes_since`] and
+    /// [`Self::texture_at`].
     pub fn slot_count(&self) -> u32 {
-        self.next
+        self.id_count()
+    }
+
+    /// How many released ids wait before they can be handed out again.
+    pub fn quarantined_ids(&self) -> usize {
+        self.quarantine.len()
     }
 
     /// Test 13 instrumentation: the teardown gate asserts these do not move
@@ -793,27 +973,35 @@ pulsar_boundary::boundary! {
     #[doc(hidden)]
     pub struct TextureStoreGpuAssetsFns via (crate::boundary::api().gpu_assets_texturestore);
     impl TextureStore {
-        /// `max_slots` must not exceed [`MAX_TEXTURE_SLOTS`] (spec §10 G4
-        /// bindless ceiling) — asserted here, not softly clamped.
+        /// `max_slots` is the physical table's size and must not exceed
+        /// [`MAX_TEXTURE_SLOTS`] (spec §10 G4 bindless ceiling) — asserted
+        /// here, not softly clamped. Physical slot 0 is never handed out (an
+        /// entry's physical 0 means "no texture"), so `max_slots - 1` textures
+        /// can be bound; ids have their own, far larger limit.
         pub fn new(max_slots: u32) -> TextureStore;
-        /// A store whose first `reserved` slots are never handed out: they hold no
-        /// texture (`texture(slot)` is `None`, `unregister` refuses them) but count
-        /// in [`Self::slot_count`], so a bindless table covering the store covers
-        /// them. A reader binds its own fallback view at a reserved slot and maps
-        /// "no texture" to it (Helio: `helio_core::TEXTURE_TABLE_RESERVED_SLOTS`).
-        /// `reserved` must not exceed `max_slots`.
+        /// A store whose first `reserved` physical slots (at least 1) are never
+        /// handed out: they hold no texture (`texture_at(slot)` is `None`) but
+        /// count in [`Self::physical_extent`], so a table covering the store
+        /// covers them. A reader binds its own fallback view at a reserved slot
+        /// and maps "no texture" to it (Helio:
+        /// `helio_core::TEXTURE_TABLE_RESERVED_SLOTS`). `reserved` must not
+        /// exceed `max_slots`.
         pub fn with_reserved_slots(max_slots: u32, reserved: u32) -> TextureStore;
-        /// Allocates a slot (LIFO free-list reuse, else the next fresh index;
-        /// `SlotsExhausted` once `max_slots` is reached with nothing to recycle),
+        /// Sets how many [`Self::advance_uploads`] calls a released id waits
+        /// before it can be handed out again (default
+        /// [`DEFAULT_ID_QUARANTINE_TICKS`]). It applies to ids released from now
+        /// on. The owner keeps it above its feedback ring's depth and never
+        /// lowers it under the ring.
+        pub fn set_id_quarantine(&mut self, ticks: u32);
+        /// Allocates an id and a physical slot (LIFO reuse of both),
         /// creates the `wgpu::Texture` from `desc`, and uploads `data` at mip 0
         /// via `queue.write_texture` with a tightly-packed layout derived from
         /// `desc` (`bytes_per_row = format.block_copy_size(None) * size.width`;
         /// single-mip M3-α scope — mip chains ride to the asset pipeline; only
         /// uncompressed (1×1 block) formats are supported here — see the
-        /// `block_dimensions() == (1, 1)` guard below. Block-compressed formats
-        /// (BC/ETC2/ASTC) need `ceil(width / block_width)` row arithmetic, not
-        /// the plain `width` multiply used here, so they are out of scope until
-        /// a later task adds it.
+        /// `block_dimensions() == (1, 1)` guard below). The physical table being
+        /// full is `PhysicalSlotsExhausted`, checked before anything is made.
+        /// Returns the texture's handle; its first level is 0.
         ///
         /// Owns the resulting `wgpu::Texture` (C0/§10 G4 — Test 13: textures
         /// survive renderer teardown). Caller retains source data for
@@ -826,7 +1014,7 @@ pulsar_boundary::boundary! {
         /// texel for an uncompressed format): `ceil(width_i / block_width)` blocks
         /// per row, `ceil(height_i / block_height)` rows, each block
         /// `format.block_copy_size` bytes. Its length is checked against that, and
-        /// the count of levels against `desc.mip_level_count`, before a slot is
+        /// the count of levels against `desc.mip_level_count`, before an id is
         /// taken, so a bad call costs nothing.
         ///
         /// For a compressed format the device must have been created with the
@@ -836,15 +1024,21 @@ pulsar_boundary::boundary! {
         /// to whole blocks.
         pub fn register_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, mips: &[&[u8]]) -> Result<u32, TextureError>;
         /// Start uploading `source` as a texture described by `desc` without
-        /// copying it now. With `replace: Some(slot)` the texture swaps into that
-        /// slot once complete (the slot keeps its current texture until then);
-        /// otherwise a slot is taken, vacant (`texture(slot)` is `None`) until the
-        /// upload completes. A staged upload already waiting for the slot is
+        /// copying it now. With `replace: Some(handle)` the texture swaps into
+        /// that id once complete (it keeps its current texture, and its physical
+        /// slot, until then); otherwise an id is allocated, with no texture
+        /// (`texture(handle)` is `None`, the entry shows no physical slot) until
+        /// the upload completes. A physical slot is taken now if the id holds
+        /// none (a new id, or a vacated one: a revive), so a finished texture
+        /// always has a place; the table being full is `PhysicalSlotsExhausted`
+        /// and nothing is made. A staged upload already waiting for the id is
         /// replaced. `priority` orders waiting uploads (lowest first; see
-        /// [`UploadPriorityFn`]); `on_complete` runs when the texture is whole, from
-        /// [`CompletedUpload::run`] after [`Self::take_completed`].
+        /// [`UploadPriorityFn`]); `on_complete` runs when the texture is whole,
+        /// from [`CompletedUpload::run`] after [`Self::take_completed`].
+        /// `first_level` is the finest level of the image's chain the texture
+        /// holds: the entry says so when it is bound.
         ///
-        /// The same checks as [`Self::register_mips`] run before any slot is taken.
+        /// The same checks as [`Self::register_mips`] run before any id is taken.
         ///
         /// `base` is a whole texture of the same image over a different range of
         /// levels, and its offset: level `n` of the new texture is level `n - offset`
@@ -857,31 +1051,36 @@ pulsar_boundary::boundary! {
         /// ignored and everything is written. Textures made here carry `COPY_SRC`
         /// and `COPY_DST` in addition to the descriptor's usage, so they can be a
         /// base. `on_complete` runs from [`CompletedUpload::run`], not under the lock.
-        pub fn register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>, base: Option<(wgpu::Texture, i32)>) -> Result<u32, TextureError>;
+        pub fn register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>, base: Option<(wgpu::Texture, i32)>, first_level: u32) -> Result<u32, TextureError>;
         /// A whole texture over `desc`'s levels, made and written before the call
         /// returns, touching no store: the CPU-heavy half of an in-place change of
-        /// a slot's texture, so no lock need be held while it runs. `base` is as
+        /// an id's texture, so no lock need be held while it runs. `base` is as
         /// for [`Self::register_mips_staged`]. Install the result with
         /// [`Self::replace`] or [`Self::register_shared`].
         pub fn make_mips(device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, source: &dyn MipSource, base: Option<(wgpu::Texture, i32)>) -> Result<wgpu::Texture, TextureError>;
-        /// Puts `texture` into the already allocated `slot`, which stays the same
-        /// slot: rows holding its id keep reading the slot, now the new texture.
-        /// The slot's old texture is dropped by the store (a reader holding a
-        /// clone keeps it alive), and an upload staged for the slot, or finished
-        /// but not yet taken, is cancelled. `SlotOutOfRange` if `slot` was never
-        /// allocated, `SlotVacant` for a reserved slot. This is the contract
-        /// in-place changes build on; it does not depend on the free list's order.
-        pub fn replace(&mut self, slot: u32, texture: wgpu::Texture) -> Result<(), TextureError>;
-        /// Drops `slot`'s texture and any upload staged for it, and keeps the
-        /// slot allocated: [`Self::texture`] is `None`, so rows holding its id read
-        /// the reader's fallback, and no other texture can be given the id. Unlike
-        /// [`Self::unregister`], which returns the id for reuse. Vacating a vacant
-        /// slot is fine. `SlotOutOfRange` if never allocated, `SlotVacant` for a
-        /// reserved slot.
-        pub fn vacate(&mut self, slot: u32) -> Result<(), TextureError>;
-        /// Bytes of the staged upload for `slot` already written; `None` if none
+        /// Puts `texture` (whose first level of the image's chain is
+        /// `first_level`) into the id `handle` names, which stays the same id: rows
+        /// holding the handle keep reading it, now the new texture. A bound
+        /// texture is swapped in its physical slot (the entry changes only if
+        /// `first_level` did); a vacated id takes a physical slot, the table being
+        /// full is `PhysicalSlotsExhausted` and `texture` is dropped. The old
+        /// texture is dropped by the store (a reader holding a clone keeps it
+        /// alive), and an upload staged for the id, or finished but not yet
+        /// taken, is cancelled. `SlotOutOfRange` if the id was never allocated,
+        /// `SlotVacant` for the fallback id, `StaleHandle` for a released one. This
+        /// is the contract in-place changes build on; it does not depend on the
+        /// free lists' order.
+        pub fn replace(&mut self, handle: u32, texture: wgpu::Texture, first_level: u32) -> Result<(), TextureError>;
+        /// Drops the id's texture and any upload staged for it, frees its physical
+        /// slot at once (the entry shows none; a revive may get another), and keeps
+        /// the id: [`Self::texture`] is `None`, so rows holding the handle read the
+        /// reader's fallback, and no other texture can be given the id. Unlike
+        /// [`Self::unregister`], which releases the id. Vacating a vacant id is
+        /// fine. Errors as [`Self::replace`].
+        pub fn vacate(&mut self, handle: u32) -> Result<(), TextureError>;
+        /// Bytes of the staged upload for `handle` already written; `None` if none
         /// is staged. Zero means no band has been written yet.
-        pub fn staged_written(&self, slot: u32) -> Option<u64>;
+        pub fn staged_written(&self, handle: u32) -> Option<u64>;
         /// Uploads that became whole since the last call, to be run with no lock
         /// held ([`CompletedUpload::run`]). [`Self::advance_uploads`] only collects
         /// them. `World::advance_texture_uploads` and
@@ -894,13 +1093,15 @@ pulsar_boundary::boundary! {
         /// How many staged uploads wait, and the bytes they still have to write.
         pub fn staged_backlog(&self) -> (usize, u64);
         /// Write staged uploads, most urgent first, until `budget` is spent; each
-        /// finished texture takes its slot. Always writes at least one band, so a
-        /// zero budget still makes progress. `priority` ranks a waiting upload by
-        /// the key it was staged with (lower is more urgent); `None` keeps the
-        /// order they were staged in. A finished texture is in its slot when this
-        /// returns, but its `on_complete` has not run: [`Self::take_completed`].
+        /// finished texture is bound in its physical slot. Always writes at least
+        /// one band, so a zero budget still makes progress. `priority` ranks a
+        /// waiting upload by the key it was staged with (lower is more urgent);
+        /// `None` keeps the order they were staged in. A finished texture is bound
+        /// when this returns, but its `on_complete` has not run:
+        /// [`Self::take_completed`]. Every call is one tick of the id quarantine.
         pub fn advance_uploads(&mut self, queue: &wgpu::Queue, budget: UploadBudget, priority: Option<&UploadPriorityFn<'_>>) -> UploadReport;
-        /// Gives an *existing* texture a slot in this store, with no upload.
+        /// Gives an *existing* texture an id and a physical slot in this store,
+        /// with no upload; its first level of the image's chain is `first_level`.
         ///
         /// A texture is a device resource, not a scene resource: scenes on the
         /// same device (two viewports of one level) can show the same image from
@@ -908,32 +1109,60 @@ pulsar_boundary::boundary! {
         /// holds a clone and the memory is freed when the last store (and the
         /// caller's cache) lets go. The caller is responsible for `texture` being
         /// from this store's device and suitable for the bindless array
-        /// (`TEXTURE_BINDING`); nothing here checks either.
-        pub fn register_shared(&mut self, texture: wgpu::Texture) -> Result<u32, TextureError>;
-        /// Drops `slot`'s texture and returns the slot id to the LIFO free list
-        /// (the next `register` call recycles it first). `SlotOutOfRange` if
-        /// `slot` was never allocated; `SlotVacant` if it was already freed.
-        pub fn unregister(&mut self, slot: u32) -> Result<(), TextureError>;
+        /// (`TEXTURE_BINDING`); nothing here checks either. The table being full
+        /// is `PhysicalSlotsExhausted` (nothing allocated).
+        pub fn register_shared(&mut self, texture: wgpu::Texture, first_level: u32) -> Result<u32, TextureError>;
+        /// Releases the id: drops its texture and staged work, frees its physical
+        /// slot, bumps its generation (every handle made before now is stale and
+        /// reads the fallback) and puts the id in quarantine; it can be handed
+        /// out again after [`Self::set_id_quarantine`] ticks. `SlotOutOfRange` if
+        /// the id was never allocated; `StaleHandle` if it was already released;
+        /// a vacated id releases fine.
+        pub fn unregister(&mut self, handle: u32) -> Result<(), TextureError>;
         /// Helio builds VIEWS from these — the store never hands out a view
         /// itself (C0/§10 G4: SceneDB owns the texture, not the render-side use
-        /// of it).
-        pub fn texture(&self, slot: u32) -> Option<&wgpu::Texture>;
+        /// of it). `None` for a stale or foreign handle and for a vacated id.
+        pub fn texture(&self, handle: u32) -> Option<&wgpu::Texture>;
+        /// The handle the id currently has, `None` if it is not allocated: how a
+        /// tool lists the live textures by id.
+        pub fn handle_of(&self, id: u32) -> Option<u32>;
+        /// Whether `handle` names a live id (not released since the handle was made).
+        pub fn is_live(&self, handle: u32) -> bool;
+        /// Whether the id holds a physical slot (a texture is bound or an
+        /// upload in flight will be): one that does not needs a free slot to be
+        /// given a texture.
+        pub fn has_physical(&self, handle: u32) -> bool;
+        /// Sets the sampler class the entry names (0 the project's own, 1..=5 an
+        /// anisotropy; `InvalidEntry` above). No texture work.
+        pub fn set_sampler(&mut self, handle: u32, class: u32) -> Result<(), TextureError>;
+        /// Sets how a read turns texels into a value
+        /// ([`texture_entry::MODE_PLAIN`](crate::gpu::texture_entry::MODE_PLAIN),
+        /// `MODE_NORMAL_RG`, `MODE_TILED`). No texture work.
+        pub fn set_mode(&mut self, handle: u32, mode: u32) -> Result<(), TextureError>;
+        /// Sets the entry's payload (27 bits; mode 2: the base of the texture's
+        /// page-table block). No texture work.
+        pub fn set_payload(&mut self, handle: u32, payload: u32) -> Result<(), TextureError>;
+        /// What changed since `cursor`, appended to `out`, and the cursor to pass
+        /// next time. Each id's entry and each physical slot appears once, with
+        /// its value now. A reader that is new ([`TextureCursor::NEW`]) or that
+        /// fell more than [`JOURNAL_CAPACITY`] changes behind gets
+        /// [`TextureChange::Resync`] and nothing else. Nothing is appended, and
+        /// nothing allocated, when nothing changed.
+        pub fn changes_since(&self, cursor: TextureCursor, out: &mut Vec<TextureChange>) -> TextureCursor;
         /// Issue #41 Tier-2 collapse: reserve [`TEXTURE_STORE_KEY`] in
         /// `registry` as a *texture array* ([`GpuBufferRegistry::register_texture_array`])
         /// — a bind-group array of `wgpu::Texture`s has no single `wgpu::Buffer`
         /// to hand back, so this only reserves the key's namespace (blocking a
         /// row buffer or byte-range resource from ever claiming
-        /// `"builtin_texture"`) and records the current slot extent. Texture
+        /// `"builtin_texture"`) and records the current physical extent. Texture
         /// access itself stays entirely through this store's own API
-        /// ([`Self::texture`]) — see issue #41's "What legitimately stays
+        /// ([`Self::texture_at`]) — see issue #41's "What legitimately stays
         /// bespoke" section and [`GpuBufferRegistry::register_texture_array`]'s
         /// doc.
         ///
-        /// Unlike the fixed-capacity asset stores above, [`Self::slot_count`]
-        /// can grow after this call (each [`Self::register`] past the current
-        /// high-water mark advances it) — call this again whenever the recorded
-        /// capacity should reflect a new high-water mark; it is a cheap,
-        /// idempotent-on-no-growth re-registration
+        /// [`Self::physical_extent`] can grow after this call — call this again
+        /// whenever the recorded capacity should reflect a new high-water mark; it
+        /// is a cheap, idempotent-on-no-growth re-registration
         /// ([`GpuBufferRegistry::register_texture_array`] handles the update).
         pub fn register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
     }

@@ -75,7 +75,7 @@ fn normalize(request: TextureRequest) -> Result<TextureRequest, SharedTextureErr
 fn store_error(store: &TextureStore, error: TextureError) -> SharedTextureError {
     SharedTextureError::Store {
         error,
-        slots: store.slot_count(),
+        slots: store.physical_capacity(),
     }
 }
 
@@ -139,12 +139,12 @@ fn begin(
                 let slot = match table.slots.get(&store_key).map(|held| held.slot) {
                     Some(slot) => {
                         store
-                            .imp_replace(slot, texture)
+                            .imp_replace(slot, texture, first_level)
                             .map_err(|error| store_error(&store, error))?;
                         slot
                     }
                     None => store
-                        .imp_register_shared(texture)
+                        .imp_register_shared(texture, first_level)
                         .map_err(|error| store_error(&store, error))?,
                 };
                 drop(store);
@@ -178,6 +178,21 @@ fn begin(
             }
         }
     }
+    // The owner is asked for texels only if the texture can be bound when
+    // they arrive: a request that needs a physical slot while the table is full
+    // is refused before `produce` runs.
+    {
+        let store = texture_store
+            .read()
+            .map_err(|_| SharedTextureError::Poisoned)?;
+        let placed = table
+            .slots
+            .get(&store_key)
+            .is_some_and(|held| store.imp_has_physical(held.slot));
+        if !placed && store.physical_free() == 0 {
+            return Err(store_error(&store, TextureError::PhysicalSlotsExhausted));
+        }
+    }
     Ok(Begin::Make(base))
 }
 
@@ -204,20 +219,22 @@ fn finish(
     // New level n is the base's level n - (base first - new first).
     let base = base.map(|(texture, first)| (texture, first as i32 - request.first_level as i32));
     let owner = Arc::downgrade(&texture_store);
-    let slots_now = || texture_store.read().map_or(0, |store| store.slot_count());
+    let slots_now = || texture_store.read().map_or(0, |store| store.physical_capacity());
 
     match upload {
         TextureUpload::Whole => {
-            // A full table refuses before the texels are copied, not after.
+            // A full physical table refuses before the texels are copied, not after.
             {
                 let guard = table()?;
-                if !guard.slots.contains_key(&store_key) {
-                    let store = texture_store
-                        .read()
-                        .map_err(|_| SharedTextureError::Poisoned)?;
-                    if store.free.is_empty() && store.next >= store.max_slots {
-                        return Err(store_error(&store, TextureError::SlotsExhausted));
-                    }
+                let store = texture_store
+                    .read()
+                    .map_err(|_| SharedTextureError::Poisoned)?;
+                let placed = guard
+                    .slots
+                    .get(&store_key)
+                    .is_some_and(|held| store.imp_has_physical(held.slot));
+                if !placed && store.physical_free() == 0 {
+                    return Err(store_error(&store, TextureError::PhysicalSlotsExhausted));
                 }
             }
             // The CPU work of a whole upload (the texels to the queue) runs
@@ -248,12 +265,12 @@ fn finish(
             let slot = match table.slots.get(&store_key).map(|held| held.slot) {
                 Some(slot) => {
                     store
-                        .imp_replace(slot, texture.clone())
+                        .imp_replace(slot, texture.clone(), request.first_level)
                         .map_err(|error| store_error(&store, error))?;
                     slot
                 }
                 None => store
-                    .imp_register_shared(texture.clone())
+                    .imp_register_shared(texture.clone(), request.first_level)
                     .map_err(|error| store_error(&store, error))?,
             };
             store.upload_count += 1;
@@ -334,6 +351,7 @@ fn finish(
                     request.asset.0,
                     Some(on_complete),
                     base,
+                    request.first_level,
                 )
                 .map_err(|error| store_error(&store, error))?;
             drop(store);
@@ -651,7 +669,7 @@ pub fn trim(
         let Ok(mut guard) = store.write() else {
             continue;
         };
-        if guard.imp_replace(held.slot, new.clone()).is_ok() {
+        if guard.imp_replace(held.slot, new.clone(), first).is_ok() {
             held.first_level = first;
             held.resident_bytes = new_bytes;
         }
@@ -747,7 +765,7 @@ fn publish_shared(
             let switched = owner.upgrade().is_some_and(|store| {
                 store
                     .write()
-                    .is_ok_and(|mut store| store.imp_replace(held.slot, kept).is_ok())
+                    .is_ok_and(|mut store| store.imp_replace(held.slot, kept, kept_first).is_ok())
             });
             if switched {
                 held.first_level = kept_first;
@@ -793,7 +811,7 @@ fn publish_shared(
                 let Ok(mut guard) = store.write() else {
                     continue;
                 };
-                if guard.imp_replace(held.slot, texture.clone()).is_ok() {
+                if guard.imp_replace(held.slot, texture.clone(), first_level).is_ok() {
                     held.first_level = first_level;
                     held.resident_bytes = resident_bytes;
                 }

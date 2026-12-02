@@ -8,10 +8,14 @@
 //!
 //! - **one upload per device** for each (asset, variant): scenes on one
 //!   device (two viewports of a level) show one GPU allocation;
-//! - **one slot per texture store** for each (asset, variant), which a
-//!   caller reads into the rows it writes. The slot is the same for the
-//!   whole life of the texture: a new revision, a finer or a coarser range of
-//!   levels all swap a new texture into it ([`TextureStore::replace`]);
+//! - **one handle per texture store** for each (asset, variant), which a
+//!   caller reads into the rows it writes (the "slot" of this module's names
+//!   is that handle: a virtual id and a generation,
+//!   [`texture_entry`](crate::gpu::texture_entry)). The handle is the same for
+//!   the whole life of the texture: a new revision, a finer or a coarser range of
+//!   levels, an eviction and a revive all swap a texture into it
+//!   ([`TextureStore::replace`]) with no row touched; the physical slot the
+//!   texture is bound in may change, and the store's entry says where it is;
 //! - a **revision** is the owner's too: whatever would change the texels (the
 //!   asset's content version, a cook setting). How much of the mip chain is
 //!   resident is *not* part of it: that is the request's range;
@@ -120,7 +124,7 @@ pub struct TextureImage {
     pub published: Option<PublishedFn>,
 }
 
-/// Why a request got no slot.
+/// Why a request got no handle.
 #[derive(Debug)]
 pub enum SharedTextureError {
     /// The scene has no texture store.
@@ -130,7 +134,10 @@ pub enum SharedTextureError {
     /// The owner could not make the texels, or made ones that do not fit the
     /// request.
     Produce(String),
-    /// The store refused the texture; `slots` is how many it has.
+    /// The store refused the texture; `slots` is the size of its physical table
+    /// (`TextureStore::physical_capacity`). `PhysicalSlotsExhausted` is the table
+    /// being full: the owner evicts something and asks again; the owner's
+    /// `produce` has not run for a request that needed a new physical slot.
     Store { error: TextureError, slots: u32 },
 }
 

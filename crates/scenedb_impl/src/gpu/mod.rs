@@ -78,7 +78,7 @@ pub use assets::{
     MeshletEntry, MeshletError, MipSource, TextureError, TextureStore, UploadBudget,
     UploadPriorityFn, UploadReport, CLUSTER_BUFFER_KEY,
     GEOMETRY_INDEX_BUFFER_KEY, GEOMETRY_VERTEX_BUFFER_KEY, MATERIAL_BUFFER_KEY,
-    MAX_TEXTURE_SLOTS, MESHLET_BUFFER_KEY, MESH_METADATA_BUFFER_KEY, TEXTURE_STORE_KEY,
+    MAX_TEXTURE_SLOTS, MAX_TEXTURE_IDS, DEFAULT_ID_QUARANTINE_TICKS, JOURNAL_CAPACITY, TextureChange, TextureCursor, MESHLET_BUFFER_KEY, MESH_METADATA_BUFFER_KEY, TEXTURE_STORE_KEY,
 };
 pub use buffer::{GpuBufferDispatch, SceneBuffer, SyncStats, GAP_MERGE_THRESHOLD};
 pub use buffer_registry::{

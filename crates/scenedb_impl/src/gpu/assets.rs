@@ -11,6 +11,7 @@ pub use pulsar_scenedb::gpu::assets::*;
 use crate::imps::*;
 use super::freelist::RangeList;
 use std::sync::Arc;
+use pulsar_scenedb::gpu::texture_entry::{self, TextureEntry};
 use super::{BufferAccess, BufferKey, BufferRegistrationError, EngineGpuContext, GpuBufferRegistry, MirrorMode};
 
 
@@ -857,12 +858,12 @@ fn check_source(
     Ok(layouts)
 }
 
-/// Drops the finished uploads waiting for `slot`, their callbacks unrun (the
-/// slot was replaced or given up, so there is nothing to publish).
-fn cancel_completed(completed: &mut Vec<CompletedUpload>, slot: u32) {
+/// Drops the finished uploads waiting for id `id`, their callbacks unrun (the
+/// id was replaced or given up, so there is nothing to publish).
+fn cancel_completed(completed: &mut Vec<CompletedUpload>, id: u32) {
     let mut index = 0;
     while index < completed.len() {
-        if completed[index].slot == slot {
+        if texture_entry::handle_id(completed[index].slot) == id {
             completed.remove(index).cancel();
         } else {
             index += 1;
@@ -878,25 +879,226 @@ pub(crate) fn descriptor_bytes(desc: &wgpu::TextureDescriptor<'_>) -> u64 {
         .sum()
 }
 
+// ---- the id and physical tables --------------------------------------------------------------
+
+fn push_op(store: &mut TextureStore, op: JournalOp) {
+    if store.journal.len() >= JOURNAL_CAPACITY {
+        store.journal.pop_front();
+    }
+    store.journal.push_back(op);
+    store.journal_head += 1;
+}
+
+/// Writes id `id`'s entry, journalling it only when it changed.
+fn set_entry(store: &mut TextureStore, id: u32, words: [u32; 2]) {
+    if store.entries[id as usize] != words {
+        store.entries[id as usize] = words;
+        push_op(store, JournalOp::Entry(id));
+    }
+}
+
+fn entry_of(store: &TextureStore, id: u32) -> TextureEntry {
+    TextureEntry::unpack(store.entries[id as usize])
+}
+
+fn handle_for(store: &TextureStore, id: u32) -> u32 {
+    texture_entry::pack_handle(id, entry_of(store, id).generation)
+}
+
+/// The id a handle names, if the handle is current.
+fn validate(store: &TextureStore, handle: u32) -> Result<u32, TextureError> {
+    let id = texture_entry::handle_id(handle);
+    if id == 0 {
+        return Err(TextureError::SlotVacant);
+    }
+    if id as usize >= store.ids.len() {
+        return Err(TextureError::SlotOutOfRange);
+    }
+    if !store.ids[id as usize].live || entry_of(store, id).generation != texture_entry::handle_generation(handle) {
+        return Err(TextureError::StaleHandle);
+    }
+    Ok(id)
+}
+
+/// Gives a physical slot to `id`, or `PhysicalSlotsExhausted`.
+fn take_physical(store: &mut TextureStore, id: u32) -> Result<u32, TextureError> {
+    let slot = match store.free_physical.pop() {
+        Some(slot) => slot,
+        None => {
+            if store.physical_next >= store.max_slots {
+                return Err(TextureError::PhysicalSlotsExhausted);
+            }
+            let slot = store.physical_next;
+            store.physical_next += 1;
+            store.physical_owner.push(0);
+            slot
+        }
+    };
+    store.physical_owner[slot as usize] = id;
+    store.ids[id as usize].physical = slot;
+    Ok(slot)
+}
+
+/// Takes `id`'s physical slot back, if it holds one; the slot's contents changed.
+fn give_physical(store: &mut TextureStore, id: u32) {
+    let slot = std::mem::take(&mut store.ids[id as usize].physical);
+    if slot != 0 {
+        store.physical_owner[slot as usize] = 0;
+        store.free_physical.push(slot);
+        push_op(store, JournalOp::Physical(slot));
+    }
+}
+
+/// Hands an id that finished its quarantine back to the free list.
+fn promote_quarantine(store: &mut TextureStore) {
+    while let Some(&(id, until)) = store.quarantine.front() {
+        if until > store.tick {
+            break;
+        }
+        store.quarantine.pop_front();
+        store.free_ids.push(id);
+    }
+}
+
+fn allocate_id(store: &mut TextureStore) -> Result<u32, TextureError> {
+    promote_quarantine(store);
+    let id = match store.free_ids.pop() {
+        Some(id) => id,
+        None => {
+            let next = store.ids.len() as u32;
+            if next > texture_entry::MAX_TEXTURE_IDS {
+                return Err(TextureError::SlotsExhausted);
+            }
+            store.ids.push(IdRecord { texture: None, physical: 0, live: false });
+            store.entries.push([0, 0]);
+            next
+        }
+    };
+    store.ids[id as usize].live = true;
+    // A reader sizing its copy of the entry table learns of the id here.
+    push_op(store, JournalOp::Entry(id));
+    Ok(id)
+}
+
+/// Whether a texture can be given an id and a physical slot now.
+fn can_register(store: &TextureStore) -> Result<(), TextureError> {
+    if store.physical_free() == 0 {
+        return Err(TextureError::PhysicalSlotsExhausted);
+    }
+    Ok(())
+}
+
+/// Binds `texture` to `id`: it takes the id's physical slot (a slot is taken
+/// when the id holds none) and the entry says so.
+fn bind(store: &mut TextureStore, id: u32, texture: wgpu::Texture, first_level: u32) -> Result<(), TextureError> {
+    if first_level > texture_entry::FIRST_LEVEL_MAX {
+        return Err(TextureError::InvalidEntry);
+    }
+    if store.ids[id as usize].physical == 0 {
+        take_physical(store, id)?;
+    }
+    let physical = store.ids[id as usize].physical;
+    store.ids[id as usize].texture = Some(texture);
+    let mut entry = entry_of(store, id);
+    entry.physical = physical;
+    entry.first_level = first_level;
+    set_entry(store, id, entry.pack());
+    push_op(store, JournalOp::Physical(physical));
+    Ok(())
+}
+
+/// Drops `id`'s texture and frees its physical slot; the entry shows none.
+fn unbind(store: &mut TextureStore, id: u32) {
+    store.ids[id as usize].texture = None;
+    give_physical(store, id);
+    let mut entry = entry_of(store, id);
+    entry.physical = 0;
+    set_entry(store, id, entry.pack());
+}
+
+/// Drops the work waiting for `id`.
+fn cancel_work(store: &mut TextureStore, id: u32) {
+    store.staged.retain(|job| job.id != id);
+    cancel_completed(&mut store.completed, id);
+}
+
+/// A new id with `texture` bound, or nothing allocated.
+fn install_new(store: &mut TextureStore, texture: wgpu::Texture, first_level: u32) -> Result<u32, TextureError> {
+    if first_level > texture_entry::FIRST_LEVEL_MAX {
+        return Err(TextureError::InvalidEntry);
+    }
+    can_register(store)?;
+    let id = allocate_id(store)?;
+    bind(store, id, texture, first_level)?;
+    Ok(handle_for(store, id))
+}
+
+fn update_entry(
+    store: &mut TextureStore,
+    handle: u32,
+    change: impl FnOnce(&mut TextureEntry) -> Result<(), TextureError>,
+) -> Result<(), TextureError> {
+    let id = validate(store, handle)?;
+    let mut entry = entry_of(store, id);
+    change(&mut entry)?;
+    set_entry(store, id, entry.pack());
+    Ok(())
+}
+
+fn new_store(max_slots: u32, reserved: u32) -> TextureStore {
+    assert!(
+        max_slots <= MAX_TEXTURE_SLOTS,
+        "max_slots ({max_slots}) exceeds the MAX_TEXTURE_SLOTS bindless ceiling ({MAX_TEXTURE_SLOTS})"
+    );
+    assert!(
+        reserved <= max_slots,
+        "reserved slots ({reserved}) exceed max_slots ({max_slots})"
+    );
+    // Physical slot 0 names "no texture" in an entry, so it is never handed out.
+    let reserved = reserved.max(1).min(max_slots);
+    TextureStore {
+        // Id 0 is the fallback: always valid, never allocated.
+        ids: vec![IdRecord { texture: None, physical: 0, live: false }],
+        entries: vec![[0, 0]],
+        physical_owner: vec![0; reserved as usize],
+        free_physical: Vec::new(),
+        physical_next: reserved,
+        max_slots,
+        reserved,
+        free_ids: Vec::new(),
+        quarantine: std::collections::VecDeque::new(),
+        quarantine_ticks: DEFAULT_ID_QUARANTINE_TICKS,
+        tick: 0,
+        journal: std::collections::VecDeque::new(),
+        journal_head: 0,
+        upload_count: 0,
+        staged: Vec::new(),
+        upload_rate: 0.0,
+        completed: Vec::new(),
+    }
+}
+
 pub(crate) trait TextureStoreGpuAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_new(max_slots: u32) -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_with_reserved_slots(max_slots: u32, reserved: u32) -> Self;
     #[allow(dead_code, clippy::all)]
+    fn imp_set_id_quarantine(&mut self, ticks: u32);
+    #[allow(dead_code, clippy::all)]
     fn imp_register(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, data: &[u8]) -> Result<u32, TextureError>;
     #[allow(dead_code, clippy::all)]
     fn imp_register_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, mips: &[&[u8]]) -> Result<u32, TextureError>;
     #[allow(dead_code, clippy::all)]
-    fn imp_register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>, base: Option<(wgpu::Texture, i32)>) -> Result<u32, TextureError>;
+    fn imp_register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>, base: Option<(wgpu::Texture, i32)>, first_level: u32) -> Result<u32, TextureError>;
     #[allow(dead_code, clippy::all)]
     fn imp_make_mips(device: &wgpu::Device, queue: &wgpu::Queue, desc: &wgpu::TextureDescriptor<'_>, source: &dyn MipSource, base: Option<(wgpu::Texture, i32)>) -> Result<wgpu::Texture, TextureError>;
     #[allow(dead_code, clippy::all)]
-    fn imp_replace(&mut self, slot: u32, texture: wgpu::Texture) -> Result<(), TextureError>;
+    fn imp_replace(&mut self, handle: u32, texture: wgpu::Texture, first_level: u32) -> Result<(), TextureError>;
     #[allow(dead_code, clippy::all)]
-    fn imp_vacate(&mut self, slot: u32) -> Result<(), TextureError>;
+    fn imp_vacate(&mut self, handle: u32) -> Result<(), TextureError>;
     #[allow(dead_code, clippy::all)]
-    fn imp_staged_written(&self, slot: u32) -> Option<u64>;
+    fn imp_staged_written(&self, handle: u32) -> Option<u64>;
     #[allow(dead_code, clippy::all)]
     fn imp_take_completed(&mut self) -> Vec<CompletedUpload>;
     #[allow(dead_code, clippy::all)]
@@ -908,79 +1110,50 @@ pub(crate) trait TextureStoreGpuAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_advance_uploads(&mut self, queue: &wgpu::Queue, budget: UploadBudget, priority: Option<&UploadPriorityFn<'_>>) -> UploadReport;
     #[allow(dead_code, clippy::all)]
-    fn allocate_slot(&mut self) -> Result<u32, TextureError>;
+    fn imp_register_shared(&mut self, texture: wgpu::Texture, first_level: u32) -> Result<u32, TextureError>;
     #[allow(dead_code, clippy::all)]
-    fn imp_register_shared(&mut self, texture: wgpu::Texture) -> Result<u32, TextureError>;
+    fn imp_unregister(&mut self, handle: u32) -> Result<(), TextureError>;
     #[allow(dead_code, clippy::all)]
-    fn imp_unregister(&mut self, slot: u32) -> Result<(), TextureError>;
+    fn imp_texture(&self, handle: u32) -> Option<&wgpu::Texture>;
     #[allow(dead_code, clippy::all)]
-    fn imp_texture(&self, slot: u32) -> Option<&wgpu::Texture>;
+    fn imp_handle_of(&self, id: u32) -> Option<u32>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_is_live(&self, handle: u32) -> bool;
+    #[allow(dead_code, clippy::all)]
+    fn imp_has_physical(&self, handle: u32) -> bool;
+    #[allow(dead_code, clippy::all)]
+    fn imp_set_sampler(&mut self, handle: u32, class: u32) -> Result<(), TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_set_mode(&mut self, handle: u32, mode: u32) -> Result<(), TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_set_payload(&mut self, handle: u32, payload: u32) -> Result<(), TextureError>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_changes_since(&self, cursor: TextureCursor, out: &mut Vec<TextureChange>) -> TextureCursor;
     #[allow(dead_code, clippy::all)]
     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError>;
 }
 
 impl TextureStoreGpuAssetsImpl for TextureStore {
-    /// `max_slots` must not exceed [`MAX_TEXTURE_SLOTS`] (spec §10 G4
-    /// bindless ceiling) — asserted here, not softly clamped.
-     fn imp_new(max_slots: u32) -> Self {
-        assert!(
-            max_slots <= MAX_TEXTURE_SLOTS,
-            "max_slots ({max_slots}) exceeds the MAX_TEXTURE_SLOTS bindless ceiling ({MAX_TEXTURE_SLOTS})"
-        );
-        Self {
-            textures: Vec::new(),
-            free: Vec::new(),
-            next: 0,
-            max_slots,
-            reserved: 0,
-            upload_count: 0,
-            staged: Vec::new(),
-            upload_rate: 0.0,
-            completed: Vec::new(),
-        }
+    fn imp_new(max_slots: u32) -> Self {
+        new_store(max_slots, 0)
     }
 
-    /// A store whose first `reserved` slots are never handed out: they hold no
-    /// texture (`texture(slot)` is `None`, `unregister` refuses them) but count
-    /// in [`Self::slot_count`], so a bindless table covering the store covers
-    /// them. A reader binds its own fallback view at a reserved slot and maps
-    /// "no texture" to it (Helio: `helio_core::TEXTURE_TABLE_RESERVED_SLOTS`).
-    /// `reserved` must not exceed `max_slots`.
-     fn imp_with_reserved_slots(max_slots: u32, reserved: u32) -> Self {
-        assert!(
-            reserved <= max_slots,
-            "reserved slots ({reserved}) exceed max_slots ({max_slots})"
-        );
-        let mut store = Self::imp_new(max_slots);
-        store.next = reserved;
-        store.textures.resize_with(reserved as usize, || None);
-        store.reserved = reserved;
-        store
+    fn imp_with_reserved_slots(max_slots: u32, reserved: u32) -> Self {
+        new_store(max_slots, reserved)
     }
 
-    /// Allocates a slot (LIFO free-list reuse, else the next fresh index;
-    /// `SlotsExhausted` once `max_slots` is reached with nothing to recycle),
-    /// creates the `wgpu::Texture` from `desc`, and uploads `data` at mip 0
-    /// via `queue.write_texture` with a tightly-packed layout derived from
-    /// `desc` (`bytes_per_row = format.block_copy_size(None) * size.width`;
-    /// single-mip M3-α scope — mip chains ride to the asset pipeline; only
-    /// uncompressed (1×1 block) formats are supported here — see the
-    /// `block_dimensions() == (1, 1)` guard below. Block-compressed formats
-    /// (BC/ETC2/ASTC) need `ceil(width / block_width)` row arithmetic, not
-    /// the plain `width` multiply used here, so they are out of scope until
-    /// a later task adds it.
-    ///
-    /// Owns the resulting `wgpu::Texture` (C0/§10 G4 — Test 13: textures
-    /// survive renderer teardown). Caller retains source data for
-    /// device-loss re-registration (Test 14; this store is residency only).
-     fn imp_register(
+    fn imp_set_id_quarantine(&mut self, ticks: u32) {
+        self.quarantine_ticks = ticks;
+    }
+
+    fn imp_register(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         desc: &wgpu::TextureDescriptor<'_>,
         data: &[u8],
     ) -> Result<u32, TextureError> {
-        let slot = self.allocate_slot()?;
+        can_register(self)?;
 
         let _vram_owner = super::vram::owner();
         let texture = device.create_texture(desc);
@@ -1025,32 +1198,10 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             desc.size,
         );
         self.upload_count += 1;
-
-        let slot_idx = slot as usize;
-        if slot_idx >= self.textures.len() {
-            self.textures.resize_with(slot_idx + 1, || None);
-        }
-        self.textures[slot_idx] = Some(texture);
-
-        Ok(slot)
+        install_new(self, texture, 0)
     }
 
-    /// Like [`Self::register`], for a texture with a mip chain and/or a
-    /// block-compressed format (BC, ETC2, ASTC).
-    ///
-    /// `mips[i]` is the bytes of level `i`, tightly packed rows of blocks (a
-    /// texel for an uncompressed format): `ceil(width_i / block_width)` blocks
-    /// per row, `ceil(height_i / block_height)` rows, each block
-    /// `format.block_copy_size` bytes. Its length is checked against that, and
-    /// the count of levels against `desc.mip_level_count`, before a slot is
-    /// taken, so a bad call costs nothing.
-    ///
-    /// For a compressed format the device must have been created with the
-    /// matching feature (`TEXTURE_COMPRESSION_BC` and so on), and the level 0
-    /// extent must be a multiple of the block size: both are wgpu rules, and
-    /// wgpu reports them when the texture is created. Smaller levels round up
-    /// to whole blocks.
-     fn imp_register_mips(
+    fn imp_register_mips(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1072,7 +1223,7 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             }
         }
 
-        let slot = self.allocate_slot()?;
+        can_register(self)?;
         let _vram_owner = super::vram::owner();
         let texture = device.create_texture(&copyable(desc));
         for (level, (data, (physical, bytes_per_row, rows))) in
@@ -1095,25 +1246,10 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             );
         }
         self.upload_count += 1;
-        let index = slot as usize;
-        if index >= self.textures.len() {
-            self.textures.resize_with(index + 1, || None);
-        }
-        self.textures[index] = Some(texture);
-        Ok(slot)
+        install_new(self, texture, 0)
     }
 
-    /// Start uploading `source` as a texture described by `desc` without
-    /// copying it now. With `replace: Some(slot)` the texture swaps into that
-    /// slot once complete (the slot keeps its current texture until then);
-    /// otherwise a slot is taken, vacant (`texture(slot)` is `None`) until the
-    /// upload completes. A staged upload already waiting for the slot is
-    /// replaced. `priority` orders waiting uploads (lowest first; see
-    /// [`UploadPriorityFn`]); `on_complete` runs when the texture is whole, from
-    /// [`CompletedUpload::run`] after [`Self::take_completed`].
-    ///
-    /// The same checks as [`Self::register_mips`] run before any slot is taken.
-     fn imp_register_mips_staged(
+    fn imp_register_mips_staged(
         &mut self,
         device: &wgpu::Device,
         desc: &wgpu::TextureDescriptor<'_>,
@@ -1122,25 +1258,33 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
         key: u128,
         on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
         base: Option<(wgpu::Texture, i32)>,
+        first_level: u32,
     ) -> Result<u32, TextureError> {
         let layouts = check_source(desc, &*source)?;
-        let slot = match replace {
-            Some(slot) => {
-                if slot >= self.next {
-                    return Err(TextureError::SlotOutOfRange);
-                }
-                slot
-            }
-            None => self.allocate_slot()?,
-        };
-        let index = slot as usize;
-        if index >= self.textures.len() {
-            self.textures.resize_with(index + 1, || None);
+        if first_level > texture_entry::FIRST_LEVEL_MAX {
+            return Err(TextureError::InvalidEntry);
         }
-        // A newer upload for the slot makes an older, unfinished one moot, and
+        // The id, and a physical slot for the texture to be bound in once whole:
+        // taken now, so a finished texture always has a place and a full table
+        // answers before anything is made.
+        let id = match replace {
+            Some(handle) => {
+                let id = validate(self, handle)?;
+                if self.ids[id as usize].physical == 0 {
+                    take_physical(self, id)?;
+                }
+                id
+            }
+            None => {
+                can_register(self)?;
+                let id = allocate_id(self)?;
+                take_physical(self, id)?;
+                id
+            }
+        };
+        // A newer upload for the id makes an older, unfinished one moot, and
         // so a finished one whose completion was not taken yet.
-        self.staged.retain(|job| job.slot != slot);
-        cancel_completed(&mut self.completed, slot);
+        cancel_work(self, id);
         let _vram_owner = super::vram::owner();
         let desc = copyable(desc);
         let texture = device.create_texture(&desc);
@@ -1158,7 +1302,7 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             .map(|(_, bytes_per_row, rows)| u64::from(*bytes_per_row) * u64::from(*rows))
             .sum();
         self.staged.push(StagedUpload {
-            slot,
+            id,
             key,
             texture,
             source,
@@ -1168,15 +1312,16 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             total,
             written: 0,
             end_level,
+            first_level,
             copy,
             on_complete,
         });
-        Ok(slot)
+        Ok(handle_for(self, id))
     }
 
     /// A whole texture over `desc`'s levels, made and written before the call
     /// returns, touching no store.
-     fn imp_make_mips(
+    fn imp_make_mips(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         desc: &wgpu::TextureDescriptor<'_>,
@@ -1217,55 +1362,32 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
         Ok(texture)
     }
 
-    /// Puts `texture` into the allocated `slot`, which stays that slot.
-     fn imp_replace(&mut self, slot: u32, texture: wgpu::Texture) -> Result<(), TextureError> {
-        if slot >= self.next {
-            return Err(TextureError::SlotOutOfRange);
-        }
-        if slot < self.reserved {
-            return Err(TextureError::SlotVacant);
-        }
-        let index = slot as usize;
-        if index >= self.textures.len() {
-            self.textures.resize_with(index + 1, || None);
-        }
-        self.staged.retain(|job| job.slot != slot);
-        cancel_completed(&mut self.completed, slot);
-        self.textures[index] = Some(texture);
+    fn imp_replace(&mut self, handle: u32, texture: wgpu::Texture, first_level: u32) -> Result<(), TextureError> {
+        let id = validate(self, handle)?;
+        cancel_work(self, id);
+        bind(self, id, texture, first_level)
+    }
+
+    fn imp_vacate(&mut self, handle: u32) -> Result<(), TextureError> {
+        let id = validate(self, handle)?;
+        cancel_work(self, id);
+        unbind(self, id);
         Ok(())
     }
 
-    /// Drops `slot`'s texture and keeps the slot allocated.
-     fn imp_vacate(&mut self, slot: u32) -> Result<(), TextureError> {
-        if slot >= self.next {
-            return Err(TextureError::SlotOutOfRange);
-        }
-        if slot < self.reserved {
-            return Err(TextureError::SlotVacant);
-        }
-        self.staged.retain(|job| job.slot != slot);
-        cancel_completed(&mut self.completed, slot);
-        if let Some(entry) = self.textures.get_mut(slot as usize) {
-            *entry = None;
-        }
-        Ok(())
-    }
-
-    /// Bytes of the staged upload for `slot` already written.
-     fn imp_staged_written(&self, slot: u32) -> Option<u64> {
+    fn imp_staged_written(&self, handle: u32) -> Option<u64> {
+        let id = validate(self, handle).ok()?;
         self.staged
             .iter()
-            .find(|job| job.slot == slot)
+            .find(|job| job.id == id)
             .map(|job| job.written)
     }
 
-    /// Uploads that became whole since the last call.
-     fn imp_take_completed(&mut self) -> Vec<CompletedUpload> {
+    fn imp_take_completed(&mut self) -> Vec<CompletedUpload> {
         std::mem::take(&mut self.completed)
     }
 
-    /// What `texture` takes in video memory.
-     fn imp_bytes_of(texture: &wgpu::Texture) -> u64 {
+    fn imp_bytes_of(texture: &wgpu::Texture) -> u64 {
         let format = texture.format();
         let (block_width, block_height) = format.block_dimensions();
         let Some(block_size) = format.block_copy_size(None) else {
@@ -1281,30 +1403,25 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             .sum()
     }
 
-    /// The keys the waiting uploads were staged with.
-     fn imp_staged_keys(&self) -> Vec<u128> {
+    fn imp_staged_keys(&self) -> Vec<u128> {
         self.staged.iter().map(|job| job.key).collect()
     }
 
-    /// How many staged uploads wait, and the bytes they still have to write.
-     fn imp_staged_backlog(&self) -> (usize, u64) {
+    fn imp_staged_backlog(&self) -> (usize, u64) {
         (
             self.staged.len(),
             self.staged.iter().map(|job| job.total - job.written).sum(),
         )
     }
 
-    /// Write staged uploads, most urgent first, until `budget` is spent; each
-    /// finished texture takes its slot. Always writes at least one band, so a
-    /// zero budget still makes progress. `priority` ranks a waiting upload by
-    /// the key it was staged with (lower is more urgent); `None` keeps the
-    /// order they were staged in.
-     fn imp_advance_uploads(
+    fn imp_advance_uploads(
         &mut self,
         queue: &wgpu::Queue,
         budget: UploadBudget,
         priority: Option<&UploadPriorityFn<'_>>,
     ) -> UploadReport {
+        // One tick of the id quarantine, whether or not anything is staged.
+        self.tick += 1;
         let started = std::time::Instant::now();
         let mut report = UploadReport::default();
         if self.staged.is_empty() {
@@ -1360,14 +1477,16 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
             report.finished += 1;
             finished.push(job);
         }
-        // The texture is in its slot now. Its completion is kept for the caller
-        // to run once the store's lock is released: the callback takes the
+        // The texture is bound now. Its completion is kept for the caller to
+        // run once the store's lock is released: the callback takes the
         // shared-texture table's lock, which is taken before this store's.
         for job in finished {
             self.upload_count += 1;
-            self.textures[job.slot as usize] = Some(job.texture.clone());
+            bind(self, job.id, job.texture.clone(), job.first_level)
+                .expect("a staged upload's physical slot was taken when it was staged");
+            let handle = handle_for(self, job.id);
             self.completed.push(CompletedUpload {
-                slot: job.slot,
+                slot: handle,
                 texture: job.texture,
                 on_complete: job.on_complete,
             });
@@ -1376,101 +1495,114 @@ impl TextureStoreGpuAssetsImpl for TextureStore {
         report
     }
 
-    /// The next free slot (LIFO reuse, else a fresh index), or
-    /// `SlotsExhausted`.
-    fn allocate_slot(&mut self) -> Result<u32, TextureError> {
-        match self.free.pop() {
-            Some(slot) => Ok(slot),
-            None => {
-                if self.next >= self.max_slots {
-                    return Err(TextureError::SlotsExhausted);
-                }
-                let slot = self.next;
-                self.next += 1;
-                Ok(slot)
-            }
-        }
+    fn imp_register_shared(&mut self, texture: wgpu::Texture, first_level: u32) -> Result<u32, TextureError> {
+        install_new(self, texture, first_level)
     }
 
-    /// Gives an *existing* texture a slot in this store, with no upload.
-    ///
-    /// A texture is a device resource, not a scene resource: scenes on the
-    /// same device (two viewports of one level) can show the same image from
-    /// one GPU allocation. `wgpu::Texture` is reference-counted, so the store
-    /// holds a clone and the memory is freed when the last store (and the
-    /// caller's cache) lets go. The caller is responsible for `texture` being
-    /// from this store's device and suitable for the bindless array
-    /// (`TEXTURE_BINDING`); nothing here checks either.
-     fn imp_register_shared(&mut self, texture: wgpu::Texture) -> Result<u32, TextureError> {
-        let slot = self.allocate_slot()?;
-        let index = slot as usize;
-        if index >= self.textures.len() {
-            self.textures.resize_with(index + 1, || None);
-        }
-        self.textures[index] = Some(texture);
-        Ok(slot)
-    }
-
-    /// Drops `slot`'s texture and returns the slot id to the LIFO free list
-    /// (the next `register` call recycles it first). `SlotOutOfRange` if
-    /// `slot` was never allocated; `SlotVacant` if it was already freed.
-     fn imp_unregister(&mut self, slot: u32) -> Result<(), TextureError> {
-        if slot >= self.next {
-            return Err(TextureError::SlotOutOfRange);
-        }
-        if slot < self.reserved {
-            return Err(TextureError::SlotVacant);
-        }
-        // An upload still being written has no texture in the slot yet; leaving
-        // cancels it.
-        let staged = self.staged.len();
-        self.staged.retain(|job| job.slot != slot);
-        cancel_completed(&mut self.completed, slot);
-        let was_staged = self.staged.len() != staged;
-        let entry = self
-            .textures
-            .get_mut(slot as usize)
-            .ok_or(TextureError::SlotOutOfRange)?;
-        if entry.take().is_none() && !was_staged {
-            return Err(TextureError::SlotVacant);
-        }
-        self.free.push(slot);
+    fn imp_unregister(&mut self, handle: u32) -> Result<(), TextureError> {
+        let id = validate(self, handle)?;
+        cancel_work(self, id);
+        unbind(self, id);
+        self.ids[id as usize].live = false;
+        // Every handle made so far is stale from here on; the entry carries the
+        // new generation and nothing else.
+        let generation = entry_of(self, id).generation.wrapping_add(1) & 0xFF;
+        let cleared = TextureEntry { generation, ..TextureEntry::default() };
+        set_entry(self, id, cleared.pack());
+        let until = self.tick + u64::from(self.quarantine_ticks);
+        self.quarantine.push_back((id, until));
         Ok(())
     }
 
-    /// Helio builds VIEWS from these — the store never hands out a view
-    /// itself (C0/§10 G4: SceneDB owns the texture, not the render-side use
-    /// of it).
-     fn imp_texture(&self, slot: u32) -> Option<&wgpu::Texture> {
-        self.textures.get(slot as usize).and_then(Option::as_ref)
+    fn imp_texture(&self, handle: u32) -> Option<&wgpu::Texture> {
+        let id = validate(self, handle).ok()?;
+        self.ids[id as usize].texture.as_ref()
     }
 
-    /// Issue #41 Tier-2 collapse: reserve [`TEXTURE_STORE_KEY`] in
-    /// `registry` as a *texture array* ([`GpuBufferRegistry::register_texture_array`])
-    /// — a bind-group array of `wgpu::Texture`s has no single `wgpu::Buffer`
-    /// to hand back, so this only reserves the key's namespace (blocking a
-    /// row buffer or byte-range resource from ever claiming
-    /// `"builtin_texture"`) and records the current slot extent. Texture
-    /// access itself stays entirely through this store's own API
-    /// ([`Self::texture`]) — see issue #41's "What legitimately stays
-    /// bespoke" section and [`GpuBufferRegistry::register_texture_array`]'s
-    /// doc.
-    ///
-    /// Unlike the fixed-capacity asset stores above, [`Self::slot_count`]
-    /// can grow after this call (each [`Self::register`] past the current
-    /// high-water mark advances it) — call this again whenever the recorded
-    /// capacity should reflect a new high-water mark; it is a cheap,
-    /// idempotent-on-no-growth re-registration
-    /// ([`GpuBufferRegistry::register_texture_array`] handles the update).
-     fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
-        registry.imp_register_texture_array(TEXTURE_STORE_KEY, self.slot_count(), BufferAccess::ReadWrite)
+    fn imp_handle_of(&self, id: u32) -> Option<u32> {
+        (id != 0 && self.ids.get(id as usize).is_some_and(|record| record.live)).then(|| handle_for(self, id))
     }
 
+    fn imp_is_live(&self, handle: u32) -> bool {
+        validate(self, handle).is_ok()
+    }
+
+    fn imp_has_physical(&self, handle: u32) -> bool {
+        validate(self, handle).is_ok_and(|id| self.ids[id as usize].physical != 0)
+    }
+
+    fn imp_set_sampler(&mut self, handle: u32, class: u32) -> Result<(), TextureError> {
+        update_entry(self, handle, |entry| {
+            if class >= texture_entry::SAMPLER_CLASS_COUNT {
+                return Err(TextureError::InvalidEntry);
+            }
+            entry.sampler = class;
+            Ok(())
+        })
+    }
+
+    fn imp_set_mode(&mut self, handle: u32, mode: u32) -> Result<(), TextureError> {
+        update_entry(self, handle, |entry| {
+            if mode > texture_entry::MODE_MAX {
+                return Err(TextureError::InvalidEntry);
+            }
+            entry.mode = mode;
+            Ok(())
+        })
+    }
+
+    fn imp_set_payload(&mut self, handle: u32, payload: u32) -> Result<(), TextureError> {
+        update_entry(self, handle, |entry| {
+            if payload > texture_entry::PAYLOAD_MAX {
+                return Err(TextureError::InvalidEntry);
+            }
+            entry.payload = payload;
+            Ok(())
+        })
+    }
+
+    fn imp_changes_since(&self, cursor: TextureCursor, out: &mut Vec<TextureChange>) -> TextureCursor {
+        let head = self.journal_head;
+        let oldest = head - self.journal.len() as u64;
+        if cursor == TextureCursor::NEW || cursor.0 < oldest || cursor.0 > head {
+            out.push(TextureChange::Resync);
+            return TextureCursor(head);
+        }
+        if cursor.0 == head {
+            return cursor;
+        }
+        // Each id and each slot once, with its value now.
+        let mut keys: Vec<u64> = self
+            .journal
+            .iter()
+            .skip((cursor.0 - oldest) as usize)
+            .map(|op| match *op {
+                JournalOp::Entry(id) => u64::from(id),
+                JournalOp::Physical(slot) => (1 << 32) | u64::from(slot),
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            let index = key as u32;
+            if key >> 32 == 0 {
+                out.push(TextureChange::Entry { id: index, words: self.entries[index as usize] });
+            } else {
+                out.push(TextureChange::Physical { slot: index, texture: self.texture_at(index).cloned() });
+            }
+        }
+        TextureCursor(head)
+    }
+
+    fn imp_register_key(&self, registry: &GpuBufferRegistry) -> Result<(), BufferRegistrationError> {
+        registry.imp_register_texture_array(TEXTURE_STORE_KEY, self.physical_extent(), BufferAccess::ReadWrite)
+    }
 }
 
 pub(crate) const API_GPU_ASSETS_TEXTURESTORE: pulsar_scenedb::gpu::assets::TextureStoreGpuAssetsFns = pulsar_scenedb::gpu::assets::TextureStoreGpuAssetsFns {
     new: <TextureStore as TextureStoreGpuAssetsImpl>::imp_new,
     with_reserved_slots: <TextureStore as TextureStoreGpuAssetsImpl>::imp_with_reserved_slots,
+    set_id_quarantine: <TextureStore as TextureStoreGpuAssetsImpl>::imp_set_id_quarantine,
     register: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register,
     register_mips: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_mips,
     register_mips_staged: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_mips_staged,
@@ -1486,6 +1618,13 @@ pub(crate) const API_GPU_ASSETS_TEXTURESTORE: pulsar_scenedb::gpu::assets::Textu
     register_shared: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_shared,
     unregister: <TextureStore as TextureStoreGpuAssetsImpl>::imp_unregister,
     texture: <TextureStore as TextureStoreGpuAssetsImpl>::imp_texture,
+    handle_of: <TextureStore as TextureStoreGpuAssetsImpl>::imp_handle_of,
+    is_live: <TextureStore as TextureStoreGpuAssetsImpl>::imp_is_live,
+    has_physical: <TextureStore as TextureStoreGpuAssetsImpl>::imp_has_physical,
+    set_sampler: <TextureStore as TextureStoreGpuAssetsImpl>::imp_set_sampler,
+    set_mode: <TextureStore as TextureStoreGpuAssetsImpl>::imp_set_mode,
+    set_payload: <TextureStore as TextureStoreGpuAssetsImpl>::imp_set_payload,
+    changes_since: <TextureStore as TextureStoreGpuAssetsImpl>::imp_changes_since,
     register_key: <TextureStore as TextureStoreGpuAssetsImpl>::imp_register_key,
 };
 

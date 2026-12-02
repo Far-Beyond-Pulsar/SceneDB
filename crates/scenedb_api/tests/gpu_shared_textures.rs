@@ -3,7 +3,8 @@
 //! range of mip levels changed in place: grown by copying on the GPU, trimmed
 //! by the owner, evicted without giving the slot up.
 //!
-//! Every test needs a GPU adapter and skips (printing `SKIPPED`) without one;
+//! Every test needs a GPU adapter and skips (printing `SKIPPED`) without one,
+//! or fails when `PULSAR_REQUIRE_GPU=1`;
 //! each prints `ran` when it did run, so a run can be counted
 //! (`cargo test ... -- --nocapture | grep "\[gpu-test\]"`).
 //!
@@ -42,6 +43,14 @@ struct Gpu {
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
+/// A test without a GPU is skipped, unless `PULSAR_REQUIRE_GPU=1`: then it fails.
+fn require_gpu(test: &str, what: &str) {
+    if std::env::var("PULSAR_REQUIRE_GPU").is_ok_and(|value| value == "1") {
+        panic!("[gpu-test] {test}: {what} and PULSAR_REQUIRE_GPU=1");
+    }
+    eprintln!("[gpu-test] {test}: SKIPPED ({what})");
+}
+
 /// The image the ranged tests use: `W` x `W`, `LEVELS` levels.
 const W: u32 = 64;
 const LEVELS: u32 = 7;
@@ -63,7 +72,7 @@ fn gpu(test: &str) -> Option<Gpu> {
     }))
     .ok();
     let Some(adapter) = adapter else {
-        eprintln!("[gpu-test] {test}: SKIPPED (no adapter)");
+        require_gpu(test, "no adapter");
         return None;
     };
     let bc = adapter
@@ -80,7 +89,7 @@ fn gpu(test: &str) -> Option<Gpu> {
         ..Default::default()
     }));
     let Ok((device, queue)) = device else {
-        eprintln!("[gpu-test] {test}: SKIPPED (no device)");
+        require_gpu(test, "no device");
         return None;
     };
     eprintln!("[gpu-test] {test}: ran");
@@ -209,7 +218,8 @@ fn a_new_revision_takes_the_old_ones_place_and_release_gives_slots_back() {
     let Some(gpu) = gpu("a_new_revision_takes_the_old_ones_place") else {
         return;
     };
-    let scene = scene(&gpu.ctx, 2);
+    // Three physical slots, one reserved: two textures can be bound.
+    let scene = scene(&gpu.ctx, 3);
     let made = AtomicUsize::new(0);
 
     let old = take(
@@ -238,7 +248,10 @@ fn a_new_revision_takes_the_old_ones_place_and_release_gives_slots_back() {
     let other = request("other", 0, 1);
     let full = take(&scene, other, TextureUpload::Whole, &made);
     assert!(
-        matches!(full, Err(SharedTextureError::Store { slots: 2, .. })),
+        matches!(
+            full,
+            Err(SharedTextureError::Store { error: TextureError::PhysicalSlotsExhausted, slots: 3 })
+        ),
         "{full:?}"
     );
     assert_eq!(
@@ -273,7 +286,8 @@ fn an_owner_that_cannot_make_the_texels_takes_no_slot() {
     let Some(gpu) = gpu("an_owner_that_cannot_make_the_texels") else {
         return;
     };
-    let scene = scene(&gpu.ctx, 1);
+    // One usable physical slot (slot 0 is never handed out).
+    let scene = scene(&gpu.ctx, 2);
     let wanted = request("broken", 0, 1);
     let failed = shared_textures::acquire(&scene, wanted, TextureUpload::Whole, |_| {
         Err("not an image".into())
@@ -704,9 +718,9 @@ fn vacate_keeps_the_slot_and_the_texture_comes_back_into_it() {
     assert!(store.texture(slot).is_none());
     // And the slot takes a texture again, staying the same slot.
     let texture = store.texture(other).unwrap().clone();
-    store.replace(slot, texture.clone()).unwrap();
+    store.replace(slot, texture.clone(), 0).unwrap();
     assert_eq!(store.texture(slot), Some(&texture));
-    assert_eq!(store.slot_count(), 2);
+    assert_eq!(store.id_count(), 3, "the fallback and two textures");
     assert_eq!(store.vacate(9), Err(TextureError::SlotOutOfRange));
 }
 
@@ -1131,6 +1145,7 @@ fn releases_in_the_middle_of_a_swap_leave_the_other_store_and_the_totals_right()
     };
     let ctx = &gpu.ctx;
     let (a, b) = (scene(ctx, 4), scene(ctx, 4));
+    a.texture_store().unwrap().write().unwrap().set_id_quarantine(0);
     let made = AtomicUsize::new(0);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     ask(&b, format, ranged_request("mid-warm", 1, 0), TextureUpload::Whole, LEVELS, &made);
@@ -1157,7 +1172,10 @@ fn releases_in_the_middle_of_a_swap_leave_the_other_store_and_the_totals_right()
     assert_content(ctx, &slot_texture(&b, slot_b).unwrap(), 3, "B is untouched");
     // A comes back into a slot of its own and shares B's texture.
     let again = ask(&a, format, wanted, TextureUpload::Whole, LEVELS, &made);
-    assert_eq!(again, slot_a, "the freed id is reused");
+    use pulsar_scenedb::gpu::texture_entry::{handle_generation, handle_id};
+    assert_eq!(handle_id(again), handle_id(slot_a), "the freed id is reused");
+    assert_eq!(handle_generation(again), handle_generation(slot_a) + 1, "with a new generation");
+    assert!(slot_texture(&a, slot_a).is_none(), "the old handle reads nothing");
     assert_eq!(slot_texture(&a, again), slot_texture(&b, slot_b));
 
     // B lets go mid-swap of A's second grow: A's grow still lands.
@@ -1413,4 +1431,180 @@ fn a_variant_revives_into_the_same_slot_after_evict_variant() {
         slot_other,
         "the other variant kept its slot"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Virtual ids: handles, the physical table, evict and revive
+// ---------------------------------------------------------------------------
+
+fn entry_of(scene: &GpuMirrorHandle, handle: u32) -> pulsar_scenedb::gpu::texture_entry::TextureEntry {
+    scene
+        .texture_store()
+        .unwrap()
+        .read()
+        .unwrap()
+        .entry(pulsar_scenedb::gpu::texture_entry::handle_id(handle))
+        .unwrap()
+}
+
+#[test]
+fn a_request_that_needs_a_physical_slot_is_refused_before_the_owner_makes_texels() {
+    let Some(gpu) = gpu("a_request_that_needs_a_physical_slot") else {
+        return;
+    };
+    // Three physical slots, one reserved: two textures can be bound.
+    let scene = scene(&gpu.ctx, 3);
+    let made = AtomicUsize::new(0);
+    take(&scene, request("full-a", 0, 1), TextureUpload::Whole, &made).unwrap();
+    take(&scene, request("full-b", 0, 1), TextureUpload::Whole, &made).unwrap();
+    assert_eq!(made.load(Ordering::Relaxed), 2);
+    for upload in [TextureUpload::Whole, TextureUpload::Staged] {
+        let refused = take(&scene, request("full-c", 0, 1), upload, &made);
+        assert!(
+            matches!(
+                refused,
+                Err(SharedTextureError::Store { error: TextureError::PhysicalSlotsExhausted, slots: 3 })
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(made.load(Ordering::Relaxed), 2, "the owner was not asked to make texels it could not place");
+    assert!(!shared_textures::holds_asset(&scene, request("full-c", 0, 1).asset), "nothing was taken");
+    let ids = scene.texture_store().unwrap().read().unwrap().id_count();
+    assert_eq!(ids, 3, "no id was allocated for the refused request");
+}
+
+#[test]
+fn an_evicted_variant_revives_with_the_same_handle_in_another_physical_slot() {
+    let Some(gpu) = gpu("an_evicted_variant_revives") else {
+        return;
+    };
+    let scene = scene(&gpu.ctx, 3);
+    let made = AtomicUsize::new(0);
+    let (ra, rb, rc) = (request("revive-a", 0, 1), request("revive-b", 0, 1), request("revive-c", 0, 1));
+    let a = take(&scene, ra, TextureUpload::Whole, &made).unwrap();
+    let b = take(&scene, rb, TextureUpload::Whole, &made).unwrap();
+    let slot_a = entry_of(&scene, a).physical;
+    assert_ne!(slot_a, 0);
+
+    // Evict a: its slot is free at once and another texture takes it. a's handle is
+    // untouched, so is every row that holds it.
+    assert_eq!(shared_textures::evict_variant(&scene, ra.asset, 0), 1);
+    assert_eq!(entry_of(&scene, a).physical, 0);
+    assert!(slot_texture(&scene, a).is_none(), "rows read the fallback");
+    let c = take(&scene, rc, TextureUpload::Whole, &made).unwrap();
+    assert_eq!(entry_of(&scene, c).physical, slot_a, "the freed slot is given to the next texture");
+
+    // a cannot come back while the table is full, and the owner is not asked.
+    let before = made.load(Ordering::Relaxed);
+    let full = take(&scene, ra, TextureUpload::Whole, &made);
+    assert!(matches!(full, Err(SharedTextureError::Store { error: TextureError::PhysicalSlotsExhausted, .. })), "{full:?}");
+    assert_eq!(made.load(Ordering::Relaxed), before);
+
+    // Evict b: a revives, with its own handle, in b's old slot.
+    let slot_b = entry_of(&scene, b).physical;
+    assert_eq!(shared_textures::evict_variant(&scene, rb.asset, 0), 1);
+    let revived = take(&scene, ra, TextureUpload::Whole, &made).unwrap();
+    assert_eq!(revived, a, "evict then revive keeps the handle: no row is touched");
+    assert_eq!(entry_of(&scene, a).physical, slot_b, "a is in another physical slot than before");
+    assert_ne!(slot_b, slot_a);
+    assert!(slot_texture(&scene, a).is_some());
+    let residency = shared_textures::residency(&scene, ra.asset, 0).unwrap();
+    assert_eq!(residency.slot, a);
+}
+
+#[test]
+fn a_staged_revive_shows_no_texture_until_whole_and_keeps_the_handle() {
+    let Some(gpu) = gpu("a_staged_revive_shows_no_texture") else {
+        return;
+    };
+    let scene = scene(&gpu.ctx, 4);
+    let made = AtomicUsize::new(0);
+    let wanted = request("staged-revive", 0, 1);
+    let a = take(&scene, wanted, TextureUpload::Staged, &made).unwrap();
+    finish_uploads(&scene);
+    assert_ne!(entry_of(&scene, a).physical, 0);
+
+    assert_eq!(shared_textures::evict_variant(&scene, wanted.asset, 0), 1);
+    // The device record went with the last store showing it: the owner makes texels again.
+    let again = take(&scene, wanted, TextureUpload::Staged, &made).unwrap();
+    assert_eq!(again, a);
+    assert_eq!(made.load(Ordering::Relaxed), 2);
+    assert_eq!(entry_of(&scene, a).physical, 0, "the entry shows nothing until the texture is whole");
+    assert!(slot_texture(&scene, a).is_none());
+    finish_uploads(&scene);
+    assert_ne!(entry_of(&scene, a).physical, 0);
+    assert!(slot_texture(&scene, a).is_some());
+}
+
+#[test]
+fn a_released_asset_leaves_a_stale_handle_and_its_id_returns_with_a_new_generation() {
+    let Some(gpu) = gpu("a_released_asset_leaves_a_stale_handle") else {
+        return;
+    };
+    use pulsar_scenedb::gpu::texture_entry::{handle_generation, handle_id};
+    let scene = scene(&gpu.ctx, 4);
+    scene.texture_store().unwrap().write().unwrap().set_id_quarantine(0);
+    let made = AtomicUsize::new(0);
+    let old_request = request("released", 0, 1);
+    let old = take(&scene, old_request, TextureUpload::Whole, &made).unwrap();
+    assert_eq!(shared_textures::release(&scene, old_request.asset), 1);
+    assert!(slot_texture(&scene, old).is_none());
+    assert!(!scene.texture_store().unwrap().read().unwrap().is_live(old));
+
+    let new = take(&scene, request("reused", 0, 1), TextureUpload::Whole, &made).unwrap();
+    assert_eq!(handle_id(new), handle_id(old), "the id came back");
+    assert_eq!(handle_generation(new), handle_generation(old) + 1);
+    assert!(slot_texture(&scene, old).is_none(), "a row that still holds the old handle reads the fallback");
+    assert!(slot_texture(&scene, new).is_some());
+}
+
+#[test]
+fn a_released_asset_that_was_evicted_gives_its_id_back() {
+    let Some(gpu) = gpu("a_released_asset_that_was_evicted") else {
+        return;
+    };
+    let scene = scene(&gpu.ctx, 4);
+    let made = AtomicUsize::new(0);
+    let wanted = request("evicted-then-released", 0, 1);
+    take(&scene, wanted, TextureUpload::Whole, &made).unwrap();
+    shared_textures::evict(&scene, wanted.asset);
+    assert_eq!(shared_textures::release(&scene, wanted.asset), 1);
+    assert_eq!(
+        scene.texture_store().unwrap().read().unwrap().quarantined_ids(),
+        1,
+        "the id of an evicted texture is released too"
+    );
+}
+
+#[test]
+fn two_stores_on_one_device_share_the_texture_and_keep_their_own_ids_and_journals() {
+    let Some(gpu) = gpu("two_stores_on_one_device") else {
+        return;
+    };
+    let (first, second) = (scene(&gpu.ctx, 4), scene(&gpu.ctx, 4));
+    let made = AtomicUsize::new(0);
+    let (ra, rb) = (request("pair-a", 0, 1), request("pair-b", 0, 1));
+    let a1 = take(&first, ra, TextureUpload::Whole, &made).unwrap();
+    // The second store asks in the other order: its ids differ from the first's.
+    let b2 = take(&second, rb, TextureUpload::Whole, &made).unwrap();
+    let a2 = take(&second, ra, TextureUpload::Whole, &made).unwrap();
+    assert_eq!(made.load(Ordering::Relaxed), 2, "one device texture each");
+    assert_ne!(a1, a2, "ids are per store");
+    assert_eq!(slot_texture(&first, a1), slot_texture(&second, a2), "one GPU texture");
+
+    // Evicting in one store leaves the other showing it.
+    assert_eq!(shared_textures::evict_variant(&first, ra.asset, 0), 1);
+    assert!(slot_texture(&first, a1).is_none());
+    assert!(slot_texture(&second, a2).is_some());
+    assert!(slot_texture(&second, b2).is_some());
+
+    let mut cursor = pulsar_scenedb::gpu::TextureCursor::NEW;
+    let mut changes = Vec::new();
+    let store = first.texture_store().unwrap();
+    cursor = store.read().unwrap().changes_since(cursor, &mut changes);
+    assert!(matches!(changes.as_slice(), [pulsar_scenedb::gpu::TextureChange::Resync]));
+    changes.clear();
+    assert_eq!(store.read().unwrap().changes_since(cursor, &mut changes), cursor);
+    assert!(changes.is_empty());
 }

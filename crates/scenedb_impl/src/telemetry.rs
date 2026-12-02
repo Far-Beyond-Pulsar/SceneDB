@@ -178,8 +178,8 @@ pub fn collect_gpu_snapshot_metadata(store: &SceneGpuStore, texture_store: Optio
             }
         }).collect(),
         textures: texture_store.map(|textures| {
-            (0..textures.slot_count()).filter_map(|slot| textures.imp_texture(slot).map(|texture| GpuTextureSnapshot {
-                slot: slot as usize,
+            (1..textures.id_count()).filter_map(|id| textures.imp_handle_of(id).and_then(|handle| textures.imp_texture(handle)).map(|texture| GpuTextureSnapshot {
+                slot: id as usize,
                 width: texture.width(),
                 height: texture.height(),
                 depth_or_array_layers: texture.depth_or_array_layers(),
@@ -269,9 +269,9 @@ pub fn collect_gpu_snapshot(store: &SceneGpuStore, texture_store: Option<&Textur
             .collect(),
         textures: texture_store
             .map(|textures| {
-                (0..textures.slot_count())
-                    .filter_map(|slot| textures.imp_texture(slot).map(|texture| GpuTextureSnapshot {
-                        slot: slot as usize,
+                (1..textures.id_count())
+                    .filter_map(|id| textures.imp_handle_of(id).and_then(|handle| textures.imp_texture(handle)).map(|texture| GpuTextureSnapshot {
+                        slot: id as usize,
                         width: texture.width(),
                         height: texture.height(),
                         depth_or_array_layers: texture.depth_or_array_layers(),
