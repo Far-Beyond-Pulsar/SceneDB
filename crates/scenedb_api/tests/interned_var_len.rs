@@ -329,3 +329,36 @@ fn shared_geometry_instances_hold_one_cpu_allocation_and_one_gpu_range() {
     assert!(handles.iter().all(|h| *h == handles[0]));
     assert_eq!(handles[0].count, 3);
 }
+
+/// A hit whose slice is the one already on file is the same bytes: it takes a
+/// reference and hashes nothing. A hit from another allocation is hashed once,
+/// and when it matches, later hits from it are free as well; when it differs,
+/// the collision is recorded and the first writer's bytes stay.
+#[test]
+fn a_hit_from_the_slice_on_file_is_not_hashed_and_another_allocation_is_checked_once() {
+    let (mut world, store, queue) = mirrored_world();
+    let seed = world.spawn();
+    world.insert(seed, MeshComponent { asset: MeshAssetKey(HandleId(5)), vertices: vec![1], indices: vec![0] });
+    let pool = vertices_pool(&store);
+    let id = HandleId(77);
+
+    let first: Arc<[u32]> = (0..1_000_000u32).collect();
+    let _a = pool.acquire_shared(&queue, id, &first).expect("first intern");
+    let on_file = || pool.state.read().unwrap().entries.get(&id).map(|e| e.source).unwrap();
+    assert_eq!(on_file(), (first.as_ptr() as usize, first.len()));
+
+    let leases: Vec<_> = (0..64).map(|_| pool.acquire_shared(&queue, id, &first).unwrap()).collect();
+    assert_eq!(on_file(), (first.as_ptr() as usize, first.len()), "same slice: nothing to adopt");
+    assert_eq!(pool.audit().iter().find(|(i, _, _)| *i == id).unwrap().1, 65);
+    drop(leases);
+
+    let same_bytes: Arc<[u32]> = first.iter().copied().collect();
+    let _b = pool.acquire_shared(&queue, id, &same_bytes).unwrap();
+    assert_eq!(on_file(), (same_bytes.as_ptr() as usize, same_bytes.len()), "equal bytes elsewhere are adopted");
+    assert!(pool.state.read().unwrap().warned_collision.is_empty());
+
+    let other: Arc<[u32]> = (1..1_000_001u32).collect();
+    let _c = pool.acquire_shared(&queue, id, &other).unwrap();
+    assert_eq!(on_file(), (same_bytes.as_ptr() as usize, same_bytes.len()), "different bytes are never adopted");
+    assert!(pool.state.read().unwrap().warned_collision.contains(&id));
+}

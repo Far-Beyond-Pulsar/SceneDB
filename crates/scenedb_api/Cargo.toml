@@ -13,13 +13,12 @@ default = ["reflection"]
 # Reflection metadata, component methods and `Handle`'s reflected type.
 reflection = ["dep:pulsar_reflection", "dep:reflection_dylib", "pulsar_scenedb_derive/reflection"]
 # The GPU mirror. Its registration APIs are bound on `Reflectable`.
-gpu = ["reflection", "dep:wgpu", "dep:wgpui_dylib", "dep:serde_json"]
+gpu = ["reflection", "dep:wgpu", "dep:serde_json"]
 telemetry = ["gpu", "dep:serde"]
 
 [dependencies]
 pulsar_boundary = { path = "../../../pulsar-boundary" }
-# wgpu comes from the framework's library, reflection and the profiler from theirs: one copy of each.
-wgpui_dylib = { git = "https://github.com/Far-Beyond-Pulsar/WGPUI", optional = true }
+# Reflection and the profiler come from their own libraries: one copy of each.
 reflection_dylib = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", optional = true }
 # Pulsar-Reflection `main` (PR #8, merged): the TypeId-keyed method registry
 # (`pulsar_reflection::methods`) that component methods are built on, plus the
@@ -31,7 +30,10 @@ inventory         = "0.3"
 serde             = { workspace = true, optional = true }
 ahash             = "0.8"
 profiling         = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea" }
-wgpu              = { version = "30", optional = true }
+# No library of its own is named for wgpu: where a library below already holds it (the editor, where
+# reflection_dylib's `gpui` brings the UI framework's) it is taken from there, and in a game it is linked
+# into this one. The features are the ones `wgpui_dylib` asks for, so both builds have the same wgpu.
+wgpu              = { version = "30", features = ["vulkan", "vulkan-portability", "metal", "dx12", "static-dxc", "gles", "webgpu", "wgsl"], optional = true }
 # Real (non-dev) dependency so `pub use pulsar_scenedb_derive::SceneStore`
 # below can re-export it -- downstream crates that already depend on
 # `pulsar_scenedb` (which is every real consumer) get `#[derive(SceneStore)]`

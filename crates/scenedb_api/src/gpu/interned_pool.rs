@@ -107,7 +107,19 @@ use crate::page::Pod;
     #[doc(hidden)] pub range: VarLenHandle,
     #[doc(hidden)] pub refcount: u64,
     #[doc(hidden)] pub fingerprint: u64,
+    /// Address and length of the slice whose bytes `fingerprint` describes.
+    /// Writers of one content id share one allocation (an `Arc`'d asset
+    /// payload), so a hit whose slice is this very slice is the same bytes
+    /// and needs no hash: hashing a whole mesh once per instance cost
+    /// milliseconds an instance when a level's instances were replayed into
+    /// a mirror.
+    #[doc(hidden)] pub source: (usize, usize),
     #[doc(hidden)] pub residency: StaticResidency,
+}
+
+/// Where `data` lives, as [`InternEntry::source`] keeps it.
+fn source_of<T: Pod>(data: &[T]) -> (usize, usize) {
+    (data.as_ptr() as usize, data.len())
 }
 
 /// STATIC-class residency record (#61 §2): promote-once-at-intern, pinned
@@ -305,8 +317,17 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
         let InternState { entries, warned_collision, .. } = state;
         if let Some(entry) = entries.get_mut(&id) {
             entry.refcount += 1;
-            if fingerprint(data) != entry.fingerprint && warned_collision.insert(id) {
-                warn_content_collision(id);
+            let source = source_of(data);
+            if source != entry.source {
+                // A different allocation under the same id: check it once,
+                // then remember it, so its next writers skip the hash too.
+                if fingerprint(data) != entry.fingerprint {
+                    if warned_collision.insert(id) {
+                        warn_content_collision(id);
+                    }
+                } else {
+                    entry.source = source;
+                }
             }
             return Ok(entry.range);
         }
@@ -323,6 +344,7 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
                 range,
                 refcount: 1,
                 fingerprint: fingerprint(data),
+                source: source_of(data),
                 residency: StaticResidency { tier: super::tier::Tier::Ram, last_use },
             },
         );

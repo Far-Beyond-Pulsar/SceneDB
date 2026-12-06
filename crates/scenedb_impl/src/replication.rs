@@ -52,7 +52,7 @@
 //! - **Visibility** — which clients receive this field's value in deltas
 //! - **Authority** — which peer is allowed to write it
 //!
-//! | Condition | Visibility | Authority | Unreal equivalent |
+//! | Condition | Visibility | Authority | other engines equivalent |
 //! |---|---|---|---|
 //! | `Always` | All clients | Server | `COND_None` |
 //! | `OwnerOnly` | Owning client only | Server | `COND_OwnerOnly` |
@@ -80,9 +80,9 @@
 //!
 //! | Condition | Direction |
 //! |---|---|
-//! | `ClientToServer` | Client fires → server receives (Unreal "Server" RPC) |
-//! | `ServerToClient` | Server fires → one client receives (Unreal "Client" RPC) |
-//! | `Multicast` | Anyone fires → everyone else receives (Unreal "NetMulticast") |
+//! | `ClientToServer` | Client fires → server receives (a common engine's "Server" RPC) |
+//! | `ServerToClient` | Server fires → one client receives (a common engine's "Client" RPC) |
+//! | `Multicast` | Anyone fires → everyone else receives (a common engine's "NetMulticast") |
 //!
 //! Events are queued on the `ChangeTracker` as they fire and flushed once
 //! per frame. Reliability is declared on the field, not negotiated per-call.

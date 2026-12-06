@@ -64,13 +64,12 @@
 //! to M3-β. M3-β (cull/indirect passes, Tests 13/2/4/5) is next.
 
 // Linked, not just depended on: a crate this library shares with another shared library must
-// come from that library, or it would be in both (rustc: "only shows up once"). `wgpu` comes
-// from `wgpui_dylib`, reflection from `reflection_dylib`, the profiler from `profiling_api` (this crate's `profiling`).
+// come from that library, or it would be in both (rustc: "only shows up once"). Reflection comes
+// from `reflection_dylib`, the profiler from `profiling_api` (this crate's `profiling`). `wgpu` comes
+// from the UI framework's library when reflection brings it in (the editor); a game links it here.
 use profiling as _;
 #[cfg(feature = "reflection")]
 use reflection_dylib as _;
-#[cfg(feature = "gpu")]
-use wgpui_dylib as _;
 
 // Derive output names `::pulsar_scenedb`, in this crate too.
 extern crate self as pulsar_scenedb;
