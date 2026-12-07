@@ -64,10 +64,28 @@ impl std::error::Error for CapacityError {}
     4 / gcd(size, 4)
 }
 
+/// A buffer doubles until it is this large and grows by a quarter from there,
+/// so a large one (a mesh pool reaches gigabytes) holds at most a quarter
+/// more than was asked of it.
+const DOUBLE_UNTIL_BYTES: u64 = 64 << 20;
+
+/// The capacity a buffer of `capacity` rows grows to so that it holds
+/// `min_capacity`, kept a multiple of [`elem_align`].
+#[doc(hidden)] pub fn grown_capacity<T>(capacity: u32, min_capacity: u32) -> u32 {
+    let double_until = DOUBLE_UNTIL_BYTES / std::mem::size_of::<T>().max(1) as u64;
+    let mut grown = u64::from(capacity.max(1));
+    while grown < u64::from(min_capacity) {
+        grown += if grown < double_until { grown } else { (grown / 4).max(1) };
+    }
+    grown
+        .next_multiple_of(elem_align::<T>())
+        .min(u64::from(u32::MAX)) as u32
+}
+
 /// Growable counterpart to [`super::SceneBuffer`], for callers whose
 /// required row count isn't known ahead of time and isn't tied to any
-/// `Entity`/`ComponentId`. Doubles on demand (capped by an optional
-/// `max_capacity`), GPU-to-GPU copying existing contents on every
+/// `Entity`/`ComponentId`. Grows on demand ([`grown_capacity`], capped by an
+/// optional `max_capacity`), GPU-to-GPU copying existing contents on every
 /// reallocation.
 ///
 /// The buffer's `wgpu::Buffer` **identity changes** on reallocation — any
@@ -141,9 +159,8 @@ impl<T: Pod> DynamicGpuBuffer<T> {
         })
     }
 
-    /// Ensures `capacity() >= min_capacity`, growing (doubling from the
-    /// current capacity, or starting from 1 if it's currently 0, until the
-    /// requirement is met) and GPU-to-GPU copying the buffer's existing
+    /// Ensures `capacity() >= min_capacity`, growing in the steps of
+    /// [`grown_capacity`] and GPU-to-GPU copying the buffer's existing
     /// contents into the new allocation if a reallocation is needed.
     ///
     /// Returns `Ok(true)` if a reallocation happened (bumping [`Self::epoch`]),
@@ -154,7 +171,7 @@ impl<T: Pod> DynamicGpuBuffer<T> {
     /// buffer is left completely unchanged (no partial growth).
     ///
     /// The device-limit half of that ceiling exists because, without it,
-    /// growth would keep doubling past what the device can actually
+    /// growth would keep stepping past what the device can actually
     /// allocate and `device.create_buffer` would reject the request via a
     /// `wgpu` *validation-error panic* — not a catchable `Result` at all.
     /// Confirmed reachable in practice, not a theoretical concern: a
@@ -189,11 +206,8 @@ impl<T: Pod> DynamicGpuBuffer<T> {
         if min_capacity > effective_max {
             return Err(CapacityError { requested: min_capacity, max: effective_max });
         }
-        let mut new_capacity = self.capacity.max(1);
-        while new_capacity < min_capacity {
-            new_capacity = new_capacity.saturating_mul(2);
-        }
-        new_capacity = new_capacity.min(effective_max);
+        let new_capacity =
+            grown_capacity::<T>(self.capacity, min_capacity).min(effective_max);
 
         let new_buf = Self::alloc(device, &self.label, new_capacity, self.usage);
         // Copy the live prefix (the old buffer's full capacity — every row

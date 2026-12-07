@@ -312,7 +312,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
                 // reimplemented) then extend the freelist's tracked total
                 // to match the ACTUAL new capacity (which may be larger
                 // than the bare minimum requested -- `ensure_capacity`
-                // doubles), and retry. Must succeed: the new capacity is
+                // grows in steps), and retry. Must succeed: the new capacity is
                 // guaranteed >= old_total + alloc_len by construction.
                 let old_total = guard.buf.capacity() as u64;
                 let min_capacity = old_total.saturating_add(alloc_len).min(u32::MAX as u64) as u32;

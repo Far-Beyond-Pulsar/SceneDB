@@ -660,7 +660,7 @@ impl SceneGpuStore {
     /// World-mirrored `#[gpu]` columns, whose required capacity isn't known
     /// ahead of time (`World`'s entity count has no ceiling). `initial_capacity`
     /// only needs to be cheap to allocate, not sized for the eventual world —
-    /// the buffer grows (doubling, GPU-to-GPU copy) transparently on writes
+    /// the buffer grows (GPU-to-GPU copy) transparently on writes
     /// past its current capacity, via [`Self::write_row_bytes_growing`].
     ///
     /// `max_capacity: None` (the recommendation for World-mirrored columns,
