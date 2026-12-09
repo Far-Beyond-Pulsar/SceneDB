@@ -226,6 +226,7 @@ impl WorldWorldImpl for World {
                 crate::handle_ledger::HandleCounts::default(),
             )),
             assets: <crate::assets::AssetTable as crate::assets::AssetTableDefaultImpl>::imp_fwd_default_default(),
+            extensions: Default::default(),
         }
     }
 

@@ -103,7 +103,13 @@ pub struct World {
     /// The assets this world's components reference: their load state,
     /// versions and payloads, and in-flight loads. See [`crate::assets`].
     #[doc(hidden)] pub assets: crate::assets::AssetTable,
+    /// Host-owned values that live and die with this world, one per type
+    /// ([`World::extension`]).
+    #[doc(hidden)] pub extensions: std::sync::Mutex<Extensions>,
 }
+
+/// [`World::extension`]'s storage.
+pub type Extensions = AHashMap<std::any::TypeId, std::sync::Arc<dyn Any + Send + Sync>>;
 
 impl World {
     /// Whether a change tracker is currently attached (see
@@ -121,6 +127,22 @@ impl World {
     /// original handle all the way there separately).
     pub fn change_tracker(&self) -> Option<&crate::replication::SharedChangeTracker> {
         self.change_tracker.as_ref()
+    }
+
+    /// The world's one `T`, created on first use and dropped with the world.
+    ///
+    /// For state a host derives from the world and keeps beside it, such as a
+    /// lookup index kept current from a [change cursor](Self::open_change_cursor).
+    /// Takes `&self` so a reader can create it; `T` holds its own lock if it
+    /// changes. Not a component: queries and snapshots never see it.
+    pub fn extension<T: Default + Send + Sync + 'static>(&self) -> std::sync::Arc<T> {
+        let mut extensions = self.extensions.lock().unwrap_or_else(|poison| poison.into_inner());
+        extensions
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| std::sync::Arc::new(T::default()))
+            .clone()
+            .downcast::<T>()
+            .expect("World extension is stored under its own TypeId")
     }
 
     /// Start journaling changes to component `T` (if nothing already is) and
