@@ -249,3 +249,8 @@ required-features = ["gpu"]
 [[test]]
 name = "gpu_shared_textures"
 required-features = ["gpu"]
+
+[[bench]]
+name = "existing_paths"
+harness = false
+

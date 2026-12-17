@@ -106,6 +106,8 @@ pub struct World {
     /// Host-owned values that live and die with this world, one per type
     /// ([`World::extension`]).
     #[doc(hidden)] pub extensions: std::sync::Mutex<Extensions>,
+    /// Seqlock stripes for shared-reference access ([`crate::shared`]); created by the first shared call, never touched by any other path.
+    #[doc(hidden)] pub shared_stripes: crate::shared::SharedStripesCell,
 }
 
 /// [`World::extension`]'s storage.

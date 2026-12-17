@@ -1,0 +1,264 @@
+//! Shared-reference component access (`World::write_shared` / `update_shared`
+//! / `read_shared`): torn reads, journal ordering, and structural changes
+//! racing with shared writes. Stress tests: they run real threads for a fixed
+//! number of operations (no timing assumptions), so a failure is a real
+//! interleaving that happened.
+
+extern crate scenedb_api as pulsar_scenedb;
+
+use pulsar_scenedb::{ChangeRead, Entity, SharedMiss, SharedPlain, SharedWorld, World};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+/// Eight words that a writer always sets equal: any reader that sees them
+/// different has seen a torn value.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
+struct Eight([u32; 8]);
+unsafe impl SharedPlain for Eight {}
+
+impl Eight {
+    fn all(v: u32) -> Self {
+        Eight([v; 8])
+    }
+    fn consistent(&self) -> bool {
+        self.0.iter().all(|w| *w == self.0[0])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Other(u64);
+
+fn world_with(n: usize) -> (World, Vec<Entity>) {
+    let mut w = World::new();
+    let es = (0..n)
+        .map(|_| {
+            let e = w.spawn();
+            w.insert(e, Eight::all(0));
+            e
+        })
+        .collect();
+    (w, es)
+}
+
+#[test]
+fn readers_never_see_a_torn_value() {
+    let (w, es) = world_with(1);
+    let w = Arc::new(SharedWorld::new(w));
+    let stop = Arc::new(AtomicBool::new(false));
+    let e = es[0];
+    let writers: Vec<_> = (0..4u32)
+        .map(|t| {
+            let w = w.clone();
+            thread::spawn(move || {
+                for i in 0..200_000u32 {
+                    let g = w.shared();
+                    g.write(e, Eight::all(t * 1_000_000 + i)).unwrap();
+                }
+            })
+        })
+        .collect();
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let (w, stop) = (w.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let g = w.shared();
+                    let v: Eight = g.read(e).unwrap();
+                    assert!(v.consistent(), "torn read: {v:?}");
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    for h in writers {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let reads: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+    assert!(reads > 0);
+}
+
+#[test]
+fn updates_from_many_threads_are_atomic() {
+    let (w, es) = world_with(1);
+    let w = Arc::new(SharedWorld::new(w));
+    let e = es[0];
+    let hs: Vec<_> = (0..4)
+        .map(|_| {
+            let w = w.clone();
+            thread::spawn(move || {
+                for _ in 0..50_000 {
+                    let g = w.shared();
+                    g.update::<Eight>(e, |v| *v = Eight::all(v.0[0] + 1)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(w.shared().read::<Eight>(e).unwrap(), Eight::all(200_000));
+}
+
+#[test]
+fn misses_are_reported_and_a_plain_get_sees_the_write() {
+    let (mut w, es) = world_with(1);
+    w.shared_view().write(es[0], Eight::all(7)).unwrap();
+    // Under `&mut World` (exclusive with shared writers) a plain read is fine.
+    assert_eq!(w.get::<Eight>(es[0]), Some(&Eight::all(7)));
+    assert_eq!(w.shared_view().read::<u32x4>(es[0]), Err(SharedMiss::Missing));
+    let dead = w.spawn();
+    w.despawn(dead);
+    assert_eq!(w.shared_view().write(dead, Eight::all(1)), Err(SharedMiss::Dead));
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
+struct u32x4([u32; 4]);
+unsafe impl SharedPlain for u32x4 {}
+
+#[test]
+fn journal_has_one_entry_per_write_and_never_runs_ahead_of_the_value() {
+    const ENTITIES: usize = 8;
+    const WRITES: u32 = 4_000; // x ENTITIES stays well under the journal ring
+    let (w, es) = world_with(ENTITIES);
+    let mut cursor = w.open_change_cursor::<Eight>();
+    let w = Arc::new(SharedWorld::new(w));
+    let es = Arc::new(es);
+    // One writer per entity, writing 1, 2, 3, ...: the k-th journal entry for
+    // an entity is pushed after the value k is published.
+    let writers: Vec<_> = (0..ENTITIES)
+        .map(|i| {
+            let (w, es) = (w.clone(), es.clone());
+            thread::spawn(move || {
+                for k in 1..=WRITES {
+                    let g = w.shared();
+                    g.write(es[i], Eight::all(k)).unwrap();
+                }
+            })
+        })
+        .collect();
+    let mut seen = vec![0u32; ENTITIES];
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    while writers.iter().any(|h| !h.is_finished()) || total < ENTITIES * WRITES as usize {
+        out.clear();
+        let g = w.shared();
+        assert_eq!(g.read_changes(&mut cursor, &mut out), ChangeRead::Complete);
+        for c in &out {
+            let i = es.iter().position(|e| *e == c.entity).unwrap();
+            seen[i] += 1;
+            let v = g.read::<Eight>(c.entity).unwrap();
+            assert!(v.consistent());
+            assert!(v.0[0] >= seen[i], "value {} behind journal count {}", v.0[0], seen[i]);
+        }
+        total += out.len();
+        drop(g);
+        thread::yield_now();
+    }
+    for h in writers {
+        h.join().unwrap();
+    }
+    assert_eq!(total, ENTITIES * WRITES as usize, "exactly one journal entry per write");
+}
+
+#[test]
+fn structural_changes_racing_shared_writes_lose_nothing() {
+    const N: usize = 64;
+    const WRITES: u32 = 20_000;
+    let (w, es) = world_with(N);
+    let w = Arc::new(SharedWorld::new(w));
+    let es = Arc::new(es);
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Structural thread: under the write lock, move rows between archetypes
+    // (add/remove a second component) and grow the columns by spawning.
+    let structural = {
+        let (w, es, done) = (w.clone(), es.clone(), done.clone());
+        thread::spawn(move || {
+            let mut round = 0u64;
+            while !done.load(Ordering::Relaxed) {
+                let mut g = w.exclusive();
+                for (i, e) in es.iter().enumerate() {
+                    if (round + i as u64) % 3 == 0 {
+                        g.insert(*e, Other(round));
+                    } else if g.get::<Other>(*e).is_some() {
+                        g.remove::<Other>(*e);
+                    }
+                }
+                for _ in 0..16 {
+                    let x = g.spawn();
+                    g.insert(x, Eight::all(0));
+                }
+                round += 1;
+                drop(g);
+                thread::yield_now();
+            }
+            round
+        })
+    };
+
+    // One writer thread per 8 entities; each entity gets 1..=WRITES.
+    let writers: Vec<_> = (0..N / 8)
+        .map(|t| {
+            let (w, es) = (w.clone(), es.clone());
+            thread::spawn(move || {
+                for k in 1..=WRITES {
+                    for j in 0..8 {
+                        let g = w.shared();
+                        let v = Eight::all(k);
+                        g.write(es[t * 8 + j], v).unwrap();
+                        let back = g.read::<Eight>(es[t * 8 + j]).unwrap();
+                        assert!(back.consistent() && back.0[0] >= k);
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in writers {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    let rounds = structural.join().unwrap();
+    assert!(rounds > 0, "the structural thread never got the write lock");
+    let g = w.shared();
+    for e in es.iter() {
+        assert_eq!(g.read::<Eight>(*e).unwrap(), Eight::all(WRITES), "a write was lost across a move");
+    }
+}
+
+#[test]
+fn subscribers_are_handed_the_value_just_written() {
+    use std::sync::atomic::AtomicU32;
+    let (mut w, es) = world_with(1);
+    let hits = Arc::new(AtomicU32::new(0));
+    let h = hits.clone();
+    w.subscribe_object(es[0], move |_, ev| {
+        if let pulsar_scenedb::ObjectEvent::Changed(c) = ev {
+            let v = c.value.unwrap().downcast_ref::<Eight>().unwrap();
+            assert!(v.consistent());
+            h.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let w = Arc::new(SharedWorld::new(w));
+    let hs: Vec<_> = (0..2u32)
+        .map(|t| {
+            let w = w.clone();
+            let e = es[0];
+            thread::spawn(move || {
+                for i in 0..5_000u32 {
+                    let g = w.shared();
+                    g.write(e, Eight::all(t * 100_000 + i)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 10_000);
+}
