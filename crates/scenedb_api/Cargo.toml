@@ -267,3 +267,11 @@ required-features = ["gpu"]
 [[test]]
 name = "gpu_tile_pool"
 required-features = ["gpu"]
+
+[[test]]
+name = "assets"
+required-features = ["reflection"]
+
+[[test]]
+name = "component_methods"
+required-features = ["reflection"]
