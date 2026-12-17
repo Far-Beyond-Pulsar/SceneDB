@@ -99,6 +99,7 @@ static OWN: Runtime = Runtime {
     erased_info: own::erased_info,
     next_journals_id: own::next_journals_id,
     next_subscription_id: own::next_subscription_id,
+    par_run: crate::par_pool::par_run,
     collect_handles: own::collect_handles,
     #[cfg(feature = "reflection")]
     component_methods: crate::component_methods::own_methods_of_type,

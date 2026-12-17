@@ -74,6 +74,11 @@ const LISTED: &[(&str, usize, &str)] = &[
          per-thread scratch buffer",
     ),
     (
+        "par_pool.rs",
+        1,
+        "the parked worker threads of World::par_for_each; one pool per implementation copy",
+    ),
+    (
         "runtime.rs",
         7,
         "the runtime itself: OWN, ATTACHED, and the state it owns",

@@ -46,6 +46,7 @@ pub mod component_methods;
 pub mod component_ref;
 pub mod mut_guard;
 pub mod component;
+mod par_pool;
 pub mod runtime;
 pub mod entity;
 pub mod handle;
