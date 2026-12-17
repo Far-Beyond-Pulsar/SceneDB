@@ -361,7 +361,7 @@ impl World {
             let staged = stripes
                 .staged
                 .get_or_init(|| Arc::clone(&crate::change_journal::lock(journals).staged));
-            if staged.is_watched(cid) {
+            if staged.is_watched(cid) && !(staged.is_coalesced(cid) && staged.mark_dirty(cid, entity)) {
                 let lane = thread_hint();
                 // Never take the journals' lock here: this runs inside the shared gate, and a drain of a
                 // full lane under it is what made the frame wait 150 us. A lane that stays full means the
@@ -491,6 +491,14 @@ impl SharedView {
         self.0.open_change_cursor::<T>()
     }
 
+    /// [`open_change_cursor`](Self::open_change_cursor) for a consumer that wants "what changed since I last
+    /// looked": shared writes to `T` are coalesced, so any number of writes to one entity between two reads give
+    /// one `Mutated` record, and a write costs a load once the entity is already marked. Applies to every cursor
+    /// on `T`; the order of `Mutated` records among entities is by index. Inserts and removes keep their order.
+    pub fn open_change_cursor_coalesced<T: Component>(&self) -> crate::change_journal::ChangeCursor {
+        self.0.open_change_cursor_coalesced::<T>()
+    }
+
     /// Changes to a journaled component since `cursor` last read.
     pub fn read_changes(
         &self,
@@ -502,6 +510,16 @@ impl SharedView {
 }
 
 impl World {
+    /// See [`SharedView::open_change_cursor_coalesced`].
+    pub fn open_change_cursor_coalesced<T: Component>(&self) -> crate::change_journal::ChangeCursor {
+        let cursor = self.open_change_cursor::<T>();
+        if let Some(journals) = self.change_journals.get() {
+            let staged = Arc::clone(&crate::change_journal::lock(journals).staged);
+            staged.watch_coalesced(component_id::<T>());
+        }
+        cursor
+    }
+
     /// Borrow the world exclusively and view it through shared access only,
     /// for a phase in which several threads read and write plain-data
     /// components together. The `&mut` borrow lasts as long as the returned

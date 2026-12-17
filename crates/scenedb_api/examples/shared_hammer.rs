@@ -119,7 +119,7 @@ struct SceneShared {
     cursor: Mutex<Option<pulsar_scenedb::ChangeCursor>>,
 }
 impl SceneShared {
-    fn new(n: usize, journal: bool, batched: bool) -> Self {
+    fn new(n: usize, journal: bool, batched: bool, coalesced: bool) -> Self {
         let mut w = World::new();
         let es: Vec<_> = (0..n)
             .map(|_| {
@@ -131,7 +131,7 @@ impl SceneShared {
         let mut cursor = None;
         if journal {
             // The frame thread drains it every frame (a renderer-like consumer).
-            cursor = Some(w.open_change_cursor::<Eight>());
+            cursor = Some(if coalesced { w.open_change_cursor_coalesced::<Eight>() } else { w.open_change_cursor::<Eight>() });
         }
         Self { batched, w: SharedWorld::new(w), es, cursor: Mutex::new(cursor) }
     }
@@ -468,6 +468,7 @@ fn main() {
                 "scenedb shared (new)",
                 "scenedb shared + journal",
                 "scenedb shared, batched writes",
+                "scenedb shared + coalesced journal",
                 "bevy_ecs RwLock<World>",
                 "raw seqlock, no ECS, no lock",
             ];
@@ -477,10 +478,11 @@ fn main() {
                     .map(|_| {
                         let b: Arc<dyn Backend> = match idx {
                             0 => Arc::new(SceneLocked::new(entities)),
-                            1 => Arc::new(SceneShared::new(entities, false, false)),
-                            2 => Arc::new(SceneShared::new(entities, true, false)),
-                            3 => Arc::new(SceneShared::new(entities, false, true)),
-                            4 => Arc::new(BevyLocked::new(entities)),
+                            1 => Arc::new(SceneShared::new(entities, false, false, false)),
+                            2 => Arc::new(SceneShared::new(entities, true, false, false)),
+                            3 => Arc::new(SceneShared::new(entities, false, true, false)),
+                            4 => Arc::new(SceneShared::new(entities, true, false, true)),
+                            5 => Arc::new(BevyLocked::new(entities)),
                             _ => Arc::new(RawSeqlock::new(entities)),
                         };
                         run(name, b, mode, w, entities, secs)

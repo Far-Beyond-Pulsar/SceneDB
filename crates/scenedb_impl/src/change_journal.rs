@@ -318,6 +318,11 @@ impl DrainStaged for ChangeJournals {
                 journal.push(ComponentChange { entity, kind });
             }
         });
+        staged.drain_dirty(|component, entity| {
+            if let Some(journal) = journals.get_mut(&component) {
+                journal.push(ComponentChange { entity, kind: ComponentChangeKind::Mutated });
+            }
+        });
         if staged.take_overflow() {
             for journal in journals.values_mut() {
                 journal.first = journal.end();

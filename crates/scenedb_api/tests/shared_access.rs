@@ -467,3 +467,90 @@ fn par_for_each_visits_every_row_once_across_archetypes() {
     }
     assert_eq!(bs, 13_334);
 }
+
+// ---- coalesced cursors ------------------------------------------------------
+
+#[test]
+fn a_coalesced_cursor_sees_one_record_per_entity_however_many_writes() {
+    let (w, es) = world_with(3);
+    let mut cursor = w.open_change_cursor_coalesced::<Eight>();
+    let w = SharedWorld::new(w);
+    for k in 0..1_000u32 {
+        for e in &es {
+            w.shared().write(*e, Eight::all(k)).unwrap();
+        }
+    }
+    let mut out = Vec::new();
+    assert_eq!(w.shared().read_changes(&mut cursor, &mut out), ChangeRead::Complete);
+    let mut seen: Vec<_> = out.iter().map(|c| c.entity).collect();
+    seen.sort_by_key(|e| e.0);
+    assert_eq!(seen.len(), 3, "one record per entity");
+    for e in &es {
+        assert!(seen.contains(e));
+    }
+    // Nothing new: nothing delivered.
+    out.clear();
+    w.shared().read_changes(&mut cursor, &mut out);
+    assert!(out.is_empty());
+    // A write after the read marks it again.
+    w.shared().write(es[1], Eight::all(7)).unwrap();
+    w.shared().read_changes(&mut cursor, &mut out);
+    assert_eq!(out.iter().map(|c| c.entity).collect::<Vec<_>>(), [es[1]]);
+}
+
+#[test]
+fn a_coalesced_cursor_keeps_insert_and_remove_in_order() {
+    let (w, es) = world_with(1);
+    let mut cursor = w.open_change_cursor_coalesced::<Eight>();
+    let w = SharedWorld::new(w);
+    w.shared().write(es[0], Eight::all(1)).unwrap();
+    w.exclusive().remove::<Eight>(es[0]);
+    let mut out = Vec::new();
+    assert_eq!(w.shared().read_changes(&mut cursor, &mut out), ChangeRead::Complete);
+    use pulsar_scenedb::ComponentChangeKind::*;
+    assert_eq!(out.iter().map(|c| c.kind).collect::<Vec<_>>(), [Mutated, Removed]);
+}
+
+#[test]
+fn a_coalesced_cursor_never_misses_the_last_write_under_load() {
+    const ENTITIES: usize = 16;
+    let (w, es) = world_with(ENTITIES);
+    let mut cursor = w.open_change_cursor_coalesced::<Eight>();
+    let w = Arc::new(SharedWorld::new(w));
+    let es = Arc::new(es);
+    let writers: Vec<_> = (0..ENTITIES)
+        .map(|i| {
+            let (w, es) = (w.clone(), es.clone());
+            thread::spawn(move || {
+                for k in 1..=20_000u32 {
+                    w.shared().write(es[i], Eight::all(k)).unwrap();
+                }
+            })
+        })
+        .collect();
+    // Whenever the reader is told an entity changed, the value it then reads is at least as new as every
+    // value the reader has seen for it before; after the writers stop, a final read reports everything left.
+    let mut last = vec![0u32; ENTITIES];
+    let mut out = Vec::new();
+    let mut step = |last: &mut Vec<u32>| {
+        out.clear();
+        let g = w.shared();
+        assert_eq!(g.read_changes(&mut cursor, &mut out), ChangeRead::Complete);
+        for c in &out {
+            let i = es.iter().position(|e| *e == c.entity).unwrap();
+            let v = g.read::<Eight>(c.entity).unwrap();
+            assert!(v.consistent());
+            assert!(v.0[0] >= last[i], "value went backwards");
+            last[i] = v.0[0];
+        }
+    };
+    while writers.iter().any(|h| !h.is_finished()) {
+        step(&mut last);
+        thread::yield_now();
+    }
+    for h in writers {
+        h.join().unwrap();
+    }
+    step(&mut last);
+    assert!(last.iter().all(|v| *v == 20_000), "the final value of every entity was reported: {last:?}");
+}

@@ -186,6 +186,40 @@ pub struct StagedChanges {
     /// A lane stayed full: records were dropped. The next drain turns that into an overflow for every
     /// cursor (they rescan), exactly as a reader that lagged behind the journal ring is told.
     overflow: std::sync::atomic::AtomicBool,
+    /// Components opened with a coalesced cursor: one bit each, like `watched`.
+    coalesced: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per coalesced component, the entities written since the last drain (see [`DirtySet`]).
+    dirty: Box<[std::sync::OnceLock<Box<DirtySet>>]>,
+    /// Some entity was marked since the last drain.
+    dirty_pending: std::sync::atomic::AtomicBool,
+}
+
+/// Entities with a pending `Mutated` record, one bit each, in segments of 65 536 entity indices allocated on
+/// first use. The bit says "changed since the last drain"; the entity (with its generation) is stored beside it
+/// by the writer that sets the bit.
+pub struct DirtySet {
+    segments: Box<[std::sync::OnceLock<Box<DirtySegment>>]>,
+}
+struct DirtySegment {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    entities: Box<[std::sync::atomic::AtomicU64]>,
+}
+impl DirtySegment {
+    const ENTITIES: usize = 1 << 16;
+    fn new() -> Box<Self> {
+        use std::sync::atomic::AtomicU64;
+        Box::new(Self {
+            bits: (0..Self::ENTITIES / 64).map(|_| AtomicU64::new(0)).collect(),
+            entities: (0..Self::ENTITIES).map(|_| AtomicU64::new(0)).collect(),
+        })
+    }
+}
+impl DirtySet {
+    /// Entity indices below this are tracked (64 M); a larger index falls back to the queue.
+    const SEGMENTS: usize = 1024;
+    fn new() -> Box<Self> {
+        Box::new(Self { segments: (0..Self::SEGMENTS).map(|_| std::sync::OnceLock::new()).collect() })
+    }
 }
 
 struct StagedLane {
@@ -213,6 +247,9 @@ impl StagedChanges {
             lanes: std::sync::OnceLock::new(),
             active: std::sync::atomic::AtomicBool::new(false),
             overflow: std::sync::atomic::AtomicBool::new(false),
+            coalesced: (0..Self::WATCHED_IDS / 64).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            dirty: (0..Self::WATCHED_IDS).map(|_| std::sync::OnceLock::new()).collect(),
+            dirty_pending: std::sync::atomic::AtomicBool::new(false),
             watched: (0..Self::WATCHED_IDS / 64).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         }
     }
@@ -235,6 +272,75 @@ impl StagedChanges {
         let i = component.0 as usize;
         if i < Self::WATCHED_IDS {
             self.watched[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Make cursors on `component` coalesced: a shared write marks the entity dirty (a load when it already is)
+    /// instead of queueing a record, and each drain turns every dirty entity into one `Mutated` record. Many
+    /// writes to an entity between two drains become one record; the order of `Mutated` records among entities
+    /// is by index, not by write. Insert and remove records keep their exact order against it.
+    pub fn watch_coalesced(&self, component: ComponentId) {
+        let i = component.0 as usize;
+        if i < Self::WATCHED_IDS {
+            self.dirty[i].get_or_init(DirtySet::new);
+            self.coalesced[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether `component` is coalesced.
+    #[inline]
+    pub fn is_coalesced(&self, component: ComponentId) -> bool {
+        let i = component.0 as usize;
+        i < Self::WATCHED_IDS
+            && self.coalesced[i / 64].load(std::sync::atomic::Ordering::Acquire) & (1 << (i % 64)) != 0
+    }
+
+    /// Mark `entity` changed. `false` when it cannot be tracked (the caller queues a record instead).
+    #[inline]
+    pub fn mark_dirty(&self, component: ComponentId, entity: Entity) -> bool {
+        use std::sync::atomic::Ordering::*;
+        let Some(set) = self.dirty.get(component.0 as usize).and_then(|c| c.get()) else { return false };
+        let idx = entity.index() as usize;
+        let Some(cell) = set.segments.get(idx >> 16) else { return false };
+        let seg = cell.get_or_init(DirtySegment::new);
+        let local = idx & (DirtySegment::ENTITIES - 1);
+        let word = &seg.bits[local >> 6];
+        let mask = 1u64 << (local & 63);
+        // Already dirty: nothing to do but the load. The value was stored before this check, and the drain
+        // clears the bit before its consumer reads the value, so the consumer sees it.
+        if word.load(Acquire) & mask == 0 {
+            seg.entities[local].store(entity.0, Relaxed);
+            word.fetch_or(mask, Release);
+            if !self.dirty_pending.load(Relaxed) {
+                self.dirty_pending.store(true, Release);
+            }
+        }
+        true
+    }
+
+    /// Hand every dirty entity to `sink` as `Mutated` and clear the marks. Journals lock holder only.
+    pub fn drain_dirty(&self, mut sink: impl FnMut(ComponentId, Entity)) {
+        use std::sync::atomic::Ordering::*;
+        if !self.dirty_pending.swap(false, AcqRel) {
+            return;
+        }
+        for (i, cell) in self.dirty.iter().enumerate() {
+            let Some(set) = cell.get() else { continue };
+            for cell in set.segments.iter() {
+                let Some(seg) = cell.get() else { continue };
+                for (w, word) in seg.bits.iter().enumerate() {
+                    if word.load(Relaxed) == 0 {
+                        continue;
+                    }
+                    let mut bits = word.swap(0, AcqRel);
+                    while bits != 0 {
+                        let b = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let local = w * 64 + b;
+                        sink(ComponentId(i as u32), Entity(seg.entities[local].load(Relaxed)));
+                    }
+                }
+            }
         }
     }
 
@@ -311,7 +417,8 @@ impl StagedChanges {
     #[inline]
     pub fn pending(&self) -> bool {
         use std::sync::atomic::Ordering::*;
-        self.active.load(Relaxed)
+        self.dirty_pending.load(Relaxed)
+            || self.active.load(Relaxed)
             && (self.overflow.load(Relaxed)
                 || self
                     .lanes
