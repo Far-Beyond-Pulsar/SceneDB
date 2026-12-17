@@ -3,6 +3,10 @@ description: >
   scenedb_api and the pinned profiler depend on `pulsar_boundary` by the path ../../../pulsar-boundary
   (it lives in Pulsar-Native and has no repository of its own). Put it, and the profiler checkout the
   [patch] below points at, beside this repository, where those paths reach.
+inputs:
+  profile:
+    description: Extra cargo profile arguments for the profiler build (for example --release)
+    default: ""
 runs:
   using: composite
   steps:
@@ -23,3 +27,10 @@ runs:
         [patch."https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"]
         profiling_api = { path = "../pulsar-profiling/crates/profiling_api" }
         TOML
+    - shell: bash
+      # The profiler's implementation library, which scenedb_impl loads at run time: built into this
+      # checkout's target directory, beside the pair, with the same profile.
+      run: |
+        set -euo pipefail
+        root="$(dirname "$GITHUB_WORKSPACE")"
+        cargo build --manifest-path "$root/pulsar-profiling/Cargo.toml" -p profiling_impl --target-dir "$GITHUB_WORKSPACE/target" ${{ inputs.profile }}

@@ -99,6 +99,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/siblings
+      with:
+        profile: --release
     - name: Build the pair
       run: cargo build --release -p scenedb_api -p scenedb_impl --all-targets
     - name: Stress and loom tests
@@ -126,7 +128,7 @@ jobs:
     - name: Install nightly toolchain with Miri
       run: rustup toolchain install nightly --component miri
     - name: Run Miri over the replication module
-      run: cargo +nightly miri test -p scenedb_api --no-default-features --lib replication
+      run: cargo +nightly miri test -p scenedb_impl --no-default-features --lib replication
 
   fuzz:
     # Coverage-guided fuzzing bounded to a wall-clock budget per target. Cannot run on Windows; this

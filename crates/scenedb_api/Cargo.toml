@@ -259,3 +259,11 @@ harness = false
 [[test]]
 name = "shared_gpu_mirror"
 required-features = ["gpu"]
+
+[[test]]
+name = "gpu_texture_ids"
+required-features = ["gpu"]
+
+[[test]]
+name = "gpu_tile_pool"
+required-features = ["gpu"]
