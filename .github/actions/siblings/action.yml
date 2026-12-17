@@ -29,3 +29,12 @@ runs:
         # The fuzz targets link the profiler's implementation in (the library cannot be built to match a
         # sanitizer-flagged binary): give the pinned checkout an rlib to link.
         sed -i 's/^crate-type = \["cdylib"\]/crate-type = ["cdylib", "rlib"]/' "$root/pulsar-profiling/crates/profiling_impl/Cargo.toml"
+        # Name the profiler's implementation as a dev-dependency of scenedb_impl so `-p profiling_impl` builds
+        # it in the same graph (same features, same symbol names) as the pair. Not in the manifest: inside
+        # Pulsar-Native that crate is a workspace member and the engine's own build selects it.
+        cat >> "$GITHUB_WORKSPACE/crates/scenedb_impl/Cargo.toml" <<TOML
+
+        [dev-dependencies.profiling_impl]
+        git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"
+        rev = "$rev"
+        TOML
