@@ -122,6 +122,8 @@ jobs:
     # The same stress tests and hammer on a weakly ordered CPU (aarch64): the seqlock and gate
     # orderings are only proven right where the hardware actually reorders.
     runs-on: ubuntu-24.04-arm
+    env:
+      LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libsqlite3.so.0
     steps:
     - uses: actions/checkout@v4
     - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
