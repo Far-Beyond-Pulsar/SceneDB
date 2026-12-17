@@ -8,13 +8,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-type Job = *const (dyn Fn() + Sync);
+type Job = *const (dyn Fn(usize) + Sync);
 
 struct State {
     generation: u64,
     job: Option<Job>,
-    /// Workers that may still join the current job.
-    joiners: usize,
+    /// Workers with an id up to this may join the current job (ids start at 1; the caller is 0).
+    extra: usize,
 }
 struct Inner {
     state: Mutex<State>,
@@ -42,7 +42,7 @@ fn get() -> &'static Pool {
     POOL.get_or_init(|| {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1);
         let inner = Arc::new(Inner {
-            state: Mutex::new(State { generation: 0, job: None, joiners: 0 }),
+            state: Mutex::new(State { generation: 0, job: None, extra: 0 }),
             wake: Condvar::new(),
             running: AtomicUsize::new(0),
             gen_hint: std::sync::atomic::AtomicU64::new(0),
@@ -53,14 +53,14 @@ fn get() -> &'static Pool {
             let inner = Arc::clone(&inner);
             std::thread::Builder::new()
                 .name(format!("scenedb-par-{i}"))
-                .spawn(move || worker(&inner))
+                .spawn(move || worker(&inner, i + 1))
                 .expect("scenedb: cannot start a parallel-query worker");
         }
         Pool { inner, workers }
     })
 }
 
-fn worker(inner: &Inner) {
+fn worker(inner: &Inner, id: usize) {
     let mut seen = 0u64;
     loop {
         let job = {
@@ -85,17 +85,16 @@ fn worker(inner: &Inner) {
                 }
             }
             seen = st.generation;
-            if st.joiners == 0 {
+            if id > st.extra {
                 continue;
             }
-            st.joiners -= 1;
             inner.running.fetch_add(1, Ordering::AcqRel);
             st.job
         };
         if let Some(job) = job {
             // SAFETY: `run` keeps the closure alive until `running` returns to zero.
             let f = unsafe { &*job };
-            if catch_unwind(AssertUnwindSafe(f)).is_err() {
+            if catch_unwind(AssertUnwindSafe(|| f(id))).is_err() {
                 inner.panicked.store(true, Ordering::Release);
             }
         }
@@ -106,7 +105,7 @@ fn worker(inner: &Inner) {
 impl Pool {
     /// Run `f` on the calling thread and on up to `extra` pool workers; returns when all have finished.
     /// `false` if the pool is already running another job (the caller should use its own threads).
-    fn run(&self, extra: usize, f: &(dyn Fn() + Sync)) -> bool {
+    fn run(&self, extra: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
         let Ok(_busy) = self.inner.busy.try_lock() else { return false };
         let extra = extra.min(self.workers);
         {
@@ -114,13 +113,13 @@ impl Pool {
             st.generation += 1;
             self.inner.gen_hint.store(st.generation, Ordering::Release);
             // SAFETY: lifetime erased; see `Inner`'s Send impl. The wait below outlives every use.
-            st.job = Some(unsafe { std::mem::transmute::<&(dyn Fn() + Sync), Job>(f) });
-            st.joiners = extra;
+            st.job = Some(unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), Job>(f) });
+            st.extra = extra;
         }
         self.inner.wake.notify_all();
-        let own = catch_unwind(AssertUnwindSafe(f));
+        let own = catch_unwind(AssertUnwindSafe(|| f(0)));
         // Stop late joiners, then wait for those inside.
-        self.inner.state.lock().unwrap().joiners = 0;
+        self.inner.state.lock().unwrap().extra = 0;
         while self.inner.running.load(Ordering::Acquire) != 0 {
             std::hint::spin_loop();
         }
@@ -134,6 +133,6 @@ impl Pool {
 
 /// Run `f` on the calling thread and on up to `extra` pool workers; returns when all have finished.
 /// `false` if the pool is already running another job (the caller should use its own threads).
-pub(crate) fn par_run(extra: usize, f: &(dyn Fn() + Sync)) -> bool {
+pub(crate) fn par_run(extra: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
     get().run(extra, f)
 }

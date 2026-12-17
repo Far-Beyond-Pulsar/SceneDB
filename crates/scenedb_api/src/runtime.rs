@@ -54,7 +54,7 @@ pub struct Runtime {
     #[doc(hidden)] pub next_journals_id: fn() -> u64,
     #[doc(hidden)] pub next_subscription_id: fn() -> u64,
     /// Run a closure on the caller and on parked workers (`World::par_for_each`); `false` if the pool is busy.
-    #[doc(hidden)] pub par_run: fn(usize, &(dyn Fn() + Sync)) -> bool,
+    #[doc(hidden)] pub par_run: fn(usize, &(dyn Fn(usize) + Sync)) -> bool,
     #[doc(hidden)] pub collect_handles: fn(ComponentId) -> Option<CollectHandlesFn>,
     #[cfg(feature = "reflection")]
     #[doc(hidden)] pub component_methods:

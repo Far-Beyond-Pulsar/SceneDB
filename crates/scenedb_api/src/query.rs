@@ -502,10 +502,11 @@ impl World {
     /// Run `f` on every item matching `Q`, split across `threads` OS threads (`0` means one per available core).
     ///
     /// The world is borrowed exclusively for the call, so the items are ordinary unaliased `&mut`/`&` references
-    /// and `f` needs no synchronisation of its own. Rows are handed out in chunks of 4096 from one shared counter,
-    /// across archetypes, so an uneven archetype split still balances. The call returns when every row has been
-    /// visited; the order is unspecified. Threads are scoped to the call (no pool is kept), so use this for passes
-    /// over many rows, not for a handful.
+    /// and `f` needs no synchronisation of its own. The rows (across archetypes) are cut into chunks of 4096 and each
+    /// thread starts on its own contiguous run of chunks, so the same thread meets the same rows pass after pass and
+    /// finds them warm in its cache; a thread that finishes early takes chunks from the others. The call returns when
+    /// every row has been visited; the order is unspecified. The threads are a parked pool kept by the implementation,
+    /// so use this for passes over many rows, not for a handful.
     ///
     /// ```
     /// use pulsar_scenedb::World;
@@ -543,33 +544,45 @@ impl World {
             threads
         }
         .min(chunks.len().max(1));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || {
+        // Thread `me` owns the contiguous chunk range [bounds[me], bounds[me + 1]); `next[r]` is range r's cursor.
+        let n = chunks.len();
+        let bounds: Vec<usize> = (0..=threads).map(|r| r * n / threads).collect();
+        let next: Vec<std::sync::atomic::AtomicUsize> =
+            (0..threads).map(|r| std::sync::atomic::AtomicUsize::new(bounds[r])).collect();
+        let work = |me: usize| {
             // Capture the wrappers whole, not their raw-pointer fields (edition 2021 closure captures).
             let segments = &segments;
-            loop {
-                let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&(seg, start, end)) = chunks.get(c) else { break };
-                let fetch = segments[seg as usize].0 .0;
-                for row in start..end {
-                    // SAFETY: `fetch` came from `init_fetch` on the archetype this segment names, `row < len`,
-                    // and chunks are disjoint row ranges, so no two items alias.
-                    f(unsafe { Q::fetch(fetch, row) });
+            // Own range first, then everyone else's, nearest first.
+            for k in 0..threads {
+                let r = (me + k) % threads;
+                loop {
+                    let c = next[r].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if c >= bounds[r + 1] {
+                        break;
+                    }
+                    let (seg, start, end) = chunks[c];
+                    let fetch = segments[seg as usize].0 .0;
+                    for row in start..end {
+                        // SAFETY: `fetch` came from `init_fetch` on the archetype this segment names, `row < len`,
+                        // and chunks are disjoint row ranges, so no two items alias.
+                        f(unsafe { Q::fetch(fetch, row) });
+                    }
                 }
             }
         };
         if threads <= 1 {
-            work();
+            work(0);
             return;
         }
         if (crate::runtime::runtime().par_run)(threads - 1, &work) {
             return;
         }
         std::thread::scope(|s| {
-            for _ in 1..threads {
-                s.spawn(&work);
+            for me in 1..threads {
+                let work = &work;
+                s.spawn(move || work(me));
             }
-            work();
+            work(0);
         });
     }
 }
