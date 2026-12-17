@@ -5,7 +5,10 @@ edition = "2021"
 description = "SceneDB's implementation: every non-generic body and all state, loaded by scenedb_api at run time. Nothing depends on it."
 
 [lib]
-crate-type = ["cdylib"]
+# The rlib lets a program that fuzzes or tests the API link the implementation in (`install_static`).
+crate-type = ["cdylib", "rlib"]
+# The doc examples are the API's (they need the implementation loaded); as an rlib this crate would run them.
+doctest = false
 
 # The same features as the API, forwarding to it, and gating the same dependencies. The build must
 # give this crate the set the rest of the build gives the API (tools/plugin_builder does); a
@@ -43,6 +46,9 @@ wgpu              = { version = "30", optional = true }
 pulsar_scenedb_derive = { path = "../pulsar_scenedb_derive", default-features = false }
 
 [dev-dependencies]
+# Not linked: named so a build can select it (`-p profiling_impl`) in the same graph as the pair, with the
+# same features, which the libraries loaded at run time require.
+profiling_impl = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea" }
 rand = "0.8"
 pollster = "1.0"
 naga = { version = "30", features = ["wgsl-in"] }

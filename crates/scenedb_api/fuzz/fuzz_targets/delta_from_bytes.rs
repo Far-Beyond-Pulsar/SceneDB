@@ -10,5 +10,10 @@ use libfuzzer_sys::fuzz_target;
 use pulsar_scenedb::Delta;
 
 fuzz_target!(|data: &[u8]| {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        scenedb_impl::install_static();
+        profiling::boundary::install(profiling_impl::profiling_impl_api());
+    });
     let _ = Delta::from_bytes(data);
 });

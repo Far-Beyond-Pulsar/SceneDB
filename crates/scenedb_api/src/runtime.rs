@@ -34,7 +34,7 @@ use crate::handle_ledger::HandleLedgerRegistration;
 
 /// Version of [`Runtime`]'s ABI. Bump it on any change to `Runtime`'s fields
 /// or to a type passed through them.
-pub const ABI_VERSION: u64 = 11;
+pub const ABI_VERSION: u64 = 12;
 
 /// The process-wide state of this crate, as the functions of the copy that
 /// owns it. See the module doc.
@@ -53,6 +53,8 @@ pub struct Runtime {
     #[doc(hidden)] pub erased_info: fn(TypeId) -> Option<ErasedComponentInfo>,
     #[doc(hidden)] pub next_journals_id: fn() -> u64,
     #[doc(hidden)] pub next_subscription_id: fn() -> u64,
+    /// Run a closure on the caller and on parked workers (`World::par_for_each`); `false` if the pool is busy.
+    #[doc(hidden)] pub par_run: fn(usize, &(dyn Fn(usize) + Sync)) -> bool,
     #[doc(hidden)] pub collect_handles: fn(ComponentId) -> Option<CollectHandlesFn>,
     #[cfg(feature = "reflection")]
     #[doc(hidden)] pub component_methods:

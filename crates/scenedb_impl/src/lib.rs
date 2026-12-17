@@ -46,6 +46,7 @@ pub mod component_methods;
 pub mod component_ref;
 pub mod mut_guard;
 pub mod component;
+mod par_pool;
 pub mod runtime;
 pub mod entity;
 pub mod handle;
@@ -177,3 +178,9 @@ pub use world::{InsertDynError, World};
 pub use telemetry::{TelemetryServer, TelemetrySnapshot};
 #[cfg(feature = "telemetry")]
 pub use world_telemetry::{ArchetypeColumnSnapshot, ArchetypeSnapshot, InspectorCpuRequest, InspectorCpuResponse, InspectorGpuRequest, InspectorGpuResponse, InspectorRequest, InspectorResponse, WorldSnapshot};
+
+/// For a program that links this crate in instead of letting the API load the library (a fuzz target):
+/// gives the API this copy's table. Call it before any other SceneDB call.
+pub fn install_static() {
+    pulsar_scenedb::boundary::install(&crate::table::API);
+}

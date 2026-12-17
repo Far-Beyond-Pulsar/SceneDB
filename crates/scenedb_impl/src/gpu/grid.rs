@@ -939,6 +939,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "undrained")]
     fn classify_with_undrained_transitions_panics_in_debug() {
         let mut g = StreamingGrid::new(cfg(), budget(), &[]).unwrap();

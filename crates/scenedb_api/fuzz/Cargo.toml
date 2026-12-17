@@ -46,3 +46,16 @@ path = "fuzz_targets/delta_apply.rs"
 test = false
 doc = false
 bench = false
+
+[dependencies.scenedb_impl]
+path = "../../scenedb_impl"
+
+# The profiler, linked in like scenedb_impl (CI adds `rlib` to the pinned checkout's profiling_impl).
+[dependencies.profiling]
+package = "profiling_api"
+git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"
+rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea"
+
+[dependencies.profiling_impl]
+git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"
+rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea"

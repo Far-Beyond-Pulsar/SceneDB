@@ -24,6 +24,11 @@ struct FuzzComponent {
 }
 
 fuzz_target!(|data: &[u8]| {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        scenedb_impl::install_static();
+        profiling::boundary::install(profiling_impl::profiling_impl_api());
+    });
     let Some(delta) = Delta::from_bytes(data) else {
         return;
     };

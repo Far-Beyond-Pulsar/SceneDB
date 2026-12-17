@@ -63,6 +63,7 @@ mod tests {
         assert_eq!(TypeToken::of::<u64>().id(), crate::component::component_id::<u64>());
     }
 
+    #[cfg(feature = "reflection")]
     #[test]
     fn unregistered_type_has_no_reflection_info() {
         // A bare Pod type not registered with pulsar_reflection resolves to None.

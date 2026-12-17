@@ -487,3 +487,102 @@ impl World {
         QueryItemsIter::new(self)
     }
 }
+
+/// A resolved fetch handed to worker threads. The rows each thread touches are disjoint and the world is
+/// exclusively borrowed for the call, so sharing the base pointers is sound.
+struct Shared<F>(F);
+// SAFETY: see the type's doc; `World::par_for_each` is the only user.
+unsafe impl<F> Send for Shared<F> {}
+unsafe impl<F> Sync for Shared<F> {}
+
+/// Rows a worker claims at a time: large enough that claiming is noise, small enough to balance.
+const PAR_CHUNK_ROWS: usize = 4096;
+
+impl World {
+    /// Run `f` on every item matching `Q`, split across `threads` OS threads (`0` means one per available core).
+    ///
+    /// The world is borrowed exclusively for the call, so the items are ordinary unaliased `&mut`/`&` references
+    /// and `f` needs no synchronisation of its own. The rows (across archetypes) are cut into chunks of 4096 and each
+    /// thread starts on its own contiguous run of chunks, so the same thread meets the same rows pass after pass and
+    /// finds them warm in its cache; a thread that finishes early takes chunks from the others. The call returns when
+    /// every row has been visited; the order is unspecified. The threads are a parked pool kept by the implementation,
+    /// so use this for passes over many rows, not for a handful.
+    ///
+    /// ```
+    /// use pulsar_scenedb::World;
+    /// # struct Pos(f32);
+    /// # let mut world = World::new();
+    /// world.par_for_each::<&mut Pos>(0, |p| p.0 += 1.0);
+    /// ```
+    pub fn par_for_each<'w, Q>(&'w mut self, threads: usize, f: impl Fn(Q::Item) + Sync)
+    where
+        Q: WorldQuery<'w>,
+        Q::Item: Send,
+    {
+        let archetypes: &'w [crate::archetype::Archetype] = &self.archetypes;
+        let mut segments: Vec<(Shared<Q::Fetch>, usize)> = Vec::new();
+        let mut chunks: Vec<(u32, usize, usize)> = Vec::new();
+        for arch in archetypes {
+            let len = arch.entities.len();
+            if len == 0 || !Q::matches(arch) {
+                continue;
+            }
+            // SAFETY: `matches` was just checked on this archetype.
+            let fetch = unsafe { Q::init_fetch(arch) };
+            let seg = segments.len() as u32;
+            segments.push((Shared(fetch), len));
+            let mut start = 0;
+            while start < len {
+                let end = (start + PAR_CHUNK_ROWS).min(len);
+                chunks.push((seg, start, end));
+                start = end;
+            }
+        }
+        let threads = if threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            threads
+        }
+        .min(chunks.len().max(1));
+        // Thread `me` owns the contiguous chunk range [bounds[me], bounds[me + 1]); `next[r]` is range r's cursor.
+        let n = chunks.len();
+        let bounds: Vec<usize> = (0..=threads).map(|r| r * n / threads).collect();
+        let next: Vec<std::sync::atomic::AtomicUsize> =
+            (0..threads).map(|r| std::sync::atomic::AtomicUsize::new(bounds[r])).collect();
+        let work = |me: usize| {
+            // Capture the wrappers whole, not their raw-pointer fields (edition 2021 closure captures).
+            let segments = &segments;
+            // Own range first, then everyone else's, nearest first.
+            for k in 0..threads {
+                let r = (me + k) % threads;
+                loop {
+                    let c = next[r].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if c >= bounds[r + 1] {
+                        break;
+                    }
+                    let (seg, start, end) = chunks[c];
+                    let fetch = segments[seg as usize].0 .0;
+                    for row in start..end {
+                        // SAFETY: `fetch` came from `init_fetch` on the archetype this segment names, `row < len`,
+                        // and chunks are disjoint row ranges, so no two items alias.
+                        f(unsafe { Q::fetch(fetch, row) });
+                    }
+                }
+            }
+        };
+        if threads <= 1 {
+            work(0);
+            return;
+        }
+        if (crate::runtime::runtime().par_run)(threads - 1, &work) {
+            return;
+        }
+        std::thread::scope(|s| {
+            for me in 1..threads {
+                let work = &work;
+                s.spawn(move || work(me));
+            }
+            work(0);
+        });
+    }
+}

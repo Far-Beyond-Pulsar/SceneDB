@@ -117,6 +117,7 @@ pub mod spatial;
 pub mod time;
 pub mod token;
 pub mod world;
+pub mod shared;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -224,6 +225,7 @@ pub use token::{HasTypeToken, TypeToken};
 pub use component_ref::{ComponentHandle, ComponentRef};
 pub use mut_guard::{Mut, MutDyn};
 pub use world::{InsertDynError, World};
+pub use shared::{ExclusiveGuard, SharedGuard, SharedMiss, SharedPlain, SharedSlot, SharedView, SharedWorld};
 
 #[cfg(feature = "telemetry")]
 pub use telemetry::{TelemetryServer, TelemetrySnapshot};

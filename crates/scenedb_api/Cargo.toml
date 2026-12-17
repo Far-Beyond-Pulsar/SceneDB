@@ -48,10 +48,20 @@ pulsar_scenedb_derive = { path = "../pulsar_scenedb_derive", default-features = 
 rand = "0.8"
 criterion = { version = "=0.8.2" }
 pollster = "1.0"
+loom = "0.7"
 naga = { version = "30", features = ["wgsl-in"] }
 ratatui = "0.29"
 crossterm = "0.28"
-bevy_ecs = { version = "0.19.1", default-features = false, features = ["std"] }
+bevy_ecs = { version = "0.19.1", default-features = false, features = ["std", "multi_threaded"] }
+bevy_tasks = { version = "0.19", default-features = false, features = ["multi_threaded"] }
+hecs = "0.11"
+legion = "0.4"
+shipyard = "0.11"
+rayon = "1"
+
+# Flecs' generated C bindings do not compile on aarch64 (c_char signedness): the comparison skips it there.
+[target.'cfg(not(target_arch = "aarch64"))'.dev-dependencies]
+flecs_ecs = "0.2"
 
 [[example]]
 name = "stress_tui"
@@ -249,3 +259,28 @@ required-features = ["gpu"]
 [[test]]
 name = "gpu_shared_textures"
 required-features = ["gpu"]
+
+[[bench]]
+name = "existing_paths"
+harness = false
+
+
+[[test]]
+name = "shared_gpu_mirror"
+required-features = ["gpu"]
+
+[[test]]
+name = "gpu_texture_ids"
+required-features = ["gpu"]
+
+[[test]]
+name = "gpu_tile_pool"
+required-features = ["gpu"]
+
+[[test]]
+name = "assets"
+required-features = ["reflection"]
+
+[[test]]
+name = "component_methods"
+required-features = ["reflection"]

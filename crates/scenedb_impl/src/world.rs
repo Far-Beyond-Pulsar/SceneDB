@@ -227,6 +227,7 @@ impl WorldWorldImpl for World {
             )),
             assets: <crate::assets::AssetTable as crate::assets::AssetTableDefaultImpl>::imp_fwd_default_default(),
             extensions: Default::default(),
+            shared_stripes: Default::default(),
         }
     }
 

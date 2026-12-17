@@ -53,6 +53,11 @@ const LISTED: &[(&str, usize, &str)] = &[
         "per-copy segment layouts by TypeId, derived from the type alone",
     ),
     (
+        "gpu/vram.rs",
+        2,
+        "the owner-scope hook and the list of VRAM users: one implementation copy per process holds them, read by the engine's memory views",
+    ),
+    (
         "gpu/world_mirror.rs",
         3,
         "the GPU mirror inventory lists and their tables, extended through the runtime",
@@ -67,6 +72,11 @@ const LISTED: &[(&str, usize, &str)] = &[
         3,
         "the handle ledger inventory list and its table, extended through the runtime; a \
          per-thread scratch buffer",
+    ),
+    (
+        "par_pool.rs",
+        1,
+        "the parked worker threads of World::par_for_each; one pool per implementation copy",
     ),
     (
         "runtime.rs",
