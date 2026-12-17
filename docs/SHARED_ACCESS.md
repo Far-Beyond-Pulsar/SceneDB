@@ -161,7 +161,7 @@ The closest analogue to this feature is Unity's `NativeDisableParallelForRestric
 
 * Only Windows x86-64 measured and tested; ARM (consoles, phones, headsets) relies on the fences in `shared.rs` and the
   loom model, neither run there.
-* `Vec::as_ptr` provenance for the in-place atomic store: sound in practice (the allocation is ours); a strict
+* `Vec::as_ptr` provenance for the in-place atomic store: the call returns the allocation's own pointer and forms no slice reference, so write provenance is kept; a strict
   aliasing-model checker (Miri) has not been run.
 * Handle-carrying components and the replication change tracker are not lock-free (documented above).
 * Journal ring overflow (65 536 entries) is the existing `Overflowed` behaviour; readers must keep up or rescan.
@@ -170,3 +170,19 @@ The closest analogue to this feature is Unity's `NativeDisableParallelForRestric
   known release-only `should_panic`).
 * Follow-up: the collab net thread (`ui_level_editor/src/core/collab/core.rs`) is not switched; it holds
   `Arc<RwLock<SceneDb>>`, so it needs a `SharedWorld` inside `SceneDb` first.
+* Review fixes (Copilot, PR 98), all in this branch with tests: the stripe sequence is 64-bit (a 32-bit one repeats
+  after 2^31 writes to a hot stripe); stripes are keyed by entity index, so components of one entity that share a GPU
+  buffer row are serialised; a despawned slot's stale row is rejected by checking the archetype row's entity; the
+  stripe is released on unwind (`Held` guard); the gate refuses to count past 2^31 leaked guards; the journal drain
+  runs to each lane's claimed position (waiting for an in-flight producer) instead of a fixed budget; only components
+  with an open cursor are staged; the lanes are allocated on the first shared write; subscriptions are delivered in
+  commit order under a per-stripe flag (callbacks must not write a row of their own stripe); `SharedPlain` now
+  requires no padding bytes.
+* `ObjectResolver` (`fn(&World, Entity) -> Entity`) is called with `&World` while shared writers may run; it must not
+  read a component that is written shared. A safe resolver can break this; not enforced by a type.
+* Linux (WSL, rustc 1.99.1, 32 cores) runs the same tests green; its hammer numbers have the same shape (shared 104M vs
+  write-lock 7.8M at 4 disjoint writers) but `bevy_ecs` behind a lock is faster there than on Windows (19.8M), the
+  single hot row at 4 writers is 9M for all three SceneDB paths against 20.7M for bevy's lock.
+* CI builds in release and preloads the system SQLite: `profiling_impl`'s bundled SQLite is not resolved inside the
+  shared library on Linux standalone (the engine process supplies it), and debug builds share generic instances
+  between the shared libraries by symbol, which the implementation libraries do not export.

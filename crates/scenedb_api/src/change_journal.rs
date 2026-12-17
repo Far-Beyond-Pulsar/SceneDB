@@ -176,9 +176,13 @@ pulsar_boundary::boundary! {
 /// entity is exact.
 #[doc(hidden)]
 pub struct StagedChanges {
-    lanes: Box<[StagedLane]>,
+    /// Built by the first push: a world that never writes shared pays only the empty cell.
+    lanes: std::sync::OnceLock<Box<[StagedLane]>>,
     /// Set by the first push; until then other journal writes skip the lane check.
     active: std::sync::atomic::AtomicBool,
+    /// One bit per component id below [`Self::WATCHED_IDS`]: a cursor was opened on it.
+    /// Larger ids are treated as watched.
+    watched: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 struct StagedLane {
@@ -199,31 +203,54 @@ struct StagedSlot {
 impl StagedChanges {
     pub const LANES: usize = 16;
     pub const LANE_CAPACITY: usize = 512;
+    pub const WATCHED_IDS: usize = 1024;
 
     pub fn new() -> Self {
-        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
         Self {
-            lanes: (0..Self::LANES)
-                .map(|_| StagedLane {
-                    slots: (0..Self::LANE_CAPACITY)
-                        .map(|i| StagedSlot { stamp: AtomicUsize::new(i), entity: AtomicU64::new(0), tag: AtomicU32::new(0) })
-                        .collect(),
-                    enqueue: PaddedUsize(AtomicUsize::new(0)),
-                    dequeue: PaddedUsize(AtomicUsize::new(0)),
-                })
-                .collect(),
+            lanes: std::sync::OnceLock::new(),
             active: std::sync::atomic::AtomicBool::new(false),
+            watched: (0..Self::WATCHED_IDS / 64).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         }
     }
 
-    /// `false` when the entity's lane is full (the caller takes the slow path).
+    fn build_lanes() -> Box<[StagedLane]> {
+        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+        (0..Self::LANES)
+            .map(|_| StagedLane {
+                slots: (0..Self::LANE_CAPACITY)
+                    .map(|i| StagedSlot { stamp: AtomicUsize::new(i), entity: AtomicU64::new(0), tag: AtomicU32::new(0) })
+                    .collect(),
+                enqueue: PaddedUsize(AtomicUsize::new(0)),
+                dequeue: PaddedUsize(AtomicUsize::new(0)),
+            })
+            .collect()
+    }
+
+    /// Record that a cursor was opened on `component` (called with the journals' lock held).
+    pub fn watch(&self, component: ComponentId) {
+        let i = component.0 as usize;
+        if i < Self::WATCHED_IDS {
+            self.watched[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether shared writes of `component` need a journal record.
+    #[inline]
+    pub fn is_watched(&self, component: ComponentId) -> bool {
+        let i = component.0 as usize;
+        i >= Self::WATCHED_IDS
+            || self.watched[i / 64].load(std::sync::atomic::Ordering::Acquire) & (1 << (i % 64)) != 0
+    }
+
+    /// `false` when the lane is full (the caller takes the slow path).
     #[inline]
     pub fn push(&self, lane_hint: usize, component: ComponentId, entity: Entity, kind: ComponentChangeKind) -> bool {
         use std::sync::atomic::Ordering::*;
+        let lanes = self.lanes.get_or_init(Self::build_lanes);
         if !self.active.load(Relaxed) {
-            self.active.store(true, Relaxed);
+            self.active.store(true, Release);
         }
-        let lane = &self.lanes[lane_hint & (Self::LANES - 1)];
+        let lane = &lanes[lane_hint & (Self::LANES - 1)];
         let mask = Self::LANE_CAPACITY - 1;
         let mut pos = lane.enqueue.0.load(Relaxed);
         loop {
@@ -252,33 +279,50 @@ impl StagedChanges {
     /// write pays for this feature.
     #[inline]
     pub fn pending(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::*;
         self.active.load(Relaxed)
-            && self.lanes.iter().any(|l| l.enqueue.0.load(Relaxed) != l.dequeue.0.load(Relaxed))
+            && self
+                .lanes
+                .get()
+                .is_some_and(|lanes| lanes.iter().any(|l| l.enqueue.0.load(Relaxed) != l.dequeue.0.load(Relaxed)))
     }
 
-    /// Next published record. Single consumer (the journals' lock holder).
-    #[inline]
-    pub fn pop(&self) -> Option<(ComponentId, Entity, ComponentChangeKind)> {
+    /// Hand every record claimed before this call to `sink`, lane by lane, in claim
+    /// order within a lane. A record whose producer has claimed its slot but not yet
+    /// published it is waited for (the producer is between two stores), so a read
+    /// that follows never misses a write that began before it. Records claimed during
+    /// the drain are left for the next one, which bounds it to one lane's capacity.
+    /// Single consumer (the journals' lock holder).
+    pub fn drain(&self, mut sink: impl FnMut(ComponentId, Entity, ComponentChangeKind)) {
         use std::sync::atomic::Ordering::*;
+        let Some(lanes) = self.lanes.get() else { return };
         let mask = Self::LANE_CAPACITY - 1;
-        for lane in self.lanes.iter() {
-            let pos = lane.dequeue.0.load(Relaxed);
-            let slot = &lane.slots[pos & mask];
-            if slot.stamp.load(Acquire) != pos + 1 {
-                continue;
+        for lane in lanes.iter() {
+            let target = lane.enqueue.0.load(Acquire);
+            let mut pos = lane.dequeue.0.load(Relaxed);
+            while pos != target {
+                let slot = &lane.slots[pos & mask];
+                let mut spins = 0u32;
+                while slot.stamp.load(Acquire) != pos + 1 {
+                    spins += 1;
+                    if spins < 128 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                let entity = Entity(slot.entity.load(Relaxed));
+                let tag = slot.tag.load(Relaxed);
+                slot.stamp.store(pos + mask + 1, Release);
+                pos += 1;
+                lane.dequeue.0.store(pos, Relaxed);
+                let kind = match tag & 3 {
+                    0 => ComponentChangeKind::Inserted,
+                    1 => ComponentChangeKind::Mutated,
+                    _ => ComponentChangeKind::Removed,
+                };
+                sink(ComponentId(tag >> 2), entity, kind);
             }
-            let entity = Entity(slot.entity.load(Relaxed));
-            let tag = slot.tag.load(Relaxed);
-            slot.stamp.store(pos + mask + 1, Release);
-            lane.dequeue.0.store(pos + 1, Relaxed);
-            let kind = match tag & 3 {
-                0 => ComponentChangeKind::Inserted,
-                1 => ComponentChangeKind::Mutated,
-                _ => ComponentChangeKind::Removed,
-            };
-            return Some((ComponentId(tag >> 2), entity, kind));
         }
-        None
     }
 }

@@ -31,9 +31,12 @@
 //!
 //! # The protocol (a striped seqlock)
 //!
-//! A stripe is a `u32` sequence number on its own cache line. A row maps to a
-//! stripe by hashing the address of its value (stable while any `&World`
-//! exists, since moving it needs `&mut World`). A writer takes the stripe by
+//! A stripe is a `u64` sequence number on its own cache line (64 bits: a
+//! 32-bit one would repeat after 2^31 writes, which a hot row reaches in under a
+//! minute, and a reader paused across that many writes would accept a torn copy).
+//! A row maps to a stripe by hashing its entity index, so every component of one
+//! entity shares a stripe: writers of the same GPU-mirror row (components can share
+//! one buffer row) are serialised, not only writers of the same value. A writer takes the stripe by
 //! compare-exchanging an even sequence to the next odd one, stores the value
 //! as relaxed atomic words, and publishes by storing the following even
 //! number with release ordering. A reader loads the sequence (acquire), copies
@@ -56,8 +59,8 @@
 //! |---|---|
 //! | GPU mirror upload | inside the stripe, so two writers of one row leave the mirror holding the value the row holds (the mirror's own buffers are internally locked) |
 //! | change tracker | its existing `Mutex` |
-//! | change journal | its existing `Mutex`; recorded after the value is published, so a reader that sees an entry reads that write or a later one |
-//! | object subscriptions | callbacks get the value just written (a local copy), never the shared slot |
+//! | change journal | lock-free staging lanes (only for a component someone opened a cursor on), drained in claim order by the next journal access; recorded after the value is published, so a reader that sees an entry reads that write or a later one |
+//! | object subscriptions | callbacks get the value just written (a local copy), never the shared slot; delivered in per-row commit order (a second per-stripe flag is held from before the store until after the callbacks, which run outside the sequence, so a callback may read but must not write a row of its own stripe). The world's `ObjectResolver` receives `&World`: it must not read a component that is written shared |
 //! | handle ledger | not supported: a [`SharedPlain`] type must hold no handles (debug-asserted) |
 //!
 //! # The contract that cannot be a type
@@ -77,7 +80,7 @@ use crate::world::World;
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::mem::{size_of, MaybeUninit};
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Marks a component type as plain data: copyable bytewise, with no `Drop`,
@@ -90,9 +93,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 ///
 /// # Safety
 ///
-/// The implementor guarantees that `Self` is `Copy` with no `Drop` glue and no
+/// The implementor guarantees that `Self` is `Copy` with no `Drop` glue, no
 /// handle fields (the handle ledger is not consulted by shared writes; this
-/// is debug-asserted).
+/// is debug-asserted), and **no padding bytes**: every byte of the value is an
+/// initialized part of a field (a `#[repr(C)]` struct of `f32`s, an array of
+/// integers). Values move as raw integers, and reading a padding byte as one is
+/// undefined behavior.
 pub unsafe trait SharedPlain: Component + Copy {}
 
 /// Why a shared access did nothing.
@@ -107,7 +113,13 @@ pub enum SharedMiss {
 const STRIPES: usize = 1024;
 
 #[repr(align(64))]
-struct Stripe(AtomicU32);
+struct Stripe {
+    seq: AtomicU64,
+    /// Held from before a write's store until its subscriptions have been
+    /// told, so notifications of one row arrive in commit order. Taken only
+    /// when the world has object subscriptions.
+    order: AtomicBool,
+}
 
 /// A world's shared-access state: seqlock stripes and the journal staging
 /// queue's handle. Created by the first shared call.
@@ -120,22 +132,62 @@ pub struct SharedStripes {
 impl SharedStripes {
     fn new() -> Self {
         Self {
-            stripes: (0..STRIPES).map(|_| Stripe(AtomicU32::new(0))).collect(),
+            stripes: (0..STRIPES).map(|_| Stripe { seq: AtomicU64::new(0), order: AtomicBool::new(false) }).collect(),
             staged: OnceLock::new(),
         }
     }
 
+    /// The stripe of an entity's row: Fibonacci hash of its index, so
+    /// neighbouring entities land on different stripes.
     #[inline]
-    fn of(&self, address: usize) -> &AtomicU32 {
-        // Fibonacci hash of the 16-byte granule: neighbouring rows land on
-        // different stripes.
-        let h = ((address >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        &self.stripes[(h >> 54) as usize].0
+    fn of(&self, entity: Entity) -> &Stripe {
+        let h = (entity.index() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        &self.stripes[(h >> 54) as usize]
+    }
+}
+
+/// A held stripe: released (sequence advanced to the next even number) on
+/// drop, also when the update closure or a GPU dispatch unwinds, so a panic
+/// can never leave a stripe locked.
+struct Held<'a> {
+    seq: &'a AtomicU64,
+    s: u64,
+}
+
+impl Drop for Held<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.seq.store(self.s.wrapping_add(2), Ordering::Release);
+    }
+}
+
+/// Holds a stripe's ordering flag; see [`Stripe::order`].
+struct Ordered<'a>(Option<&'a AtomicBool>);
+
+impl Drop for Ordered<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::Release);
+        }
     }
 }
 
 #[inline]
-fn lock_stripe(seq: &AtomicU32) -> u32 {
+fn lock_order(flag: &AtomicBool) {
+    let mut spins = 0u32;
+    while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        spins += 1;
+        if spins < 512 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[inline]
+fn lock_stripe(seq: &AtomicU64) -> u64 {
     let mut spins = 0u32;
     loop {
         let s = seq.load(Ordering::Relaxed);
@@ -217,12 +269,19 @@ impl World {
             return Err(SharedMiss::Dead);
         }
         let arch = &self.archetypes[slot.archetype.0 as usize];
+        // A despawned slot keeps its old archetype and row until reused: the generation
+        // matching is not enough, the row must still belong to this very entity.
+        if arch.entities.get(slot.row as usize) != Some(&entity) {
+            return Err(SharedMiss::Dead);
+        }
         let col = arch.columns.get(cid.0 as usize).and_then(|c| c.as_ref()).ok_or(SharedMiss::Missing)?;
         let col = col
             .as_any()
             .downcast_ref::<crate::component::Column<T>>()
             .ok_or(SharedMiss::Missing)?;
-        // `Vec::as_ptr` keeps the allocation's write provenance.
+        // `Vec::as_ptr` returns the allocation's own pointer (no intermediate slice
+        // reference is formed), which keeps write provenance. Not checked under
+        // Miri: the implementation is a dynamically loaded library.
         Ok(unsafe { col.data.as_ptr().add(slot.row as usize) as *mut T })
     }
 
@@ -246,37 +305,47 @@ impl World {
             "a SharedPlain component must hold no handles"
         );
         let stripes = self.stripes();
-        let seq = stripes.of(slot as usize);
-        let s = lock_stripe(seq);
+        let stripe = stripes.of(entity);
+        // Subscriptions are told in commit order: the ordering flag is taken before the
+        // stripe and dropped after the callbacks (declared first, so dropped last).
+        let subscribed = self.object_subscriptions.is_some();
+        let _order = Ordered(subscribed.then(|| &stripe.order));
+        if subscribed {
+            lock_order(&stripe.order);
+        }
+        let s = lock_stripe(&stripe.seq);
+        // Released on drop, also if `f` or a dispatch panics.
+        let held = Held { seq: &stripe.seq, s };
         fence(Ordering::Release);
         // SAFETY: stripe held: no other shared writer of this row; readers
         // validate against the sequence.
         let mut value = unsafe { load_atomic::<T>(slot).assume_init() };
         f(&mut value);
         unsafe { store_atomic(slot, &value) };
-        // GPU mirror inside the stripe so mirror and row agree on the last writer.
+        // GPU mirror inside the stripe so mirror and row agree on the last writer; the
+        // stripe is per entity, so components sharing a buffer row are serialised too.
         #[cfg(feature = "gpu")]
         if let Some(mirror) = &self.gpu_mirror {
             for dispatch in crate::gpu::world_mirror::dispatch_for(cid).unwrap_or_default() {
                 dispatch(mirror, entity.index(), &value as *const T as *const (), true);
             }
         }
-        seq.store(s.wrapping_add(2), Ordering::Release);
+        drop(held);
 
         if let Some(shared) = &self.change_tracker {
             shared.lock().record_component_change(entity, cid, 0, Vec::new());
         }
         if let Some(journals) = self.change_journals.get() {
-            // Lock-free: staged, drained in order by the next journal access.
+            // Lock-free: staged, drained in order by the next journal access. Only for a
+            // component somebody opened a cursor on; the rest costs one bit test.
             let staged = stripes
                 .staged
                 .get_or_init(|| Arc::clone(&crate::change_journal::lock(journals).staged));
-            if !staged.push(thread_hint(), cid, entity, ComponentChangeKind::Mutated) {
+            if staged.is_watched(cid) && !staged.push(thread_hint(), cid, entity, ComponentChangeKind::Mutated) {
                 self.record_journal(entity, cid, ComponentChangeKind::Mutated);
             }
         }
-        // Inline check first: an unwatched world never crosses the boundary table for this.
-        if self.object_subscriptions.is_none() {
+        if !subscribed {
             return Ok(value);
         }
         if let Some((object, callbacks)) = self.object_subscribers(entity) {
@@ -309,7 +378,7 @@ impl World {
     #[inline]
     pub(crate) fn read_shared<T: SharedPlain>(&self, entity: Entity) -> Result<T, SharedMiss> {
         let slot = self.shared_slot::<T>(component_id::<T>(), entity)?;
-        let seq = self.stripes().of(slot as usize);
+        let seq = &self.stripes().of(entity).seq;
         let mut spins = 0u32;
         loop {
             let s1 = seq.load(Ordering::Acquire);
@@ -450,7 +519,13 @@ impl Gate {
         // No state: the stack address tells threads apart (stacks are megabytes apart).
         let i = thread_hint() & (SHARDS - 1);
         loop {
-            self.shards[i].0.fetch_add(1, Ordering::SeqCst);
+            let before = self.shards[i].0.fetch_add(1, Ordering::SeqCst);
+            if before >= u32::MAX / 2 {
+                // Guards leaked with `mem::forget`: refuse, rather than let the count wrap to
+                // zero while a view is still usable.
+                self.shards[i].0.fetch_sub(1, Ordering::SeqCst);
+                panic!("SharedWorld: too many shared guards held or leaked on one shard");
+            }
             if !self.writer.load(Ordering::SeqCst) {
                 return i;
             }

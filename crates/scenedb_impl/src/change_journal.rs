@@ -151,6 +151,9 @@ pub(crate) trait ChangeJournalsChangeJournalImpl: Sized {
 
 impl ChangeJournalsChangeJournalImpl for ChangeJournals {
      fn open(&mut self, component: ComponentId) -> ChangeCursor {
+        // Watch before draining: a shared write that starts after this is staged and lands
+        // after the cursor's start.
+        self.staged.watch(component);
         self.drain_staged();
         let end = self.journal(component).end();
         ChangeCursor { journals: self.id, component, next: end }
@@ -309,12 +312,11 @@ impl DrainStaged for ChangeJournals {
     #[inline]
     fn drain_staged(&mut self) {
         let staged = Arc::clone(&self.staged);
-        // Bounded: a drain that races steady producers must still end.
-        for _ in 0..16 * 1024 {
-            let Some((component, entity, kind)) = staged.pop() else { break };
-            if let Some(journal) = self.journals.get_mut(&component) {
+        let journals = &mut self.journals;
+        staged.drain(|component, entity, kind| {
+            if let Some(journal) = journals.get_mut(&component) {
                 journal.push(ComponentChange { entity, kind });
             }
-        }
+        });
     }
 }

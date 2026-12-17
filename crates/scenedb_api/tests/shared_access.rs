@@ -145,7 +145,7 @@ fn journal_has_one_entry_per_write_and_never_runs_ahead_of_the_value() {
     let mut seen = vec![0u32; ENTITIES];
     let mut out = Vec::new();
     let mut total = 0usize;
-    while writers.iter().any(|h| !h.is_finished()) || total < ENTITIES * WRITES as usize {
+    let mut drain = |total: &mut usize| {
         out.clear();
         let g = w.shared();
         assert_eq!(g.read_changes(&mut cursor, &mut out), ChangeRead::Complete);
@@ -156,13 +156,18 @@ fn journal_has_one_entry_per_write_and_never_runs_ahead_of_the_value() {
             assert!(v.consistent());
             assert!(v.0[0] >= seen[i], "value {} behind journal count {}", v.0[0], seen[i]);
         }
-        total += out.len();
-        drop(g);
+        *total += out.len();
+    };
+    // Ends when the writers do (a lost entry or a panicked writer fails the final
+    // assertion instead of hanging this loop).
+    while writers.iter().any(|h| !h.is_finished()) {
+        drain(&mut total);
         thread::yield_now();
     }
     for h in writers {
         h.join().unwrap();
     }
+    drain(&mut total);
     assert_eq!(total, ENTITIES * WRITES as usize, "exactly one journal entry per write");
 }
 
@@ -378,4 +383,39 @@ fn exclusive_access_is_not_starved_by_saturating_writers() {
     }
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "exclusive access starved");
     assert!(worst < std::time::Duration::from_millis(50), "worst wait {worst:?}");
+}
+
+#[test]
+fn a_despawned_entitys_row_is_dead_even_with_its_old_generation() {
+    // A despawn frees the slot but leaves its old archetype and row until reused: an entity
+    // value rebuilt from the dead entity's index and the slot's *new* generation must not
+    // reach whatever now lives in that row.
+    let (mut w, es) = world_with(2);
+    let (a, b) = (es[0], es[1]);
+    w.shared_view().write(b, Eight::all(7)).unwrap();
+    w.despawn(a); // b swap-moves into a's old row; a's slot keeps its stale archetype and row
+    let forged = Entity(((a.generation() as u64 + 1) << 32) | a.index() as u64);
+    let v = w.shared_view();
+    assert_eq!(v.read::<Eight>(a), Err(SharedMiss::Dead));
+    assert_eq!(v.read::<Eight>(forged), Err(SharedMiss::Dead));
+    assert_eq!(v.write(forged, Eight::all(9)), Err(SharedMiss::Dead));
+    assert_eq!(v.read::<Eight>(b), Ok(Eight::all(7)));
+}
+
+#[test]
+fn a_panicking_update_does_not_wedge_the_row() {
+    let (w, es) = world_with(1);
+    let w = Arc::new(SharedWorld::new(w));
+    let e = es[0];
+    let w2 = w.clone();
+    let r = thread::spawn(move || {
+        let _ = w2.shared().update::<Eight>(e, |_| panic!("closure failed"));
+    })
+    .join();
+    assert!(r.is_err());
+    // The stripe was released (value unchanged): reading and writing still work.
+    assert_eq!(w.shared().read::<Eight>(e), Ok(Eight::all(0)));
+    w.shared().write(e, Eight::all(3)).unwrap();
+    assert_eq!(w.shared().read::<Eight>(e), Ok(Eight::all(3)));
+    drop(w.exclusive());
 }

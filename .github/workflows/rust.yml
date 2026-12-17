@@ -9,6 +9,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # profiling_impl is built with its SQLite as static C that a Linux shared library does not export or
+  # resolve by itself; the process supplies it (the engine executable does). Tests stand in for it.
+  LD_PRELOAD: /usr/lib/x86_64-linux-gnu/libsqlite3.so.0
+  # Release: a debug build shares generic instances between the shared libraries by symbol, which the
+  # implementation libraries do not resolve standalone.
   # The library tests load scenedb_impl at run time, so each job builds the implementation with the
   # selection it then tests (one selection per job: the shared crates get one hash).
 
@@ -17,24 +22,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Build
-      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --all-targets
+      run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --all-targets
     - name: Run tests
-      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --no-fail-fast
+      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --no-fail-fast
 
   no-default-features:
     # C0 compliance: the core crate must build and pass its tests with zero GPU dependencies.
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Check scenedb_api with no default features
-      run: cargo check -p scenedb_api --no-default-features
+      run: cargo check --release -p scenedb_api --no-default-features
     - name: Build the pair with no default features
-      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --no-default-features --all-targets
+      run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --no-default-features --all-targets
     - name: Test with no default features
-      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --no-default-features --no-fail-fast
+      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --no-default-features --no-fail-fast
 
   gpu-feature:
     # Hosted runners have no GPU: lavapipe (Mesa's CPU Vulkan) gives wgpu an adapter to enumerate.
@@ -42,6 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Install lavapipe (software Vulkan) for headless GPU testing
       run: |
@@ -49,10 +57,10 @@ jobs:
         sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
         vulkaninfo --summary || true
     - name: Build the pair with the gpu feature
-      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --all-targets
+      run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --all-targets
     - name: Test with the gpu feature
       run: >
-        cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --verbose
+        cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --verbose
         --lib
         --test gpu_assets
         --test gpu_derive_field_collision
@@ -75,22 +83,23 @@ jobs:
       # alloc_gate_gpu.rs asserts exact GPU allocation counts, which differ under a software
       # rasterizer; real hardware stays the source of truth for it.
       continue-on-error: true
-      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --test alloc_gate_gpu --verbose
+      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --test alloc_gate_gpu --verbose
 
   all-features:
     # The whole suite with every feature on. The allocation gates compile out under `telemetry`.
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Install lavapipe (software Vulkan) for headless GPU testing
       run: |
         sudo apt-get update
         sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
     - name: Build the pair with every feature
-      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --all-features --all-targets
+      run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-features --all-targets
     - name: Test with all features
-      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --all-features --no-fail-fast --verbose -- --test-threads=1
+      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-features --no-fail-fast --verbose -- --test-threads=1
 
   shared-access:
     # The shared-reference component access (SharedWorld): stress tests, the loom model of the
@@ -98,30 +107,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Build the pair
       run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
     - name: Stress and loom tests
       run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --test shared_access --test shared_loom
     - name: Hammer (torn reads and lost writes fail the job)
-      run: ./target/release/examples/shared_hammer --secs 1 --repeats 1 --writers 1,4
+      run: |
+        export LD_LIBRARY_PATH="$PWD/target/release:$PWD/target/release/deps:$(rustc --print target-libdir)"
+        ./target/release/examples/shared_hammer --secs 1 --repeats 1 --writers 1,4
 
   transport:
     # The real-socket replication transport tests (TCP/UDP loopback, multi-client, reconnect+resync).
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Build the pair
-      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
+      run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
     - name: Run replication transport tests
-      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --test replication_transport --verbose
+      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --test replication_transport --verbose
 
   miri:
     # Dynamic UB detection for the replication module.
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Install nightly toolchain with Miri
       run: rustup toolchain install nightly --component miri
@@ -138,11 +152,15 @@ jobs:
         target: [delta_from_bytes, handshake_from_bytes, replicable_decode, delta_apply]
     steps:
     - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0
     - uses: ./.github/actions/siblings
     - name: Install nightly toolchain
       run: rustup toolchain install nightly
     - name: Install cargo-fuzz
       run: cargo install cargo-fuzz
+    - name: Build the implementation libraries the targets load
+      # Beside the fuzz binaries, where the loader looks (the executable's folder or its parent).
+      run: cargo +nightly build --release --target x86_64-unknown-linux-gnu --target-dir crates/scenedb_api/fuzz/target -p scenedb_api -p scenedb_impl -p profiling_impl
     - name: Fuzz ${{ matrix.target }} for 60s
       working-directory: crates/scenedb_api
       # The ASan runtime inflates resident size past libFuzzer's default limit.
