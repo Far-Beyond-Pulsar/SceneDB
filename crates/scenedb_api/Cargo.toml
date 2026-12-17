@@ -57,8 +57,11 @@ bevy_tasks = { version = "0.19", default-features = false, features = ["multi_th
 hecs = "0.11"
 legion = "0.4"
 shipyard = "0.11"
-flecs_ecs = "0.2"
 rayon = "1"
+
+# Flecs' generated C bindings do not compile on aarch64 (c_char signedness): the comparison skips it there.
+[target.'cfg(not(target_arch = "aarch64"))'.dev-dependencies]
+flecs_ecs = "0.2"
 
 [[example]]
 name = "stress_tui"

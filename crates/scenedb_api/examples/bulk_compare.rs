@@ -157,6 +157,7 @@ struct LegionEight([u32; 8]);
 #[derive(Clone, Copy, shipyard::Component)]
 struct YardEight([u32; 8]);
 
+#[cfg(not(target_arch = "aarch64"))]
 #[derive(Clone, Copy, flecs_ecs::prelude::Component)]
 struct FlecsEight([u32; 8]);
 
@@ -242,6 +243,7 @@ fn others(n: usize, passes: usize, threads: usize, row: &dyn Fn(&str, usize, f64
     }
 
     // Flecs (C library, through its Rust bindings)
+    #[cfg(not(target_arch = "aarch64"))]
     {
         use flecs_ecs::prelude::*;
         let w = World::new();
