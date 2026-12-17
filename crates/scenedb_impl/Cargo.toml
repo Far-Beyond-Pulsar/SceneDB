@@ -43,6 +43,9 @@ wgpu              = { version = "30", optional = true }
 pulsar_scenedb_derive = { path = "../pulsar_scenedb_derive", default-features = false }
 
 [dev-dependencies]
+# Not linked: named so a build can select it (`-p profiling_impl`) in the same graph as the pair, with the
+# same features, which the libraries loaded at run time require.
+profiling_impl = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea" }
 rand = "0.8"
 pollster = "1.0"
 naga = { version = "30", features = ["wgsl-in"] }

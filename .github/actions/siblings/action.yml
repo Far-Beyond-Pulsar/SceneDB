@@ -2,12 +2,9 @@ name: Sibling sources
 description: >
   scenedb_api and the pinned profiler depend on `pulsar_boundary` by the path ../../../pulsar-boundary
   (it lives in Pulsar-Native and has no repository of its own). Put it, and the profiler checkout the
-  [patch] below points at, beside this repository, where those paths reach. Also take the engine's
-  linking rules, which the implementation libraries are built for.
-inputs:
-  profile:
-    description: Extra cargo profile arguments for the profiler build (for example --release)
-    default: ""
+  [patch] below points at, beside this repository, where those paths reach. The profiler's libraries
+  then build in this workspace's graph (scenedb_impl names profiling_impl as a dev-dependency), so the
+  libraries loaded at run time get the same features, hence the same symbol names.
 runs:
   using: composite
   steps:
@@ -16,26 +13,16 @@ runs:
         set -euo pipefail
         root="$(dirname "$GITHUB_WORKSPACE")"
         git clone --depth 1 --filter=blob:none --sparse https://github.com/Far-Beyond-Pulsar/Pulsar-Native "$root/pulsar-native-src"
-        git -C "$root/pulsar-native-src" sparse-checkout set --no-cone /crates/external/pulsar-boundary /.cargo/config.toml
+        git -C "$root/pulsar-native-src" sparse-checkout set --no-cone /crates/external/pulsar-boundary
         cp -r "$root/pulsar-native-src/crates/external/pulsar-boundary" "$root/pulsar-boundary"
         # The profiler revision SceneDB pins (crates/scenedb_api/Cargo.toml); its own path to the
         # boundary crate reaches the same sibling directory.
         rev="$(grep -o 'Pulsar-Profiling", rev = "[0-9a-f]*"' "$GITHUB_WORKSPACE/crates/scenedb_api/Cargo.toml" | head -1 | grep -o '[0-9a-f]\{40\}')"
         git clone --filter=blob:none https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling "$root/pulsar-profiling"
         git -C "$root/pulsar-profiling" checkout -q "$rev"
-        # The engine's linking rules (dynamic std, rpath beside the executable, one definition per
-        # symbol): the implementation libraries are built to load into a process linked the same way.
-        mkdir -p "$GITHUB_WORKSPACE/.cargo"
-        cp "$root/pulsar-native-src/.cargo/config.toml" "$GITHUB_WORKSPACE/.cargo/config.toml"
         cat >> "$GITHUB_WORKSPACE/.cargo/config.toml" <<'TOML'
 
         [patch."https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"]
         profiling_api = { path = "../pulsar-profiling/crates/profiling_api" }
+        profiling_impl = { path = "../pulsar-profiling/crates/profiling_impl" }
         TOML
-    - shell: bash
-      # The profiler's implementation library, which scenedb_impl loads at run time: built into this
-      # checkout's target directory, beside the pair, with the same profile.
-      run: |
-        set -euo pipefail
-        root="$(dirname "$GITHUB_WORKSPACE")"
-        cargo build --manifest-path "$root/pulsar-profiling/Cargo.toml" -p profiling_impl --target-dir "$GITHUB_WORKSPACE/target" ${{ inputs.profile }}

@@ -19,9 +19,9 @@ jobs:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/siblings
     - name: Build
-      run: cargo build -p scenedb_api -p scenedb_impl -p pulsar_scenedb_derive --all-targets
+      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --all-targets
     - name: Run tests
-      run: cargo test -p scenedb_api -p scenedb_impl -p pulsar_scenedb_derive --no-fail-fast
+      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --no-fail-fast
 
   no-default-features:
     # C0 compliance: the core crate must build and pass its tests with zero GPU dependencies.
@@ -32,9 +32,9 @@ jobs:
     - name: Check scenedb_api with no default features
       run: cargo check -p scenedb_api --no-default-features
     - name: Build the pair with no default features
-      run: cargo build -p scenedb_api -p scenedb_impl --no-default-features --all-targets
+      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --no-default-features --all-targets
     - name: Test with no default features
-      run: cargo test -p scenedb_api -p scenedb_impl --no-default-features --no-fail-fast
+      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --no-default-features --no-fail-fast
 
   gpu-feature:
     # Hosted runners have no GPU: lavapipe (Mesa's CPU Vulkan) gives wgpu an adapter to enumerate.
@@ -49,10 +49,10 @@ jobs:
         sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
         vulkaninfo --summary || true
     - name: Build the pair with the gpu feature
-      run: cargo build -p scenedb_api -p scenedb_impl --features scenedb_impl/gpu --all-targets
+      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --all-targets
     - name: Test with the gpu feature
       run: >
-        cargo test -p scenedb_api -p scenedb_impl --features scenedb_impl/gpu --verbose
+        cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --verbose
         --lib
         --test gpu_assets
         --test gpu_derive_field_collision
@@ -75,7 +75,7 @@ jobs:
       # alloc_gate_gpu.rs asserts exact GPU allocation counts, which differ under a software
       # rasterizer; real hardware stays the source of truth for it.
       continue-on-error: true
-      run: cargo test -p scenedb_api -p scenedb_impl --features scenedb_impl/gpu --test alloc_gate_gpu --verbose
+      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --features scenedb_impl/gpu --test alloc_gate_gpu --verbose
 
   all-features:
     # The whole suite with every feature on. The allocation gates compile out under `telemetry`.
@@ -88,9 +88,9 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
     - name: Build the pair with every feature
-      run: cargo build -p scenedb_api -p scenedb_impl --all-features --all-targets
+      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --all-features --all-targets
     - name: Test with all features
-      run: cargo test -p scenedb_api -p scenedb_impl --all-features --no-fail-fast --verbose -- --test-threads=1
+      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --all-features --no-fail-fast --verbose -- --test-threads=1
 
   shared-access:
     # The shared-reference component access (SharedWorld): stress tests, the loom model of the
@@ -99,14 +99,12 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/siblings
-      with:
-        profile: --release
     - name: Build the pair
-      run: cargo build --release -p scenedb_api -p scenedb_impl --all-targets
+      run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
     - name: Stress and loom tests
-      run: cargo test --release -p scenedb_api -p scenedb_impl --test shared_access --test shared_loom
+      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --test shared_access --test shared_loom
     - name: Hammer (torn reads and lost writes fail the job)
-      run: cargo run --release -p scenedb_api --example shared_hammer -- --secs 1 --repeats 1 --writers 1,4
+      run: ./target/release/examples/shared_hammer --secs 1 --repeats 1 --writers 1,4
 
   transport:
     # The real-socket replication transport tests (TCP/UDP loopback, multi-client, reconnect+resync).
@@ -115,9 +113,9 @@ jobs:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/siblings
     - name: Build the pair
-      run: cargo build -p scenedb_api -p scenedb_impl --all-targets
+      run: cargo build -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
     - name: Run replication transport tests
-      run: cargo test -p scenedb_api -p scenedb_impl --test replication_transport --verbose
+      run: cargo test -p scenedb_api -p scenedb_impl -p profiling_impl --test replication_transport --verbose
 
   miri:
     # Dynamic UB detection for the replication module.
@@ -152,25 +150,3 @@ jobs:
     - name: Upload crash corpus on failure
       if: failure()
       uses: actions/upload-artifact@v4
-      with:
-        name: fuzz-crash-${{ matrix.target }}
-        path: crates/scenedb_api/fuzz/artifacts/${{ matrix.target }}
-
-  bench:
-    # The replication benchmarks, with the criterion HTML report as an artifact for trend-watching.
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v4
-    - uses: ./.github/actions/siblings
-    - name: Run replication benchmarks
-      run: cargo bench -p scenedb_api --no-default-features --bench replication_bench | tee bench_output.txt
-    - name: Upload criterion HTML report
-      uses: actions/upload-artifact@v4
-      with:
-        name: criterion-report
-        path: target/criterion
-    - name: Upload raw benchmark output
-      uses: actions/upload-artifact@v4
-      with:
-        name: bench-output
-        path: bench_output.txt
