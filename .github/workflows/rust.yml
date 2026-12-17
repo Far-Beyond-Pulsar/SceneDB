@@ -118,6 +118,23 @@ jobs:
         export LD_LIBRARY_PATH="$PWD/target/release:$PWD/target/release/deps:$(rustc --print target-libdir)"
         ./target/release/examples/shared_hammer --secs 1 --repeats 1 --writers 1,4
 
+  shared-access-arm64:
+    # The same stress tests and hammer on a weakly ordered CPU (aarch64): the seqlock and gate
+    # orderings are only proven right where the hardware actually reorders.
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
+    - uses: ./.github/actions/siblings
+    - name: Build the pair
+      run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
+    - name: Stress and loom tests
+      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --test shared_access --test shared_loom
+    - name: Hammer (torn reads and lost writes fail the job)
+      run: |
+        export LD_LIBRARY_PATH="$PWD/target/release:$PWD/target/release/deps:$(rustc --print target-libdir)"
+        ./target/release/examples/shared_hammer --secs 1 --repeats 1 --writers 1,4
+
   transport:
     # The real-socket replication transport tests (TCP/UDP loopback, multi-client, reconnect+resync).
     runs-on: ubuntu-latest
