@@ -26,3 +26,6 @@ runs:
         profiling_api = { path = "../pulsar-profiling/crates/profiling_api" }
         profiling_impl = { path = "../pulsar-profiling/crates/profiling_impl" }
         TOML
+        # The fuzz targets link the profiler's implementation in (the library cannot be built to match a
+        # sanitizer-flagged binary): give the pinned checkout an rlib to link.
+        sed -i 's/^crate-type = \["cdylib"\]/crate-type = ["cdylib", "rlib"]/' "$root/pulsar-profiling/crates/profiling_impl/Cargo.toml"

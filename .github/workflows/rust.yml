@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - run: sudo apt-get install -y libsqlite3-0
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
     - uses: ./.github/actions/siblings
     - name: Build
       run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --all-targets
@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - run: sudo apt-get install -y libsqlite3-0
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
     - uses: ./.github/actions/siblings
     - name: Check scenedb_api with no default features
       run: cargo check --release -p scenedb_api --no-default-features
@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - run: sudo apt-get install -y libsqlite3-0
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
     - uses: ./.github/actions/siblings
     - name: Install lavapipe (software Vulkan) for headless GPU testing
       run: |
@@ -90,7 +90,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - run: sudo apt-get install -y libsqlite3-0
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
     - uses: ./.github/actions/siblings
     - name: Install lavapipe (software Vulkan) for headless GPU testing
       run: |
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - run: sudo apt-get install -y libsqlite3-0
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
     - uses: ./.github/actions/siblings
     - name: Build the pair
       run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
@@ -123,7 +123,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - run: sudo apt-get install -y libsqlite3-0
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
     - uses: ./.github/actions/siblings
     - name: Build the pair
       run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl --all-targets
@@ -138,11 +138,8 @@ jobs:
     # Coverage-guided fuzzing bounded to a wall-clock budget per target. Cannot run on Windows; this
     # Linux runner is where the targets execute.
     #
-    # Not gating: three of the four targets call into scenedb_impl, a library the API loads at run time,
-    # and cargo-fuzz builds with its own RUSTFLAGS (sanitizer, no prefer-dynamic), so the implementation
-    # cannot be built to match the fuzz binary from here. The fuzz crate needs the implementation linked
-    # in as an rlib first; until then a red target here says nothing about the decoders.
-    continue-on-error: true
+    # The targets link scenedb_impl and the profiler's implementation in (rlibs, installed by hand in each
+    # target): cargo-fuzz builds with its own RUSTFLAGS, so a library loaded at run time could not match.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -150,7 +147,7 @@ jobs:
         target: [delta_from_bytes, handshake_from_bytes, replicable_decode, delta_apply]
     steps:
     - uses: actions/checkout@v4
-    - run: sudo apt-get install -y libsqlite3-0
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
     - uses: ./.github/actions/siblings
     - name: Install nightly toolchain
       run: rustup toolchain install nightly

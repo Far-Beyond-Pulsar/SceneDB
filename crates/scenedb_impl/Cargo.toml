@@ -5,7 +5,8 @@ edition = "2021"
 description = "SceneDB's implementation: every non-generic body and all state, loaded by scenedb_api at run time. Nothing depends on it."
 
 [lib]
-crate-type = ["cdylib"]
+# The rlib lets a program that fuzzes or tests the API link the implementation in (`install_static`).
+crate-type = ["cdylib", "rlib"]
 
 # The same features as the API, forwarding to it, and gating the same dependencies. The build must
 # give this crate the set the rest of the build gives the API (tools/plugin_builder does); a
