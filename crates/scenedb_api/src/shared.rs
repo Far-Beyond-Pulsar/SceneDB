@@ -200,7 +200,11 @@ fn lock_stripe(seq: &AtomicU64) -> u64 {
         }
         spins += 1;
         if spins < 512 {
-            std::hint::spin_loop();
+            // Short exponential backoff (capped at 16 pauses): contenders on one hot row stop hammering its
+            // cache line, without holding the shared gate long enough to show in the frame thread's wait.
+            for _ in 0..(1u32 << spins.min(4)) {
+                std::hint::spin_loop();
+            }
         } else {
             std::thread::yield_now();
         }
@@ -304,6 +308,22 @@ impl World {
             crate::handle_ledger::collect_fn_for(cid).is_none(),
             "a SharedPlain component must hold no handles"
         );
+        Ok(unsafe { self.commit_shared::<T>(cid, slot, entity, f) })
+    }
+
+    /// The write itself, once the row is resolved: stripe, store, hooks.
+    ///
+    /// # Safety
+    /// As [`World::update_shared`]; `slot` is `entity`'s `T` as `shared_slot` returned it for this world,
+    /// with no structural change since.
+    #[inline]
+    pub(crate) unsafe fn commit_shared<T: SharedPlain>(
+        &self,
+        cid: ComponentId,
+        slot: *mut T,
+        entity: Entity,
+        f: impl FnOnce(&mut T),
+    ) -> T {
         let stripes = self.stripes();
         let stripe = stripes.of(entity);
         // Subscriptions are told in commit order: the ordering flag is taken before the
@@ -341,12 +361,20 @@ impl World {
             let staged = stripes
                 .staged
                 .get_or_init(|| Arc::clone(&crate::change_journal::lock(journals).staged));
-            if staged.is_watched(cid) && !staged.push(thread_hint(), cid, entity, ComponentChangeKind::Mutated) {
-                self.record_journal(entity, cid, ComponentChangeKind::Mutated);
+            if staged.is_watched(cid) {
+                let lane = thread_hint();
+                // Never take the journals' lock here: this runs inside the shared gate, and a drain of a
+                // full lane under it is what made the frame wait 150 us. A lane that stays full means the
+                // backlog exceeds the ring; the cursors are told to rescan, as for any lagging reader.
+                if !staged.push(lane, cid, entity, ComponentChangeKind::Mutated)
+                    && !staged.push_waiting(lane, cid, entity, ComponentChangeKind::Mutated)
+                {
+                    staged.mark_overflow();
+                }
             }
         }
         if !subscribed {
-            return Ok(value);
+            return value;
         }
         if let Some((object, callbacks)) = self.object_subscribers(entity) {
             crate::object_subscriptions::deliver(
@@ -360,7 +388,7 @@ impl World {
                 },
             );
         }
-        Ok(value)
+        value
     }
 
     /// Overwrite `entity`'s `T` in place under a shared borrow.
@@ -661,4 +689,112 @@ impl SharedWorld {
 fn thread_hint() -> usize {
     let marker = 0u8;
     ((&marker as *const u8 as usize >> 12).wrapping_mul(0x9E37_79B9)) >> 7
+}
+
+// ---------------------------------------------------------------------------
+// Resolved slots
+// ---------------------------------------------------------------------------
+
+/// One entity's `T`, looked up once and written many times.
+///
+/// [`SharedView::write`] resolves the row (entity table, archetype, column, a type check) on every call. A
+/// slot does that once; each write after it is the stripe, the store and the hooks. It borrows the view it was
+/// made from, and structural changes need `&mut World`, so the row cannot move while a slot is alive: no
+/// revalidation is needed and none is done.
+///
+/// ```ignore
+/// let g = world.shared();
+/// let slot = g.slot::<Transform>(entity)?;
+/// for t in updates { slot.write(t); }
+/// ```
+pub struct SharedSlot<'v, T: SharedPlain> {
+    world: &'v World,
+    cid: ComponentId,
+    ptr: *mut T,
+    entity: Entity,
+}
+
+// SAFETY: a slot only performs the striped shared write/read, which is what makes them thread-safe.
+unsafe impl<T: SharedPlain + Send> Send for SharedSlot<'_, T> {}
+unsafe impl<T: SharedPlain + Send> Sync for SharedSlot<'_, T> {}
+
+impl<'v, T: SharedPlain> SharedSlot<'v, T> {
+    /// Overwrite the value.
+    #[inline]
+    pub fn write(&self, value: T) {
+        // SAFETY: the view offers no plain read; `ptr` was resolved against this world and the borrow
+        // excludes structural change.
+        unsafe { self.world.commit_shared::<T>(self.cid, self.ptr, self.entity, |v| *v = value) };
+    }
+
+    /// Read-modify-write; `f` runs inside the row's stripe. Returns the value written.
+    #[inline]
+    pub fn update(&self, f: impl FnOnce(&mut T)) -> T {
+        unsafe { self.world.commit_shared::<T>(self.cid, self.ptr, self.entity, f) }
+    }
+
+    /// A consistent copy of the value.
+    #[inline]
+    pub fn read(&self) -> T {
+        self.world.read_resolved::<T>(self.ptr, self.entity)
+    }
+
+    #[inline]
+    pub fn entity(&self) -> Entity {
+        self.entity
+    }
+}
+
+impl World {
+    #[inline]
+    fn read_resolved<T: SharedPlain>(&self, slot: *mut T, entity: Entity) -> T {
+        let seq = &self.stripes().of(entity).seq;
+        let mut spins = 0u32;
+        loop {
+            let s1 = seq.load(Ordering::Acquire);
+            if s1 & 1 == 0 {
+                let copy = unsafe { load_atomic::<T>(slot) };
+                fence(Ordering::Acquire);
+                if seq.load(Ordering::Relaxed) == s1 {
+                    return unsafe { copy.assume_init() };
+                }
+            }
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+impl SharedView {
+    /// Look up `entity`'s `T` once, for repeated writes and reads; see [`SharedSlot`].
+    #[inline]
+    pub fn slot<T: SharedPlain>(&self, entity: Entity) -> Result<SharedSlot<'_, T>, SharedMiss> {
+        let cid = component_id::<T>();
+        let ptr = self.0.shared_slot::<T>(cid, entity)?;
+        Ok(SharedSlot { world: &self.0, cid, ptr, entity })
+    }
+}
+
+impl SharedWorld {
+    /// Overwrite many entities' `T` with one gate entry per chunk of 64, instead of one per write.
+    ///
+    /// Entering and leaving the shared gate costs two atomic read-modify-writes, which on a fast write is
+    /// most of its price. A chunk is short enough that an exclusive taker (the frame) waits for at most 64
+    /// writes. Returns how many entities were skipped because they were dead or lacked a `T`.
+    pub fn write_many<T: SharedPlain>(&self, items: &[(Entity, T)]) -> usize {
+        let mut missed = 0;
+        for chunk in items.chunks(64) {
+            let g = self.shared();
+            for &(e, v) in chunk {
+                if g.write(e, v).is_err() {
+                    missed += 1;
+                }
+            }
+        }
+        missed
+    }
 }

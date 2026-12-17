@@ -318,5 +318,11 @@ impl DrainStaged for ChangeJournals {
                 journal.push(ComponentChange { entity, kind });
             }
         });
+        if staged.take_overflow() {
+            for journal in journals.values_mut() {
+                journal.first = journal.end();
+                journal.entries.clear();
+            }
+        }
     }
 }

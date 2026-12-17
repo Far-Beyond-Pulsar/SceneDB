@@ -124,7 +124,7 @@ unsafe impl SharedPlain for u32x4 {}
 #[test]
 fn journal_has_one_entry_per_write_and_never_runs_ahead_of_the_value() {
     const ENTITIES: usize = 8;
-    const WRITES: u32 = 4_000; // x ENTITIES stays well under the journal ring
+    const WRITES: u32 = 400; // even if every writer shares one lane, ENTITIES x WRITES fits in it
     let (w, es) = world_with(ENTITIES);
     let mut cursor = w.open_change_cursor::<Eight>();
     let w = Arc::new(SharedWorld::new(w));
@@ -286,27 +286,40 @@ fn journal_order_is_exact_across_shared_and_exclusive_writes() {
 }
 
 #[test]
-fn a_full_staging_queue_falls_back_without_losing_or_reordering() {
-    // More writes than the staging queue holds, with no read in between.
+fn a_backlog_the_staging_lanes_cannot_hold_is_reported_as_overflow_never_silently_dropped() {
+    // One thread uses one lane: more writes than a lane holds, with no read in between.
     let (w, es) = world_with(1);
     let mut cursor = w.open_change_cursor::<Eight>();
-    let w = Arc::new(SharedWorld::new(w));
-    let hs: Vec<_> = (0..4)
-        .map(|_| {
-            let (w, e) = (w.clone(), es[0]);
-            thread::spawn(move || {
-                for k in 0..5_000u32 {
-                    w.shared().write(e, Eight::all(k)).unwrap();
-                }
-            })
-        })
-        .collect();
-    for h in hs {
-        h.join().unwrap();
+    let w = SharedWorld::new(w);
+    let lane = pulsar_scenedb::change_journal::StagedChanges::LANE_CAPACITY as u32;
+    for k in 0..lane * 2 {
+        w.shared().write(es[0], Eight::all(k)).unwrap();
+    }
+    let mut out = Vec::new();
+    assert_eq!(
+        w.shared().read_changes(&mut cursor, &mut out),
+        ChangeRead::Overflowed,
+        "records were dropped: the reader must be told to rescan"
+    );
+    // After the rescan the cursor follows exactly again.
+    w.shared().write(es[0], Eight::all(1)).unwrap();
+    out.clear();
+    assert_eq!(w.shared().read_changes(&mut cursor, &mut out), ChangeRead::Complete);
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn a_backlog_within_one_lane_is_read_whole_and_in_order() {
+    let (w, es) = world_with(1);
+    let mut cursor = w.open_change_cursor::<Eight>();
+    let w = SharedWorld::new(w);
+    let n = pulsar_scenedb::change_journal::StagedChanges::LANE_CAPACITY as u32 / 2;
+    for k in 0..n {
+        w.shared().write(es[0], Eight::all(k)).unwrap();
     }
     let mut out = Vec::new();
     assert_eq!(w.shared().read_changes(&mut cursor, &mut out), ChangeRead::Complete);
-    assert_eq!(out.len(), 20_000);
+    assert_eq!(out.len(), n as usize);
 }
 
 // ---- values that are not whole words ---------------------------------------
@@ -418,4 +431,39 @@ fn a_panicking_update_does_not_wedge_the_row() {
     w.shared().write(e, Eight::all(3)).unwrap();
     assert_eq!(w.shared().read::<Eight>(e), Ok(Eight::all(3)));
     drop(w.exclusive());
+}
+
+#[test]
+fn par_for_each_visits_every_row_once_across_archetypes() {
+    #[derive(Clone, Copy)]
+    struct A(u32);
+    #[derive(Clone, Copy)]
+    struct B(u32);
+    let mut w = World::new();
+    let mut n = 0;
+    for i in 0..40_000u32 {
+        let e = w.spawn();
+        w.insert(e, A(i));
+        if i % 3 == 0 {
+            w.insert(e, B(0)); // a second archetype
+        }
+        n += 1;
+    }
+    w.par_for_each::<&mut A>(4, |a| a.0 += 1);
+    let mut seen = 0u64;
+    let mut sum = 0u64;
+    for a in w.query_items::<&A>() {
+        seen += 1;
+        sum += a.0 as u64;
+    }
+    assert_eq!(seen, n);
+    assert_eq!(sum, (0..40_000u64).map(|i| i + 1).sum::<u64>(), "every row incremented exactly once");
+    let mut bs = 0;
+    w.par_for_each::<(&mut A, &B)>(0, |(a, _)| {
+        a.0 += 1;
+    });
+    for (_, (_, _)) in w.query::<(&A, &B)>() {
+        bs += 1;
+    }
+    assert_eq!(bs, 13_334);
 }

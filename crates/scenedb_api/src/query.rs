@@ -487,3 +487,225 @@ impl World {
         QueryItemsIter::new(self)
     }
 }
+
+/// A resolved fetch handed to worker threads. The rows each thread touches are disjoint and the world is
+/// exclusively borrowed for the call, so sharing the base pointers is sound.
+struct Shared<F>(F);
+// SAFETY: see the type's doc; `World::par_for_each` is the only user.
+unsafe impl<F> Send for Shared<F> {}
+unsafe impl<F> Sync for Shared<F> {}
+
+/// Rows a worker claims at a time: large enough that claiming is noise, small enough to balance.
+const PAR_CHUNK_ROWS: usize = 4096;
+
+impl World {
+    /// Run `f` on every item matching `Q`, split across `threads` OS threads (`0` means one per available core).
+    ///
+    /// The world is borrowed exclusively for the call, so the items are ordinary unaliased `&mut`/`&` references
+    /// and `f` needs no synchronisation of its own. Rows are handed out in chunks of 4096 from one shared counter,
+    /// across archetypes, so an uneven archetype split still balances. The call returns when every row has been
+    /// visited; the order is unspecified. Threads are scoped to the call (no pool is kept), so use this for passes
+    /// over many rows, not for a handful.
+    ///
+    /// ```
+    /// use pulsar_scenedb::World;
+    /// # struct Pos(f32);
+    /// # let mut world = World::new();
+    /// world.par_for_each::<&mut Pos>(0, |p| p.0 += 1.0);
+    /// ```
+    pub fn par_for_each<'w, Q>(&'w mut self, threads: usize, f: impl Fn(Q::Item) + Sync)
+    where
+        Q: WorldQuery<'w>,
+        Q::Item: Send,
+    {
+        let archetypes: &'w [crate::archetype::Archetype] = &self.archetypes;
+        let mut segments: Vec<(Shared<Q::Fetch>, usize)> = Vec::new();
+        let mut chunks: Vec<(u32, usize, usize)> = Vec::new();
+        for arch in archetypes {
+            let len = arch.entities.len();
+            if len == 0 || !Q::matches(arch) {
+                continue;
+            }
+            // SAFETY: `matches` was just checked on this archetype.
+            let fetch = unsafe { Q::init_fetch(arch) };
+            let seg = segments.len() as u32;
+            segments.push((Shared(fetch), len));
+            let mut start = 0;
+            while start < len {
+                let end = (start + PAR_CHUNK_ROWS).min(len);
+                chunks.push((seg, start, end));
+                start = end;
+            }
+        }
+        let threads = if threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            threads
+        }
+        .min(chunks.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            // Capture the wrappers whole, not their raw-pointer fields (edition 2021 closure captures).
+            let segments = &segments;
+            loop {
+                let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(seg, start, end)) = chunks.get(c) else { break };
+                let fetch = segments[seg as usize].0 .0;
+                for row in start..end {
+                    // SAFETY: `fetch` came from `init_fetch` on the archetype this segment names, `row < len`,
+                    // and chunks are disjoint row ranges, so no two items alias.
+                    f(unsafe { Q::fetch(fetch, row) });
+                }
+            }
+        };
+        if threads <= 1 {
+            work();
+            return;
+        }
+        if pool::get().run(threads - 1, &work) {
+            return;
+        }
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                s.spawn(&work);
+            }
+            work();
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The worker pool behind `par_for_each`
+// ---------------------------------------------------------------------------
+
+/// Parked worker threads, created on the first parallel pass and kept: starting eight threads costs about as
+/// much as a pass over a million rows, so a per-call spawn would erase the gain.
+mod pool {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    type Job = *const (dyn Fn() + Sync);
+
+    struct State {
+        generation: u64,
+        job: Option<Job>,
+        /// Workers that may still join the current job.
+        joiners: usize,
+    }
+    struct Inner {
+        state: Mutex<State>,
+        wake: Condvar,
+        /// Workers inside the current job.
+        running: AtomicUsize,
+        /// Mirror of `State::generation`, so idle workers spin on a plain load instead of the mutex.
+        gen_hint: std::sync::atomic::AtomicU64,
+        panicked: std::sync::atomic::AtomicBool,
+        /// One job at a time; a second caller runs on scoped threads instead of waiting.
+        busy: Mutex<()>,
+    }
+    // SAFETY: `Job` is only dereferenced between `run`'s publish and its wait for `running == 0`.
+    unsafe impl Send for Inner {}
+    unsafe impl Sync for Inner {}
+
+    pub struct Pool {
+        inner: Arc<Inner>,
+        pub workers: usize,
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+
+    pub fn get() -> &'static Pool {
+        POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1);
+            let inner = Arc::new(Inner {
+                state: Mutex::new(State { generation: 0, job: None, joiners: 0 }),
+                wake: Condvar::new(),
+                running: AtomicUsize::new(0),
+                gen_hint: std::sync::atomic::AtomicU64::new(0),
+                panicked: std::sync::atomic::AtomicBool::new(false),
+                busy: Mutex::new(()),
+            });
+            for i in 0..workers {
+                let inner = Arc::clone(&inner);
+                std::thread::Builder::new()
+                    .name(format!("scenedb-par-{i}"))
+                    .spawn(move || worker(&inner))
+                    .expect("scenedb: cannot start a parallel-query worker");
+            }
+            Pool { inner, workers }
+        })
+    }
+
+    fn worker(inner: &Inner) {
+        let mut seen = 0u64;
+        loop {
+            let job = {
+                let mut st = inner.state.lock().unwrap();
+                // Short spin first: the next pass of a frame usually follows within microseconds.
+                loop {
+                    if st.generation != seen {
+                        break;
+                    }
+                    drop(st);
+                    let mut woke = false;
+                    for _ in 0..4000 {
+                        std::hint::spin_loop();
+                        if inner.gen_hint.load(Ordering::Acquire) != seen {
+                            woke = true;
+                            break;
+                        }
+                    }
+                    st = inner.state.lock().unwrap();
+                    if !woke && st.generation == seen {
+                        st = inner.wake.wait(st).unwrap();
+                    }
+                }
+                seen = st.generation;
+                if st.joiners == 0 {
+                    continue;
+                }
+                st.joiners -= 1;
+                inner.running.fetch_add(1, Ordering::AcqRel);
+                st.job
+            };
+            if let Some(job) = job {
+                // SAFETY: `run` keeps the closure alive until `running` returns to zero.
+                let f = unsafe { &*job };
+                if catch_unwind(AssertUnwindSafe(f)).is_err() {
+                    inner.panicked.store(true, Ordering::Release);
+                }
+            }
+            inner.running.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    impl Pool {
+        /// Run `f` on the calling thread and on up to `extra` pool workers; returns when all have finished.
+        /// `false` if the pool is already running another job (the caller should use its own threads).
+        pub fn run(&self, extra: usize, f: &(dyn Fn() + Sync)) -> bool {
+            let Ok(_busy) = self.inner.busy.try_lock() else { return false };
+            let extra = extra.min(self.workers);
+            {
+                let mut st = self.inner.state.lock().unwrap();
+                st.generation += 1;
+                self.inner.gen_hint.store(st.generation, Ordering::Release);
+                // SAFETY: lifetime erased; see `Inner`'s Send impl. The wait below outlives every use.
+                st.job = Some(unsafe { std::mem::transmute::<&(dyn Fn() + Sync), Job>(f) });
+                st.joiners = extra;
+            }
+            self.inner.wake.notify_all();
+            let own = catch_unwind(AssertUnwindSafe(f));
+            // Stop late joiners, then wait for those inside.
+            self.inner.state.lock().unwrap().joiners = 0;
+            while self.inner.running.load(Ordering::Acquire) != 0 {
+                std::hint::spin_loop();
+            }
+            self.inner.state.lock().unwrap().job = None;
+            if self.inner.panicked.swap(false, Ordering::AcqRel) || own.is_err() {
+                panic!("a parallel query closure panicked");
+            }
+            true
+        }
+    }
+}

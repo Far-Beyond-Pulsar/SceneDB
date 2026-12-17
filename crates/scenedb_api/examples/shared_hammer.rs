@@ -51,6 +51,15 @@ trait Backend: Sync + Send {
     /// Exclusive pass over every entity; returns (lock wait ns, consistent).
     fn frame(&self, entities: usize, hold: Duration) -> (u64, bool);
     fn value(&self, ent: usize) -> [u32; 8];
+    /// How many writes one call may carry (1: the backend has no batch path).
+    fn batch(&self) -> usize {
+        1
+    }
+    fn write_run(&self, run: &[(usize, u32)]) {
+        for &(e, v) in run {
+            self.write(e, v);
+        }
+    }
 }
 
 fn hold_for(d: Duration) {
@@ -103,13 +112,14 @@ impl Backend for SceneLocked {
 // ---- SceneDB, new: SharedWorld, read lock + write_shared -------------------
 
 struct SceneShared {
+    batched: bool,
     w: SharedWorld,
     es: Vec<Entity>,
     /// With a journal: the frame thread (the renderer) drains it every frame, as a real consumer does.
     cursor: Mutex<Option<pulsar_scenedb::ChangeCursor>>,
 }
 impl SceneShared {
-    fn new(n: usize, journal: bool) -> Self {
+    fn new(n: usize, journal: bool, batched: bool) -> Self {
         let mut w = World::new();
         let es: Vec<_> = (0..n)
             .map(|_| {
@@ -123,10 +133,20 @@ impl SceneShared {
             // The frame thread drains it every frame (a renderer-like consumer).
             cursor = Some(w.open_change_cursor::<Eight>());
         }
-        Self { w: SharedWorld::new(w), es, cursor: Mutex::new(cursor) }
+        Self { batched, w: SharedWorld::new(w), es, cursor: Mutex::new(cursor) }
     }
 }
 impl Backend for SceneShared {
+    fn batch(&self) -> usize {
+        if self.batched { 32 } else { 1 }
+    }
+    fn write_run(&self, run: &[(usize, u32)]) {
+        let mut items = [(self.es[0], Eight(all(0))); 32];
+        for (slot, &(e, v)) in items.iter_mut().zip(run) {
+            *slot = (self.es[e], Eight(all(v)));
+        }
+        self.w.write_many(&items[..run.len().min(32)]);
+    }
     #[inline]
     fn write(&self, ent: usize, v: u32) {
         self.w.shared().write(self.es[ent], Eight(all(v))).unwrap();
@@ -301,7 +321,27 @@ fn run(name: &'static str, b: Arc<dyn Backend>, mode: Mode, writers: usize, enti
                 let mut lat = Vec::with_capacity(1 << 16);
                 let (mut n, mut k) = (0u64, 0usize);
                 start.wait();
+                let bsz = b.batch();
+                let mut run: Vec<(usize, u32)> = Vec::with_capacity(bsz);
                 while !stop.load(Ordering::Relaxed) {
+                    if bsz > 1 {
+                        run.clear();
+                        for _ in 0..bsz {
+                            let slot = k % per_writer;
+                            let ent = if mode == Mode::Hot { 0 } else { t * per_writer + slot };
+                            n += 1;
+                            let v = (n as u32).wrapping_add(t as u32 * 0x1000_0000) | 1;
+                            run.push((ent, v));
+                            last[slot] = v;
+                            k += 1;
+                        }
+                        let t0 = Instant::now();
+                        b.write_run(&run);
+                        if lat.len() < (1 << 16) {
+                            lat.push(t0.elapsed().as_nanos() as u64 / bsz as u64);
+                        }
+                        continue;
+                    }
                     let slot = k % per_writer;
                     let ent = if mode == Mode::Hot { 0 } else { t * per_writer + slot };
                     n += 1;
@@ -427,6 +467,7 @@ fn main() {
                 "scenedb write-lock (before)",
                 "scenedb shared (new)",
                 "scenedb shared + journal",
+                "scenedb shared, batched writes",
                 "bevy_ecs RwLock<World>",
                 "raw seqlock, no ECS, no lock",
             ];
@@ -436,9 +477,10 @@ fn main() {
                     .map(|_| {
                         let b: Arc<dyn Backend> = match idx {
                             0 => Arc::new(SceneLocked::new(entities)),
-                            1 => Arc::new(SceneShared::new(entities, false)),
-                            2 => Arc::new(SceneShared::new(entities, true)),
-                            3 => Arc::new(BevyLocked::new(entities)),
+                            1 => Arc::new(SceneShared::new(entities, false, false)),
+                            2 => Arc::new(SceneShared::new(entities, true, false)),
+                            3 => Arc::new(SceneShared::new(entities, false, true)),
+                            4 => Arc::new(BevyLocked::new(entities)),
                             _ => Arc::new(RawSeqlock::new(entities)),
                         };
                         run(name, b, mode, w, entities, secs)

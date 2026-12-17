@@ -169,8 +169,8 @@ pulsar_boundary::boundary! {
 /// journals first. Records are spread over [`Self::LANES`] bounded
 /// multi-producer queues by the pushing thread, so concurrent writers do
 /// not share a counter. A producer
-/// that finds its lane full falls back to the mutex, which drains before it
-/// appends. Across lanes only the order of `Mutated` records among themselves
+/// that finds its lane full waits a bounded moment and then drops the record
+/// and flags an overflow: every cursor's next read returns `Overflowed`. Across lanes only the order of `Mutated` records among themselves
 /// is unspecified (they are all the same kind); every shared record is drained before
 /// any other kind of record is appended, so insert/mutate/remove order of an
 /// entity is exact.
@@ -183,6 +183,9 @@ pub struct StagedChanges {
     /// One bit per component id below [`Self::WATCHED_IDS`]: a cursor was opened on it.
     /// Larger ids are treated as watched.
     watched: Box<[std::sync::atomic::AtomicU64]>,
+    /// A lane stayed full: records were dropped. The next drain turns that into an overflow for every
+    /// cursor (they rescan), exactly as a reader that lagged behind the journal ring is told.
+    overflow: std::sync::atomic::AtomicBool,
 }
 
 struct StagedLane {
@@ -202,13 +205,14 @@ struct StagedSlot {
 
 impl StagedChanges {
     pub const LANES: usize = 16;
-    pub const LANE_CAPACITY: usize = 512;
+    pub const LANE_CAPACITY: usize = 4096;
     pub const WATCHED_IDS: usize = 1024;
 
     pub fn new() -> Self {
         Self {
             lanes: std::sync::OnceLock::new(),
             active: std::sync::atomic::AtomicBool::new(false),
+            overflow: std::sync::atomic::AtomicBool::new(false),
             watched: (0..Self::WATCHED_IDS / 64).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         }
     }
@@ -274,6 +278,33 @@ impl StagedChanges {
         }
     }
 
+    /// [`push`](Self::push), but when the lane is full wait a bounded time (tens of microseconds) for a
+    /// consumer to make room. `false` means the backlog really exceeds what the journal ring would hold.
+    pub fn push_waiting(&self, lane_hint: usize, component: ComponentId, entity: Entity, kind: ComponentChangeKind) -> bool {
+        for _ in 0..64u32 {
+            if self.push(lane_hint, component, entity, kind) {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Record that staged records were dropped because a lane stayed full.
+    #[inline]
+    pub fn mark_overflow(&self) {
+        use std::sync::atomic::Ordering::*;
+        self.active.store(true, Release);
+        if !self.overflow.load(Relaxed) {
+            self.overflow.store(true, Release);
+        }
+    }
+
+    /// Whether records were dropped since the last call; clears the flag. Journals lock holder only.
+    pub fn take_overflow(&self) -> bool {
+        self.overflow.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Whether anything may be waiting. For a journal no shared writer ever
     /// touched this is one relaxed load of a flag: all every other journal
     /// write pays for this feature.
@@ -281,10 +312,11 @@ impl StagedChanges {
     pub fn pending(&self) -> bool {
         use std::sync::atomic::Ordering::*;
         self.active.load(Relaxed)
-            && self
-                .lanes
-                .get()
-                .is_some_and(|lanes| lanes.iter().any(|l| l.enqueue.0.load(Relaxed) != l.dequeue.0.load(Relaxed)))
+            && (self.overflow.load(Relaxed)
+                || self
+                    .lanes
+                    .get()
+                    .is_some_and(|lanes| lanes.iter().any(|l| l.enqueue.0.load(Relaxed) != l.dequeue.0.load(Relaxed))))
     }
 
     /// Hand every record claimed before this call to `sink`, lane by lane, in claim

@@ -52,7 +52,13 @@ loom = "0.7"
 naga = { version = "30", features = ["wgsl-in"] }
 ratatui = "0.29"
 crossterm = "0.28"
-bevy_ecs = { version = "0.19.1", default-features = false, features = ["std"] }
+bevy_ecs = { version = "0.19.1", default-features = false, features = ["std", "multi_threaded"] }
+bevy_tasks = { version = "0.19", default-features = false, features = ["multi_threaded"] }
+hecs = "0.11"
+legion = "0.4"
+shipyard = "0.11"
+flecs_ecs = "0.2"
+rayon = "1"
 
 [[example]]
 name = "stress_tui"
