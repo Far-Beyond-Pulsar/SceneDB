@@ -105,7 +105,8 @@ impl Backend for SceneLocked {
 struct SceneShared {
     w: SharedWorld,
     es: Vec<Entity>,
-    drain: Option<AtomicBool>,
+    /// With a journal: the frame thread (the renderer) drains it every frame, as a real consumer does.
+    cursor: Mutex<Option<pulsar_scenedb::ChangeCursor>>,
 }
 impl SceneShared {
     fn new(n: usize, journal: bool) -> Self {
@@ -117,12 +118,12 @@ impl SceneShared {
                 e
             })
             .collect();
+        let mut cursor = None;
         if journal {
-            // Opened and then ignored by the hammer's drain thread below: the ring wraps, which
-            // is the realistic cost of an observed component.
-            let _c = w.open_change_cursor::<Eight>();
+            // The frame thread drains it every frame (a renderer-like consumer).
+            cursor = Some(w.open_change_cursor::<Eight>());
         }
-        Self { w: SharedWorld::new(w), es, drain: journal.then(|| AtomicBool::new(false)) }
+        Self { w: SharedWorld::new(w), es, cursor: Mutex::new(cursor) }
     }
 }
 impl Backend for SceneShared {
@@ -139,7 +140,10 @@ impl Backend for SceneShared {
         let wait = t.elapsed().as_nanos() as u64;
         let ok = (0..n).all(|i| consistent(&g.get::<Eight>(self.es[i]).unwrap().0));
         hold_for(hold);
-        let _ = &self.drain;
+        if let Some(c) = self.cursor.lock().unwrap().as_mut() {
+            let mut out = Vec::new();
+            let _ = g.read_changes(c, &mut out);
+        }
         (wait, ok)
     }
     fn value(&self, ent: usize) -> [u32; 8] {

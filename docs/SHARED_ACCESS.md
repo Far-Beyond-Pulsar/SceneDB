@@ -84,16 +84,16 @@ exclusive access every ~250 us, reads all entities, holds 20 us, records the wai
 entities; hot = all writers hit one entity. Any torn read or lost write fails the run. Machine: 32 logical cores,
 Windows, release; each cell is the median of 3 runs of 1.5 s. Treat < 15 % as noise.
 
-Writes per second, all writers combined:
+Writes per second, all writers combined. "shared + journal" has a consumer: the frame thread drains the journal every frame, as a renderer does. Journal records are staged on 16 lanes chosen by the writing thread; the gate leaves with a release decrement; an unwatched world skips the subscription call.
 
 | writers | before (write lock + `get_mut`) | shared | shared + journal | bevy_ecs `RwLock<World>` | raw seqlock, no ECS, no lock |
 |---|---:|---:|---:|---:|---:|
-| 1 disjoint | 14.7M | 27.7M | 18.3M | 12.7M | 65M |
-| 2 disjoint | 9.6M | 52.9M | 23.7M | 10.0M | 123M |
-| 4 disjoint | 6.3M | 99M | 33.2M | 7.1M | 280M |
-| 8 disjoint | 3.6M | 195M | 21.8M | 5.2M | 644M |
-| 1 hot | 15.5M | 43M | 29.4M | 12.6M | 179M |
-| 8 hot | 3.8M | 3.8M | 3.2M | 4.9M | 11.7M |
+| 1 disjoint | 12.0M | 26.7M | 15.4M | 12.2M | 66M |
+| 2 disjoint | 9.4M | 54.7M | 28.7M | 9.3M | 124M |
+| 4 disjoint | 6.2M | 107M | 34.2M | 7.1M | 284M |
+| 8 disjoint | 3.6M | 206M | 23.9M | 4.7M | 709M |
+| 1 hot | 15.5M | 47M | 28.4M | 14.1M | 180M |
+| 8 hot | 3.7M | 3.9M (3.9-7.2M over runs) | 3.5M | 4.6M | 12.7M |
 
 Frame thread (renderer) wait for exclusive access, p99, 8 disjoint writers: before 44.8 us, shared 2.3 us, shared +
 journal 153 us (bevy 36.7 us). Write p99 at 8 disjoint writers: before 39.6 us, shared 0.3 us, bevy 23.4 us. Observer
@@ -113,7 +113,7 @@ exclusive gate it replaces cost more than the sharded one).
   upper bound.
 * **One hot row, 8 writers**: 3.8M, equal to the old locked path and below bevy behind a lock (4.9M) and the raw seqlock
   (11.7M). The stripe CAS convoys; there is no fix short of not writing one row from 8 threads.
-* **The journal still costs 2-9x** (195M -> 21.8M at 8 disjoint writers): lanes remove the shared counter, but each record
+* **The journal still costs about 9x at 8 writers** (206M -> 23.9M): lanes remove the shared counter, but each record
   is still a slot claim plus stamp, and the drain (under the journal mutex, at the next read) is single-threaded. It scales
   (18M -> 33M) and beats the old path, but it is the dominant cost of an observed component. The replication change
   tracker, if attached, is still one mutex.

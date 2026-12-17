@@ -167,11 +167,11 @@ pulsar_boundary::boundary! {
 /// point that capped shared writes at the speed of one lock); whoever next
 /// holds that mutex (`record`, `read`, `open`) drains it into the real
 /// journals first. Records are spread over [`Self::LANES`] bounded
-/// multi-producer queues by entity index, so writers of different entities do
-/// not share a counter, and one entity's records stay in order. A producer
+/// multi-producer queues by the pushing thread, so concurrent writers do
+/// not share a counter. A producer
 /// that finds its lane full falls back to the mutex, which drains before it
-/// appends. Across lanes only the order of *different* entities' `Mutated`
-/// records is unspecified; every record of a shared write is drained before
+/// appends. Across lanes only the order of `Mutated` records among themselves
+/// is unspecified (they are all the same kind); every shared record is drained before
 /// any other kind of record is appended, so insert/mutate/remove order of an
 /// entity is exact.
 #[doc(hidden)]
@@ -197,8 +197,8 @@ struct StagedSlot {
 }
 
 impl StagedChanges {
-    pub const LANES: usize = 8;
-    pub const LANE_CAPACITY: usize = 1024;
+    pub const LANES: usize = 16;
+    pub const LANE_CAPACITY: usize = 512;
 
     pub fn new() -> Self {
         use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
@@ -218,12 +218,12 @@ impl StagedChanges {
 
     /// `false` when the entity's lane is full (the caller takes the slow path).
     #[inline]
-    pub fn push(&self, component: ComponentId, entity: Entity, kind: ComponentChangeKind) -> bool {
+    pub fn push(&self, lane_hint: usize, component: ComponentId, entity: Entity, kind: ComponentChangeKind) -> bool {
         use std::sync::atomic::Ordering::*;
         if !self.active.load(Relaxed) {
             self.active.store(true, Relaxed);
         }
-        let lane = &self.lanes[entity.index() as usize & (Self::LANES - 1)];
+        let lane = &self.lanes[lane_hint & (Self::LANES - 1)];
         let mask = Self::LANE_CAPACITY - 1;
         let mut pos = lane.enqueue.0.load(Relaxed);
         loop {

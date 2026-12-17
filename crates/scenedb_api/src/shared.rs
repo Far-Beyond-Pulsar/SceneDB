@@ -271,9 +271,13 @@ impl World {
             let staged = stripes
                 .staged
                 .get_or_init(|| Arc::clone(&crate::change_journal::lock(journals).staged));
-            if !staged.push(cid, entity, ComponentChangeKind::Mutated) {
+            if !staged.push(thread_hint(), cid, entity, ComponentChangeKind::Mutated) {
                 self.record_journal(entity, cid, ComponentChangeKind::Mutated);
             }
+        }
+        // Inline check first: an unwatched world never crosses the boundary table for this.
+        if self.object_subscriptions.is_none() {
+            return Ok(value);
         }
         if let Some((object, callbacks)) = self.object_subscribers(entity) {
             crate::object_subscriptions::deliver(
@@ -444,8 +448,7 @@ impl Gate {
     #[inline]
     fn enter_shared(&self) -> usize {
         // No state: the stack address tells threads apart (stacks are megabytes apart).
-        let marker = 0u8;
-        let i = ((&marker as *const u8 as usize >> 12).wrapping_mul(0x9E37_79B9)) >> 7 & (SHARDS - 1);
+        let i = thread_hint() & (SHARDS - 1);
         loop {
             self.shards[i].0.fetch_add(1, Ordering::SeqCst);
             if !self.writer.load(Ordering::SeqCst) {
@@ -466,7 +469,7 @@ impl Gate {
 
     #[inline]
     fn leave_shared(&self, shard: usize) {
-        self.shards[shard].0.fetch_sub(1, Ordering::SeqCst);
+        self.shards[shard].0.fetch_sub(1, Ordering::Release);
     }
 
     fn enter_exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -575,4 +578,12 @@ impl SharedWorld {
     pub fn into_inner(self) -> World {
         self.world.into_inner()
     }
+}
+
+/// A per-thread hash with no state: the address of a stack local (stacks are
+/// megabytes apart), mixed. Used to pick a gate shard and a staging lane.
+#[inline(always)]
+fn thread_hint() -> usize {
+    let marker = 0u8;
+    ((&marker as *const u8 as usize >> 12).wrapping_mul(0x9E37_79B9)) >> 7
 }
