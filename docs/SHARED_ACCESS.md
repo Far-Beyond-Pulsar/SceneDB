@@ -14,6 +14,7 @@ let world = SharedWorld::new(world);
 world.shared().write(e, Xf { .. })?;               // any number of threads at once
 world.shared().update::<Xf>(e, |v| v.x += 1.0)?;   // atomic read-modify-write; closure runs inside the row's stripe
 let v: Xf = world.shared().read(e)?;               // never torn
+let cursor = world.open_change_cursor_coalesced::<Xf>();   // "what changed since I looked": one record per entity per read
 world.write_many(&[(e1, xf1), (e2, xf2)]);          // one gate entry per 64 writes instead of one per write
 let g = world.shared(); let slot = g.slot::<Xf>(e)?; slot.write(xf);   // row looked up once, written many times
 let mut w = world.exclusive();                      // &mut World: get, query, spawn, GPU flush; excludes every shared guard
@@ -57,7 +58,7 @@ closures are short and do not touch the world; that a thread holding a `shared()
   |---|---|
   | GPU mirror upload | inside the stripe (mirror and row agree on the last writer); the mirror's buffers are internally locked |
   | change tracker | its existing `Mutex` (still a serial point when replication is attached; not staged) |
-  | change journal | lock-free staging: 16 lanes of 4 096-slot multi-producer queues (allocated on the first shared write of a watched component), chosen by writing thread; the next journal access (`record`, `read`, `open`), which holds the journal mutex, drains them first, so an entity's insert / mutate / remove order is exact. A writer never takes the journal lock: if its lane stays full after a short bounded spin, the records are dropped and every cursor's next read returns `ChangeRead::Overflowed` (rescan), the same answer as a reader that fell behind the 65 536-entry ring. A reader that reads at least once per 4 096 shared writes per writer thread never sees it |
+  | change journal | lock-free staging: 16 lanes of 4 096-slot multi-producer queues (allocated on the first shared write of a watched component), chosen by writing thread; the next journal access (`record`, `read`, `open`), which holds the journal mutex, drains them first, so an entity's insert / mutate / remove order is exact. A writer never takes the journal lock: if its lane stays full after a short bounded spin, the records are dropped and every cursor's next read returns `ChangeRead::Overflowed` (rescan), the same answer as a reader that fell behind the 65 536-entry ring. A reader that reads at least once per 4 096 shared writes per writer thread never sees it. A cursor opened with `open_change_cursor_coalesced` skips the queue: a shared write sets the entity's dirty bit (a load when it is already set) and each drain turns the set bits into one `Mutated` record per entity |
   | object subscriptions | callbacks get a copy of the value just written, never the shared slot |
   | handle ledger | not supported (type contract) |
 
@@ -88,24 +89,25 @@ whole runs of the application, each cell inside a run being the median of 3 x 1.
 
 Writes per second, all writers combined. "exclusive lock" is `RwLock<World>` with `get_mut`. "batched" is
 `SharedWorld::write_many` (one gate entry per run of 32 writes here). "+ journal" has a consumer: the frame thread
-drains the journal every frame, as a renderer does.
+drains the journal every frame, as a renderer does; "+ coalesced" is the same with `open_change_cursor_coalesced`.
 
-| writers | exclusive lock | shared | shared, batched | shared + journal | bevy_ecs `RwLock<World>` | raw seqlock, no ECS |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 disjoint | 14.0M | 25.1M | 31.3M | 8.8M | 11.4M | 71.7M |
-| 2 disjoint | 9.1M | 51.3M | 68.6M | 17.4M | 9.7M | 137.6M |
-| 4 disjoint | 6.0M | 108.5M | 146.1M | 33.9M | 7.3M | 291.4M |
-| 8 disjoint | 3.6M | 222.3M | 309.4M | 31.0M | 5.1M | 683.6M |
-| 1 hot | 14.4M | 44.1M | 65.0M | 9.0M | 13.0M | 178.6M |
-| 2 hot | 9.4M | 25.5M | 46.0M | 16.7M | 10.0M | 40.6M |
-| 4 hot | 6.3M | 18.0M | 33.9M | 15.5M | 7.1M | 21.3M |
-| 8 hot | 3.8M | 8.3M | 16.1M | 7.1M | 5.1M | 11.7M |
+| writers | exclusive lock | shared | shared, batched | + journal | + coalesced journal | bevy_ecs `RwLock<World>` | raw seqlock, no ECS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 disjoint | 14.6M | 25.7M | 30.4M | 8.8M | 22.0M | 11.6M | 74.7M |
+| 2 disjoint | 9.1M | 54.0M | 68.4M | 17.6M | 43.5M | 10.0M | 146.1M |
+| 4 disjoint | 6.2M | 110.7M | 149.3M | 34.7M | 103.9M | 7.3M | 293.6M |
+| 8 disjoint | 3.5M | 230.0M | 335.1M | 31.4M | 209.9M | 5.1M | 616.7M |
+| 1 hot | 15.2M | 44.5M | 66.5M | 9.0M | 44.6M | 12.7M | 186.7M |
+| 2 hot | 9.4M | 25.7M | 41.8M | 16.8M | 24.4M | 10.3M | 41.6M |
+| 4 hot | 6.2M | 15.5M | 26.9M | 13.5M | 15.5M | 7.3M | 21.9M |
+| 8 hot | 3.7M | 5.0M | 8.2M | 5.2M | 5.4M | 4.9M | 12.1M |
 
-At 8 disjoint writers: frame (renderer) wait for exclusive access, median 0.8 us shared against 2.4 us exclusive lock
-(bevy 1.2 us). The 99th percentile is at this desktop's scheduler-noise floor and moves between runs (shared 30-39 us,
-exclusive lock 39-50 us, bevy 25-34 us; an earlier run on a quieter desktop gave 2 us for shared): compare medians.
-Write p99 at 8 disjoint writers: exclusive lock 38.1 us, shared 0.3 us, batched 0.05 us, bevy 23.8 us. Observer reads
-at 8 disjoint writers: exclusive lock 0.5M/s, shared 16.1M/s, with a journal 30.3M/s.
+(median of three runs of the application; the hot-row cell at 8 writers varied between 5M and 8M across runs.)
+
+At 8 disjoint writers: frame (renderer) wait for exclusive access, median 0.8 us shared and coalesced against 2.3 us
+exclusive lock (bevy 1.1 us, plain journal 1.4 us). The 99th percentile is at this desktop's scheduler-noise floor and
+moves between runs (shared 3-30 us, exclusive lock 43-46 us, bevy 28-31 us): compare medians. Write p99: exclusive lock
+38.2 us, shared 0.3 us, batched 0.09 us, bevy 22.4 us. Observer reads: exclusive lock 0.5M/s, shared 15.3M/s.
 
 ### Bulk pass against other ECSs (`examples/bulk_compare.rs`)
 
@@ -117,38 +119,43 @@ share one global pool of N threads, bevy has its own pool of N). Millions of ent
 
 | engine / mode | 1 thread | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
-| SceneDB `query_items` (1 thread) | 1247 | 1134 | 1213 | 1156 |
-| SceneDB `par_for_each` | 1332 | 1161 | 2101 | 1769 |
-| bevy_ecs `iter_mut` (1 thread) | 835 | 830 | 820 | 856 |
-| bevy_ecs `par_iter_mut` | 949 | 1243 | 1491 | 1364 |
-| hecs `query_mut` (1 thread) | 1058 | 1083 | 1104 | 1022 |
-| hecs `iter_batched` + rayon | 1112 | 1779 | 2156 | 2625 |
-| legion `for_each_mut` (1 thread) | 1095 | 1163 | 1196 | 1167 |
-| legion `par_for_each_mut` | 1082 | 1722 | 2203 | 1938 |
-| shipyard `iter` (1 thread) | 1231 | 1398 | 1268 | 1220 |
-| shipyard `par_iter` | 1310 | 1909 | 2520 | 2170 |
-| Flecs `query.each` (1 thread) | 1143 | 1347 | 1197 | 1127 |
+| SceneDB `query_items` (1 thread) | 1243 | 1217 | 1141 | 1261 |
+| SceneDB `par_for_each` | 1388 | 1396 | 2418 | 2847 |
+| bevy_ecs `iter_mut` (1 thread) | 930 | 854 | 908 | 933 |
+| bevy_ecs `par_iter_mut` | 971 | 1240 | 1428 | 1607 |
+| hecs `query_mut` (1 thread) | 1183 | 1149 | 1166 | 1104 |
+| hecs `iter_batched` + rayon | 1228 | 2112 | 2371 | 1565 |
+| legion `for_each_mut` (1 thread) | 1283 | 1307 | 1309 | 1361 |
+| legion `par_for_each_mut` | 1320 | 1970 | 2551 | 1907 |
+| shipyard `iter` (1 thread) | 1314 | 1319 | 1282 | 1335 |
+| shipyard `par_iter` | 1280 | 1814 | 2246 | 1577 |
+| Flecs `query.each` (1 thread) | 1253 | 1272 | 1303 | 1325 |
 
-SceneDB's single-thread query is level with the best single-thread passes. `par_for_each` (a persistent worker pool,
-rows handed out in chunks of 4 096 from one counter) is ahead of bevy_ecs's parallel iterator and behind hecs and
-shipyard at 8 threads. The data fits in cache, and the spread of every engine from run to run is 20-40 %. Not run:
-EnTT and Unity DOTS.
+SceneDB's single-thread query is level with the best single-thread passes. `par_for_each` runs on a parked worker
+pool kept by the implementation; each thread starts on its own contiguous run of 4 096-row chunks, so the same thread
+meets the same rows pass after pass and finds them warm in its cache, and a thread that finishes early takes chunks
+from the others. It leads at 8 threads, is level with legion at 4, and trails hecs and legion at 2 (1 396M against
+2 112M and 1 970M). The data fits in cache, and the spread of every engine from run to run is 20-40 %. Not run: EnTT and
+Unity DOTS.
 
 ### Where SceneDB wins
 
-Disjoint rows scale with writers (25M -> 222M/s) while an exclusively locked world falls (14.0M -> 3.6M/s), 62x at 8
+Disjoint rows scale with writers (25.7M -> 230M/s) while an exclusively locked world falls (14.6M -> 3.5M/s), 66x at 8
 writers; write tails are two to three orders lower; observers read 30x more. Even one writer is 1.8x the locked path.
+A coalesced change cursor keeps 91 % of that rate (210M against 230M) where a plain journal keeps 14 %.
 
 ### Where it does not win
 
-* **A raw seqlock array with no ECS and no lock is 2.2x-3.1x faster** (684M vs 309M batched, 222M plain at 8 disjoint
+* **A raw seqlock array with no ECS and no lock is 1.8x-2.7x faster** (617M vs 335M batched, 230M plain at 8 disjoint
   writers): the entity lookup, the gate and the hook checks. Entering the gate is two `SeqCst` read-modify-writes per
   guard; `write_many` pays them once per 64 writes.
-* **One hot row, 8 writers**: 8.3M (16.1M batched), between bevy behind a lock (5.1M) and a plain-spin raw seqlock
-  (11.7M); the row lock backs off exponentially (capped at 16 pauses). One cache line is the limit; runs vary 7-15M.
-* **A watched component costs about 7x at 8 writers** (222M -> 31M): each record is a slot claim plus stamp and the
-  drain is single-threaded. At one writer the journal is capped by the 4 096-slot lane per frame.
-* **Parallel bulk passes** trail hecs, shipyard and legion at 8 threads (above).
+* **One hot row, 8 writers**: about 5M (8M batched), level with bevy behind a lock and below a plain-spin raw seqlock
+  (12M); the row lock backs off exponentially (capped at 16 pauses). One cache line is the limit.
+* **A plain change cursor costs about 7x at 8 writers** (230M -> 31M): each record is a slot claim plus stamp and the
+  drain is single-threaded. A coalesced cursor does not: it delivers each changed entity once per read, not each write.
+* **A coalesced cursor does not preserve write order or count**: between two reads, many writes to an entity are one
+  `Mutated`, delivered in entity-index order; insert and remove records keep their exact order.
+* **Parallel bulk passes at 1-2 threads** trail hecs and legion (above).
 * bevy_ecs cannot write one component from threads outside its schedule except behind a lock; that row is "the best a
   lock-wrapped ECS does", not a claim about its scheduler.
 
