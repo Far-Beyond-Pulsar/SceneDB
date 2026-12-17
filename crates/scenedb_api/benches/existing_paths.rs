@@ -46,6 +46,25 @@ fn existing(c: &mut Criterion) {
             }
         })
     });
+    g.bench_function("get_mut_journaled", |b| {
+        let mut w = World::new();
+        let es: Vec<_> = (0..4096)
+            .map(|_| {
+                let e = w.spawn();
+                w.insert(e, Pos([0.0; 4]));
+                e
+            })
+            .collect();
+        let mut cursor = w.open_change_cursor::<Pos>();
+        let mut out = Vec::new();
+        b.iter(|| {
+            for e in &es {
+                w.get_mut::<Pos>(*e).unwrap().0[0] += 1.0;
+            }
+            out.clear();
+            let _ = w.read_changes(&mut cursor, &mut out);
+        })
+    });
     g.bench_function("insert_in_place", |b| {
         b.iter(|| {
             for e in &es {

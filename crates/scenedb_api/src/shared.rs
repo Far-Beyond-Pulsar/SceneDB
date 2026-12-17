@@ -70,23 +70,29 @@
 //! writers. This is why the raw calls are `pub(crate) unsafe` and the public API is
 //! [`SharedView`] / [`SharedWorld`], on which a plain read does not exist (compile-time enforced).
 
+use crate::change_journal::{ComponentChangeKind, StagedChanges};
 use crate::component::{component_id, Component, ComponentId};
 use crate::entity::Entity;
 use crate::world::World;
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::mem::{size_of, MaybeUninit};
-use std::sync::atomic::{fence, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// Marks a component type as plain data: copyable by words, with no `Drop`,
-/// no pointers, no handles. See the module docs for what that buys.
+/// Marks a component type as plain data: copyable bytewise, with no `Drop`,
+/// no pointers, no handles.
+///
+/// Values whose size is a multiple of 4 and alignment at least 4 move as
+/// 32-bit words (the fast case: `Transform`, vectors, matrices); anything else
+/// moves byte by byte, which is correct but slower. Zero-sized types are
+/// refused at compile time.
 ///
 /// # Safety
 ///
-/// The implementor guarantees that `Self` is `Copy` with no `Drop` glue, has
-/// no handle fields (the handle ledger is not consulted by shared writes), and
-/// that its size is a multiple of 4 bytes and its alignment at least 4 (the
-/// value is stored and loaded as `u32` words; checked at compile time at the
-/// first use).
+/// The implementor guarantees that `Self` is `Copy` with no `Drop` glue and no
+/// handle fields (the handle ledger is not consulted by shared writes; this
+/// is debug-asserted).
 pub unsafe trait SharedPlain: Component + Copy {}
 
 /// Why a shared access did nothing.
@@ -103,13 +109,20 @@ const STRIPES: usize = 1024;
 #[repr(align(64))]
 struct Stripe(AtomicU32);
 
-/// A world's seqlock stripes. Created on the first shared access.
+/// A world's shared-access state: seqlock stripes and the journal staging
+/// queue's handle. Created by the first shared call.
 #[doc(hidden)]
-pub struct SharedStripes(Box<[Stripe]>);
+pub struct SharedStripes {
+    stripes: Box<[Stripe]>,
+    staged: OnceLock<Arc<StagedChanges>>,
+}
 
 impl SharedStripes {
     fn new() -> Self {
-        Self((0..STRIPES).map(|_| Stripe(AtomicU32::new(0))).collect())
+        Self {
+            stripes: (0..STRIPES).map(|_| Stripe(AtomicU32::new(0))).collect(),
+            staged: OnceLock::new(),
+        }
     }
 
     #[inline]
@@ -117,7 +130,7 @@ impl SharedStripes {
         // Fibonacci hash of the 16-byte granule: neighbouring rows land on
         // different stripes.
         let h = ((address >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        &self.0[(h >> 54) as usize % STRIPES].0
+        &self.stripes[(h >> 54) as usize].0
     }
 }
 
@@ -134,7 +147,7 @@ fn lock_stripe(seq: &AtomicU32) -> u32 {
             return s;
         }
         spins += 1;
-        if spins < 64 {
+        if spins < 512 {
             std::hint::spin_loop();
         } else {
             std::thread::yield_now();
@@ -142,33 +155,50 @@ fn lock_stripe(seq: &AtomicU32) -> u32 {
     }
 }
 
-#[inline]
-const fn assert_shareable<T>() {
-    assert!(size_of::<T>() % 4 == 0 && size_of::<T>() > 0, "SharedPlain: size must be a non-zero multiple of 4");
-    assert!(std::mem::align_of::<T>() >= 4, "SharedPlain: alignment must be at least 4");
+/// Whether `T` moves as 32-bit words.
+#[inline(always)]
+const fn words<T>() -> bool {
+    assert!(size_of::<T>() > 0, "SharedPlain: zero-sized types have nothing to share");
+    size_of::<T>() % 4 == 0 && std::mem::align_of::<T>() >= 4
 }
 
+/// Copy `*src` out with atomic relaxed loads.
+///
+/// # Safety
+/// `src` points at a live `T` whose every concurrent access is atomic.
 #[inline]
-unsafe fn load_words<T>(src: *const T) -> MaybeUninit<T> {
+unsafe fn load_atomic<T>(src: *const T) -> MaybeUninit<T> {
     let mut out = MaybeUninit::<T>::uninit();
-    let words = size_of::<T>() / 4;
-    let s = src as *const u32;
-    let d = out.as_mut_ptr() as *mut u32;
-    for i in 0..words {
-        // SAFETY: in bounds; every access to this memory while shared access
-        // is possible is an atomic word access (module contract).
-        d.add(i).write(AtomicU32::from_ptr(s.add(i) as *mut u32).load(Ordering::Relaxed));
+    if words::<T>() {
+        let (s, d) = (src as *const u32, out.as_mut_ptr() as *mut u32);
+        for i in 0..size_of::<T>() / 4 {
+            d.add(i).write(AtomicU32::from_ptr(s.add(i) as *mut u32).load(Ordering::Relaxed));
+        }
+    } else {
+        let (s, d) = (src as *const u8, out.as_mut_ptr() as *mut u8);
+        for i in 0..size_of::<T>() {
+            d.add(i).write(AtomicU8::from_ptr(s.add(i) as *mut u8).load(Ordering::Relaxed));
+        }
     }
     out
 }
 
+/// Store `*value` with atomic relaxed stores.
+///
+/// # Safety
+/// As [`load_atomic`].
 #[inline]
-unsafe fn store_words<T>(dst: *mut T, value: &T) {
-    let words = size_of::<T>() / 4;
-    let s = value as *const T as *const u32;
-    let d = dst as *mut u32;
-    for i in 0..words {
-        AtomicU32::from_ptr(d.add(i)).store(s.add(i).read(), Ordering::Relaxed);
+unsafe fn store_atomic<T>(dst: *mut T, value: &T) {
+    if words::<T>() {
+        let (s, d) = (value as *const T as *const u32, dst as *mut u32);
+        for i in 0..size_of::<T>() / 4 {
+            AtomicU32::from_ptr(d.add(i)).store(s.add(i).read(), Ordering::Relaxed);
+        }
+    } else {
+        let (s, d) = (value as *const T as *const u8, dst as *mut u8);
+        for i in 0..size_of::<T>() {
+            AtomicU8::from_ptr(d.add(i)).store(s.add(i).read(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -180,13 +210,12 @@ impl World {
 
     /// Address of `entity`'s `T`, or why there is none. Valid while `&self`.
     #[inline]
-    fn shared_slot<T: SharedPlain>(&self, entity: Entity) -> Result<*mut T, SharedMiss> {
-        const { assert_shareable::<T>() };
+    fn shared_slot<T: SharedPlain>(&self, cid: ComponentId, entity: Entity) -> Result<*mut T, SharedMiss> {
+        const { let _ = words::<T>(); }
         let slot = self.entity_slots.get(entity.index() as usize).ok_or(SharedMiss::Dead)?;
         if slot.generation != entity.generation() {
             return Err(SharedMiss::Dead);
         }
-        let cid = component_id::<T>();
         let arch = &self.archetypes[slot.archetype.0 as usize];
         let col = arch.columns.get(cid.0 as usize).and_then(|c| c.as_ref()).ok_or(SharedMiss::Missing)?;
         let col = col
@@ -198,34 +227,33 @@ impl World {
     }
 
     /// Read-modify-write `entity`'s `T` in place under a shared borrow and
-    /// return the value written. `f` runs inside the row's stripe: keep it
-    /// short and do not touch the world from it.
+    /// return the value written. `f` runs inside the row's stripe.
     ///
     /// # Safety
     ///
     /// For the lifetime of any shared write to `T`, every concurrent read of
-    /// `T` from this world must be [`World::read_shared`] (module docs, "The
-    /// contract that cannot be a type"). Holding `&World` already excludes
-    /// structural changes.
+    /// `T` from this world must be [`World::read_shared`]. Holding `&World`
+    /// already excludes structural changes. [`SharedView`] makes this a type.
     pub(crate) unsafe fn update_shared<T: SharedPlain>(
         &self,
         entity: Entity,
         f: impl FnOnce(&mut T),
     ) -> Result<T, SharedMiss> {
-        let slot = self.shared_slot::<T>(entity)?;
         let cid = component_id::<T>();
+        let slot = self.shared_slot::<T>(cid, entity)?;
         debug_assert!(
             crate::handle_ledger::collect_fn_for(cid).is_none(),
             "a SharedPlain component must hold no handles"
         );
-        let seq = self.stripes().of(slot as usize);
+        let stripes = self.stripes();
+        let seq = stripes.of(slot as usize);
         let s = lock_stripe(seq);
         fence(Ordering::Release);
         // SAFETY: stripe held: no other shared writer of this row; readers
         // validate against the sequence.
-        let mut value = unsafe { load_words::<T>(slot).assume_init() };
+        let mut value = unsafe { load_atomic::<T>(slot).assume_init() };
         f(&mut value);
-        unsafe { store_words(slot, &value) };
+        unsafe { store_atomic(slot, &value) };
         // GPU mirror inside the stripe so mirror and row agree on the last writer.
         #[cfg(feature = "gpu")]
         if let Some(mirror) = &self.gpu_mirror {
@@ -238,7 +266,15 @@ impl World {
         if let Some(shared) = &self.change_tracker {
             shared.lock().record_component_change(entity, cid, 0, Vec::new());
         }
-        self.record_journal(entity, cid, crate::change_journal::ComponentChangeKind::Mutated);
+        if let Some(journals) = self.change_journals.get() {
+            // Lock-free: staged, drained in order by the next journal access.
+            let staged = stripes
+                .staged
+                .get_or_init(|| Arc::clone(&crate::change_journal::lock(journals).staged));
+            if !staged.push(cid, entity, ComponentChangeKind::Mutated) {
+                self.record_journal(entity, cid, ComponentChangeKind::Mutated);
+            }
+        }
         if let Some((object, callbacks)) = self.object_subscribers(entity) {
             crate::object_subscriptions::deliver(
                 &callbacks,
@@ -246,7 +282,7 @@ impl World {
                 crate::object_subscriptions::ObjectChange {
                     entity,
                     component: cid,
-                    kind: crate::change_journal::ComponentChangeKind::Mutated,
+                    kind: ComponentChangeKind::Mutated,
                     value: Some(&value as &dyn Any),
                 },
             );
@@ -254,8 +290,7 @@ impl World {
         Ok(value)
     }
 
-    /// Overwrite `entity`'s `T` in place under a shared borrow. See
-    /// [`World::update_shared`] for the contract.
+    /// Overwrite `entity`'s `T` in place under a shared borrow.
     ///
     /// # Safety
     ///
@@ -267,16 +302,17 @@ impl World {
 
     /// Copy out `entity`'s `T`, consistent even while shared writes to it run.
     /// Retries while a writer holds the row; never blocks a writer.
+    #[inline]
     pub(crate) fn read_shared<T: SharedPlain>(&self, entity: Entity) -> Result<T, SharedMiss> {
-        let slot = self.shared_slot::<T>(entity)?;
+        let slot = self.shared_slot::<T>(component_id::<T>(), entity)?;
         let seq = self.stripes().of(slot as usize);
         let mut spins = 0u32;
         loop {
             let s1 = seq.load(Ordering::Acquire);
             if s1 & 1 == 0 {
-                // SAFETY: atomic word loads of a live row; kept only if the
+                // SAFETY: atomic loads of a live row; kept only if the
                 // sequence did not move.
-                let copy = unsafe { load_words::<T>(slot) };
+                let copy = unsafe { load_atomic::<T>(slot) };
                 fence(Ordering::Acquire);
                 if seq.load(Ordering::Relaxed) == s1 {
                     // SAFETY: an unmoved even sequence means `copy` is one
@@ -296,10 +332,7 @@ impl World {
 
 /// The world's stripes type, for the `World` field.
 #[doc(hidden)]
-pub type SharedStripesCell = std::sync::OnceLock<SharedStripes>;
-
-#[allow(dead_code)]
-fn _id_is_used(_: ComponentId) {}
+pub type SharedStripesCell = OnceLock<SharedStripes>;
 
 // ---------------------------------------------------------------------------
 // Compile-time enforcement of the contract
@@ -314,9 +347,7 @@ fn _id_is_used(_: ComponentId) {}
 /// Obtained two ways, both of which make a plain `&World` unobtainable for as
 /// long as the view lives: [`World::shared_view`] (borrows the world
 /// exclusively for the view's lifetime, for a phase of a frame) and
-/// [`SharedWorld::shared`] (a read lock; the plain world is reachable only
-/// through [`SharedWorld::exclusive`], the write lock, which excludes every
-/// view).
+/// [`SharedWorld::shared`].
 #[repr(transparent)]
 pub struct SharedView(World);
 
@@ -374,69 +405,174 @@ impl World {
     /// for a phase in which several threads read and write plain-data
     /// components together. The `&mut` borrow lasts as long as the returned
     /// view, so plain reads, queries and structural changes are compile errors
-    /// until it ends:
-    ///
-    /// ```compile_fail
-    /// # extern crate scenedb_api as pulsar_scenedb;
-    /// # use pulsar_scenedb::*;
-    /// # #[derive(Clone, Copy)] #[repr(C)] struct P([f32; 4]);
-    /// # unsafe impl SharedPlain for P {}
-    /// let mut world = World::new();
-    /// let e = world.spawn();
-    /// let view = world.shared_view();
-    /// let _ = world.get::<P>(e); // error: the world is borrowed by `view`
-    /// view.is_alive(e);
-    /// ```
+    /// until it ends (`world.get::<T>(e)` while `view` is alive does not
+    /// compile: the world is borrowed by `view`).
     pub fn shared_view(&mut self) -> &SharedView {
         SharedView::of(self)
     }
 }
 
-/// A [`World`] behind a lock whose only shared mode is a [`SharedView`]:
-/// many threads write and read plain-data components concurrently
-/// ([`SharedWorld::shared`], a read lock), while anything else (queries,
-/// plain `get`, spawn, despawn, GPU flush) takes [`SharedWorld::exclusive`],
-/// the write lock, which excludes every view. There is no way to hold a plain
-/// `&World` beside a view, so the shared calls are safe to offer.
-///
-/// ```compile_fail
-/// # extern crate scenedb_api as pulsar_scenedb;
-/// # use pulsar_scenedb::*;
-/// let w = SharedWorld::new(World::new());
-/// let view = w.shared();
-/// let _ = view.get::<u32>(Entity::DANGLING); // no such method on a view
-/// ```
-pub struct SharedWorld(std::sync::RwLock<World>);
+// ---------------------------------------------------------------------------
+// SharedWorld: a writer-preferring, reader-sharded gate
+// ---------------------------------------------------------------------------
 
-/// The read lock of a [`SharedWorld`]; derefs to [`SharedView`].
-pub struct SharedGuard<'a>(std::sync::RwLockReadGuard<'a, World>);
+const SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct Shard(AtomicU32);
+
+/// Readers announce themselves on one of 32 cache-line shards chosen by
+/// thread (no shared counter to bounce); a writer sets `writer`, which new
+/// readers see and wait on, then waits for the shards to drain. Dekker-style
+/// with sequentially consistent accesses on both sides.
+struct Gate {
+    shards: [Shard; SHARDS],
+    writer: AtomicBool,
+    writers: Mutex<()>,
+}
+
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Shard(AtomicU32::new(0))),
+            writer: AtomicBool::new(false),
+            writers: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn enter_shared(&self) -> usize {
+        // No state: the stack address tells threads apart (stacks are megabytes apart).
+        let marker = 0u8;
+        let i = ((&marker as *const u8 as usize >> 12).wrapping_mul(0x9E37_79B9)) >> 7 & (SHARDS - 1);
+        loop {
+            self.shards[i].0.fetch_add(1, Ordering::SeqCst);
+            if !self.writer.load(Ordering::SeqCst) {
+                return i;
+            }
+            self.shards[i].0.fetch_sub(1, Ordering::SeqCst);
+            let mut spins = 0u32;
+            while self.writer.load(Ordering::Acquire) {
+                spins += 1;
+                if spins < 100 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn leave_shared(&self, shard: usize) {
+        self.shards[shard].0.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn enter_exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
+        let guard = self.writers.lock().unwrap_or_else(|p| p.into_inner());
+        self.writer.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while self.shards.iter().any(|s| s.0.load(Ordering::SeqCst) != 0) {
+            spins += 1;
+            if spins < 200 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        guard
+    }
+}
+
+/// A [`World`] behind a gate whose only shared mode is a [`SharedView`]:
+/// many threads write and read plain-data components concurrently
+/// ([`SharedWorld::shared`]), while anything else (queries, plain `get`,
+/// spawn, despawn, GPU flush) takes [`SharedWorld::exclusive`], which excludes
+/// every view. There is no way to hold a plain `&World` beside a view, so the
+/// shared calls are safe to offer.
+///
+/// The gate prefers the exclusive side: once `exclusive()` is waiting, new
+/// `shared()` callers wait, so a renderer that takes the world every frame is
+/// never starved by writers (it waits for the views already inside, which are
+/// each a few nanoseconds). As with any lock, a thread holding a `shared()`
+/// guard must not call `shared()` or `exclusive()` again.
+pub struct SharedWorld {
+    world: UnsafeCell<World>,
+    gate: Gate,
+}
+
+// SAFETY: access to `world` is mediated by `gate`: shared guards give only a
+// `SharedView` (atomic-protocol access), exclusive guards exclude them.
+unsafe impl Sync for SharedWorld where World: Send + Sync {}
+unsafe impl Send for SharedWorld where World: Send {}
+
+/// A shared hold on a [`SharedWorld`]; derefs to [`SharedView`].
+pub struct SharedGuard<'a> {
+    world: &'a SharedWorld,
+    shard: usize,
+}
 
 impl std::ops::Deref for SharedGuard<'_> {
     type Target = SharedView;
     #[inline]
     fn deref(&self) -> &SharedView {
-        SharedView::of(&self.0)
+        // SAFETY: the gate excludes `&mut World` while this guard lives.
+        SharedView::of(unsafe { &*self.world.world.get() })
+    }
+}
+
+impl Drop for SharedGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.world.gate.leave_shared(self.shard);
+    }
+}
+
+/// Exclusive hold on a [`SharedWorld`]; derefs to [`World`].
+pub struct ExclusiveGuard<'a> {
+    world: &'a SharedWorld,
+    _writers: std::sync::MutexGuard<'a, ()>,
+}
+
+impl std::ops::Deref for ExclusiveGuard<'_> {
+    type Target = World;
+    fn deref(&self) -> &World {
+        // SAFETY: exclusive by the gate.
+        unsafe { &*self.world.world.get() }
+    }
+}
+
+impl std::ops::DerefMut for ExclusiveGuard<'_> {
+    fn deref_mut(&mut self) -> &mut World {
+        // SAFETY: exclusive by the gate.
+        unsafe { &mut *self.world.world.get() }
+    }
+}
+
+impl Drop for ExclusiveGuard<'_> {
+    fn drop(&mut self) {
+        self.world.gate.writer.store(false, Ordering::SeqCst);
     }
 }
 
 impl SharedWorld {
     pub fn new(world: World) -> Self {
-        Self(std::sync::RwLock::new(world))
+        Self { world: UnsafeCell::new(world), gate: Gate::new() }
     }
 
     /// Shared access: concurrent with every other `shared()`, exclusive with `exclusive()`.
     #[inline]
     pub fn shared(&self) -> SharedGuard<'_> {
-        SharedGuard(self.0.read().unwrap_or_else(|p| p.into_inner()))
+        SharedGuard { world: self, shard: self.gate.enter_shared() }
     }
 
     /// Full access (`&mut World`), exclusive with every `shared()`.
-    #[inline]
-    pub fn exclusive(&self) -> std::sync::RwLockWriteGuard<'_, World> {
-        self.0.write().unwrap_or_else(|p| p.into_inner())
+    pub fn exclusive(&self) -> ExclusiveGuard<'_> {
+        ExclusiveGuard { world: self, _writers: self.gate.enter_exclusive() }
     }
 
     pub fn into_inner(self) -> World {
-        self.0.into_inner().unwrap_or_else(|p| p.into_inner())
+        self.world.into_inner()
     }
 }

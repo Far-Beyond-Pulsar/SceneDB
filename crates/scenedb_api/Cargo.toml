@@ -48,6 +48,7 @@ pulsar_scenedb_derive = { path = "../pulsar_scenedb_derive", default-features = 
 rand = "0.8"
 criterion = { version = "=0.8.2" }
 pollster = "1.0"
+loom = "0.7"
 naga = { version = "30", features = ["wgsl-in"] }
 ratatui = "0.29"
 crossterm = "0.28"
@@ -254,3 +255,7 @@ required-features = ["gpu"]
 name = "existing_paths"
 harness = false
 
+
+[[test]]
+name = "shared_gpu_mirror"
+required-features = ["gpu"]

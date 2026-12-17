@@ -129,6 +129,8 @@ pub enum ChangeRead {
     /// Process-unique id of this journal set (one per `World`).
     #[doc(hidden)] pub id: u64,
     #[doc(hidden)] pub journals: AHashMap<ComponentId, Journal>,
+    /// Shared writers' lock-free staging queue; drained by every access that holds this lock.
+    #[doc(hidden)] pub staged: Arc<StagedChanges>,
 }
 
 impl Default for ChangeJournals {
@@ -152,5 +154,131 @@ pulsar_boundary::boundary! {
     free {
         #[doc(hidden)]
         pub fn lock(handle: &ChangeJournalHandle) -> std::sync::MutexGuard<'_, ChangeJournals>;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staging queue for shared writes
+// ---------------------------------------------------------------------------
+
+/// Lock-free staging for journal records written by [`crate::SharedView`].
+///
+/// Shared writers push here instead of taking the journals' mutex (the serial
+/// point that capped shared writes at the speed of one lock); whoever next
+/// holds that mutex (`record`, `read`, `open`) drains it into the real
+/// journals first. Records are spread over [`Self::LANES`] bounded
+/// multi-producer queues by entity index, so writers of different entities do
+/// not share a counter, and one entity's records stay in order. A producer
+/// that finds its lane full falls back to the mutex, which drains before it
+/// appends. Across lanes only the order of *different* entities' `Mutated`
+/// records is unspecified; every record of a shared write is drained before
+/// any other kind of record is appended, so insert/mutate/remove order of an
+/// entity is exact.
+#[doc(hidden)]
+pub struct StagedChanges {
+    lanes: Box<[StagedLane]>,
+    /// Set by the first push; until then other journal writes skip the lane check.
+    active: std::sync::atomic::AtomicBool,
+}
+
+struct StagedLane {
+    slots: Box<[StagedSlot]>,
+    enqueue: PaddedUsize,
+    dequeue: PaddedUsize,
+}
+
+#[repr(align(64))]
+struct PaddedUsize(std::sync::atomic::AtomicUsize);
+
+struct StagedSlot {
+    stamp: std::sync::atomic::AtomicUsize,
+    entity: std::sync::atomic::AtomicU64,
+    tag: std::sync::atomic::AtomicU32,
+}
+
+impl StagedChanges {
+    pub const LANES: usize = 8;
+    pub const LANE_CAPACITY: usize = 1024;
+
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+        Self {
+            lanes: (0..Self::LANES)
+                .map(|_| StagedLane {
+                    slots: (0..Self::LANE_CAPACITY)
+                        .map(|i| StagedSlot { stamp: AtomicUsize::new(i), entity: AtomicU64::new(0), tag: AtomicU32::new(0) })
+                        .collect(),
+                    enqueue: PaddedUsize(AtomicUsize::new(0)),
+                    dequeue: PaddedUsize(AtomicUsize::new(0)),
+                })
+                .collect(),
+            active: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// `false` when the entity's lane is full (the caller takes the slow path).
+    #[inline]
+    pub fn push(&self, component: ComponentId, entity: Entity, kind: ComponentChangeKind) -> bool {
+        use std::sync::atomic::Ordering::*;
+        if !self.active.load(Relaxed) {
+            self.active.store(true, Relaxed);
+        }
+        let lane = &self.lanes[entity.index() as usize & (Self::LANES - 1)];
+        let mask = Self::LANE_CAPACITY - 1;
+        let mut pos = lane.enqueue.0.load(Relaxed);
+        loop {
+            let slot = &lane.slots[pos & mask];
+            let diff = slot.stamp.load(Acquire) as isize - pos as isize;
+            if diff == 0 {
+                match lane.enqueue.0.compare_exchange_weak(pos, pos + 1, Relaxed, Relaxed) {
+                    Ok(_) => {
+                        slot.entity.store(entity.0, Relaxed);
+                        slot.tag.store((component.0 << 2) | kind as u32, Relaxed);
+                        slot.stamp.store(pos + 1, Release);
+                        return true;
+                    }
+                    Err(p) => pos = p,
+                }
+            } else if diff < 0 {
+                return false;
+            } else {
+                pos = lane.enqueue.0.load(Relaxed);
+            }
+        }
+    }
+
+    /// Whether anything may be waiting. For a journal no shared writer ever
+    /// touched this is one relaxed load of a flag: all every other journal
+    /// write pays for this feature.
+    #[inline]
+    pub fn pending(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.active.load(Relaxed)
+            && self.lanes.iter().any(|l| l.enqueue.0.load(Relaxed) != l.dequeue.0.load(Relaxed))
+    }
+
+    /// Next published record. Single consumer (the journals' lock holder).
+    #[inline]
+    pub fn pop(&self) -> Option<(ComponentId, Entity, ComponentChangeKind)> {
+        use std::sync::atomic::Ordering::*;
+        let mask = Self::LANE_CAPACITY - 1;
+        for lane in self.lanes.iter() {
+            let pos = lane.dequeue.0.load(Relaxed);
+            let slot = &lane.slots[pos & mask];
+            if slot.stamp.load(Acquire) != pos + 1 {
+                continue;
+            }
+            let entity = Entity(slot.entity.load(Relaxed));
+            let tag = slot.tag.load(Relaxed);
+            slot.stamp.store(pos + mask + 1, Release);
+            lane.dequeue.0.store(pos + 1, Relaxed);
+            let kind = match tag & 3 {
+                0 => ComponentChangeKind::Inserted,
+                1 => ComponentChangeKind::Mutated,
+                _ => ComponentChangeKind::Removed,
+            };
+            return Some((ComponentId(tag >> 2), entity, kind));
+        }
+        None
     }
 }

@@ -225,7 +225,7 @@ pub use token::{HasTypeToken, TypeToken};
 pub use component_ref::{ComponentHandle, ComponentRef};
 pub use mut_guard::{Mut, MutDyn};
 pub use world::{InsertDynError, World};
-pub use shared::{SharedGuard, SharedMiss, SharedPlain, SharedView, SharedWorld};
+pub use shared::{ExclusiveGuard, SharedGuard, SharedMiss, SharedPlain, SharedView, SharedWorld};
 
 #[cfg(feature = "telemetry")]
 pub use telemetry::{TelemetryServer, TelemetrySnapshot};

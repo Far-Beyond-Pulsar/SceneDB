@@ -1,37 +1,37 @@
 # Shared-reference component access
 
-`SharedWorld` / `SharedView` (`scenedb_api/src/shared.rs`): write and read fixed-size plain-data components (first
-`Transform`-like values) from several threads through a *read* lock, while a renderer or anything else that needs
-`&mut World` takes the write lock as before. Structural changes (spawn, despawn, add/remove component, column growth)
-are unchanged and still need `&mut World`.
+`SharedWorld` / `SharedView` (`scenedb_api/src/shared.rs`): write and read plain-data components (first `Transform`-like
+values) from several threads through a shared gate, while a renderer or anything else that needs `&mut World` takes the
+exclusive side as before. Structural changes (spawn, despawn, add/remove component, column growth) are unchanged and
+still need `&mut World`.
 
 ## API
 
 ```rust
-unsafe impl SharedPlain for Xf {}            // Copy, no Drop, no handles, size % 4 == 0, align >= 4 (const-asserted)
+unsafe impl SharedPlain for Xf {}            // Copy, no Drop, no handles (words fast path if size % 4 == 0 && align >= 4)
 let world = SharedWorld::new(world);
 
-world.shared().write(e, Xf { .. })?;         // any number of threads at once
-world.shared().update::<Xf>(e, |v| v.x += 1.0)?;   // atomic read-modify-write, closure runs inside the row's stripe
-let v: Xf = world.shared().read(e)?;         // never torn
-let w: &mut World = &mut *world.exclusive(); // everything else: get, query, spawn, GPU flush
-// or, inside one phase of a frame, with no lock: let view = world.shared_view();  (borrows &mut World)
+world.shared().write(e, Xf { .. })?;               // any number of threads at once
+world.shared().update::<Xf>(e, |v| v.x += 1.0)?;   // atomic read-modify-write; closure runs inside the row's stripe
+let v: Xf = world.shared().read(e)?;               // never torn
+let mut w = world.exclusive();                      // &mut World: get, query, spawn, GPU flush; excludes every shared guard
+// or, inside one phase of a frame, with no gate: let view = world.shared_view();  (borrows &mut World for the view's life)
 ```
 
 ### Compile-time enforcement
 
-The one contract that cannot be checked by the callee is *no plain `&T` of a component while a shared writer may run*
-(`get` and queries hand out `&T`). It is a type error instead of a rule:
+The contract the callee cannot check is *no plain `&T` of a component while a shared writer may run* (`get` and queries
+hand out `&T`). It is a type error instead of a rule:
 
 - the raw calls on `World` are `pub(crate) unsafe`;
-- `SharedView` (what `SharedWorld::shared()` and `World::shared_view()` give) has `write`, `update`, `read`,
-  `is_alive` and the change-journal calls, and **no** `get`, no query and no `Deref` to `World`;
-- a plain `&World` is reachable only through `SharedWorld::exclusive()` (write lock, excludes every view) or while no
-  view exists (`shared_view` holds the `&mut World` borrow for the view's life).
+- `SharedView` (what `SharedWorld::shared()` and `World::shared_view()` give) has `write`, `update`, `read`, `is_alive`
+  and the change-journal calls, and **no** `get`, no query and no `Deref` to `World`;
+- a plain `&World` is reachable only through `SharedWorld::exclusive()` or while no view exists (`shared_view` holds the
+  `&mut World` borrow for the view's life).
 
-Unchecked by the compiler: that a type's `SharedPlain` impl is true (no handle fields; debug-asserted); `update`
-closures must be short and not touch the world. Doc tests of the two `compile_fail` examples do not run (the crate is a
-`dylib`).
+Not checked by the compiler: that a type's `SharedPlain` impl is true (no handle fields; debug-asserted); that `update`
+closures are short and do not touch the world; that a thread holding a `shared()` guard does not call `shared()` or
+`exclusive()` again (as with any lock). The crate is a `dylib`, so `compile_fail` doc tests do not run.
 
 ## Design
 
@@ -40,90 +40,105 @@ closures must be short and not touch the world. Doc tests of the two `compile_fa
   call and read by nothing else.
 * **Per-row seqlock, striped.** 1024 cache-line-sized `AtomicU32` sequences per world; a row maps to a stripe by hashing
   the address of its value (stable while any `&World` exists). Writer: CAS even -> odd (acquire), release fence, value as
-  relaxed `u32` stores, store next even (release). Reader: load (acquire), relaxed `u32` loads, acquire fence, reload,
-  retry if changed or odd. Every access to the value is atomic, so there is no data race in the language's sense
-  (Boehm, MSPC 2012). Two rows on one stripe share it: a retry or a short wait, never a wrong value.
-* **Write hooks**, in the same order as `get_mut` minus the handle ledger:
+  relaxed atomic words (bytes when the type is not word-shaped), store the next even number (release). Reader: load
+  (acquire), relaxed atomic loads, acquire fence, reload, retry if changed or odd. Every access to the value is atomic, so
+  there is no data race in the language's sense (Boehm, MSPC 2012). Two rows on one stripe share it: a retry or a short
+  wait, never a wrong value.
+* **The gate prefers the exclusive side and shards its readers.** A shared guard announces itself on one of 32
+  cache-line counters chosen by the thread's stack address (no shared counter to bounce, no statics); `exclusive()` sets a
+  flag that new shared callers wait on, then waits for the counters to drain (Dekker pattern, all `SeqCst`). A renderer
+  taking the world every frame therefore waits only for views already inside (nanoseconds each), never for the writers'
+  duty cycle.
+* **Write hooks**, in the order `get_mut` runs them minus the handle ledger:
 
   | hook | made safe by |
   |---|---|
   | GPU mirror upload | inside the stripe (mirror and row agree on the last writer); the mirror's buffers are internally locked |
-  | change tracker | its existing `Mutex` |
-  | change journal | its existing `Mutex`, recorded after the value is published: whoever sees an entry reads that write or a later one |
+  | change tracker | its existing `Mutex` (still a serial point when replication is attached; not staged) |
+  | change journal | lock-free staging: 8 lanes of bounded multi-producer queues chosen by entity index; the next journal access (`record`, `read`, `open`), which holds the journal mutex, drains them first, so an entity's insert / mutate / remove order is exact. A full lane falls back to the mutex (which drains before appending) |
   | object subscriptions | callbacks get a copy of the value just written, never the shared slot |
   | handle ledger | not supported (type contract) |
 
-* **Cost to code that does not use it: none.** `get`, `get_mut`, `insert`, queries read the same memory with the same
-  instructions. Measured, section "Existing paths" below.
+* **Cost to code that does not use it: none on the data paths.** `get`, `get_mut`, `insert`, queries read the same
+  memory with the same instructions. A *journaled* write on the existing paths pays one relaxed load of a flag (false until
+  a shared writer has ever staged a record). Measured below.
 
 ## Tests
 
-`tests/shared_access.rs` (stress, fixed operation counts): torn reads (4 writers x 200k writes, 3 readers checking an
-8-word value), atomic `update` from 4 threads (200k increments, exact), journal (one entry per write; an entry is never
-seen before its value), structural change racing shared writes (migrations between archetypes and column growth under the
-write lock while 8 threads write; no write is lost across a move), subscribers get consistent values. `examples/shared_hammer.rs`
-is the long-running application (below). Not run: loom (the stripe uses `AtomicU32::from_ptr` on column memory, which
-loom cannot model), Miri (the crate is a boundary dylib), ThreadSanitizer (nightly only here).
+`tests/shared_access.rs` (stress, fixed operation counts): torn reads (4 writers x 200k, 3 readers checking an 8-word
+value), odd-sized (7-byte) values, atomic `update` from 4 threads (200k increments, exact), journal (one entry per write;
+an entry is never seen before its value), exact journal order across shared and exclusive writes, a full staging lane
+(20 000 writes to one entity, none lost), structural change racing shared writes (migrations between archetypes and column
+growth while 8 threads write; nothing lost across a move), subscribers see consistent values, and an exclusive acquirer
+is not starved by 8 saturating writers (worst wait < 50 ms over 500 acquisitions).
+`tests/shared_loom.rs`: the seqlock protocol model-checked with loom (1 writer + 1 reader, and 2 writers; preemption
+bound 3). `tests/shared_gpu_mirror.rs` (`--features gpu`, needs a GPU): 4 threads write 8 mirrored rows 2 000 times each,
+then the GPU buffer is read back and must equal the CPU row for every row. `examples/shared_hammer.rs` is the long-running
+application (below). Not done: Miri (boundary dylib), ThreadSanitizer (nightly only here), any non-x86 run.
 
 ## The hammer (measurements)
 
-`cargo run -p scenedb_api --example shared_hammer -- --secs 2 --writers 1,2,4,8` (see its header). Per cell: W writer
-threads (8-word values), one observer thread (continuous reads, checks every value), one frame thread (takes exclusive
-access every ~250 us, reads all entities, holds 20 us, records the wait). Disjoint = each writer owns entities; hot = all
-writers hit one entity. Any torn read or lost write fails the run. Machine: 32 logical cores, Windows, release,
-2 s per cell, one run (numbers vary a few percent; treat < 15 % as noise).
+`cargo run -p scenedb_api --example shared_hammer -- --secs 1.5 --repeats 3 --writers 1,2,4,8` (see its header). Per
+cell: W writer threads (8-word values), one observer (continuous reads, checks every value), one frame thread (takes
+exclusive access every ~250 us, reads all entities, holds 20 us, records the wait). Disjoint = each writer owns its
+entities; hot = all writers hit one entity. Any torn read or lost write fails the run. Machine: 32 logical cores,
+Windows, release; each cell is the median of 3 runs of 1.5 s. Treat < 15 % as noise.
 
-| writers | before (RwLock write + `get_mut`) | shared | shared + journal | bevy_ecs `RwLock<World>` | raw seqlock, no ECS |
+Writes per second, all writers combined:
+
+| writers | before (write lock + `get_mut`) | shared | shared + journal | bevy_ecs `RwLock<World>` | raw seqlock, no ECS, no lock |
 |---|---:|---:|---:|---:|---:|
-| 1 disjoint | 14.0M/s | 12.4M | 10.9M | 12.5M | 16.6M |
-| 2 disjoint | 11.3M | 17.4M | 10.9M | 11.5M | 19.6M |
-| 4 disjoint | 6.6M | 17.9M | 8.0M | 8.6M | 21.1M |
-| 8 disjoint | 5.0M | 19.8M | 5.7M | 6.3M | 18.9M |
-| 1 hot | 13.5M | 18.8M | 13.9M | 13.3M | 16.4M |
-| 8 hot | 5.1M | 8.4M | 5.8M | 6.2M | 8.9M |
+| 1 disjoint | 14.7M | 27.7M | 18.3M | 12.7M | 65M |
+| 2 disjoint | 9.6M | 52.9M | 23.7M | 10.0M | 123M |
+| 4 disjoint | 6.3M | 99M | 33.2M | 7.1M | 280M |
+| 8 disjoint | 3.6M | 195M | 21.8M | 5.2M | 644M |
+| 1 hot | 15.5M | 43M | 29.4M | 12.6M | 179M |
+| 8 hot | 3.8M | 3.8M | 3.2M | 4.9M | 11.7M |
 
-Writes per second, all writers combined. Observer reads/s at 8 disjoint writers: before 0.54M, shared 2.7M, shared +
-journal 17.7M, bevy 0.61M, raw seqlock 2.4M. Write p99 at 8 disjoint writers: before 16.9 us, shared 1.5 us, bevy 12.2 us.
-Full table: run the application (about 90 s).
+Frame thread (renderer) wait for exclusive access, p99, 8 disjoint writers: before 44.8 us, shared 2.3 us, shared +
+journal 153 us (bevy 36.7 us). Write p99 at 8 disjoint writers: before 39.6 us, shared 0.3 us, bevy 23.4 us. Observer
+reads at 8 disjoint writers: before 0.47M/s, shared 15.7M/s. The full table is the application's output (about 4 min).
 
 ### Where SceneDB wins
 
-Past two writers the shared path scales (12 -> 20M/s) while a write-locked world falls (14 -> 5M/s), 4x at 8 writers;
-write tail latency is 10x lower; the observer thread reads 5x more. It matches the hand-rolled seqlock array within
-noise at 8 writers and is within 1.3x of it at 1-4.
+Disjoint rows scale with writers (28M -> 195M/s) while a write-locked world falls (14.7M -> 3.6M/s), 55x at 8 writers;
+write tails are three orders lower; the renderer's wait is smaller than before. Even one writer is 1.9x the old path (the
+exclusive gate it replaces cost more than the sharded one).
 
 ### Where it loses (honest)
 
-* **One writer, disjoint rows: slower than the write lock** (12.4M vs 14.0M; 10.9M with a journal). The shared write
-  pays the stripe hash, a CAS, a copy in and out, and (journal on) a mutex push. The gain is only when threads overlap.
-* **The journal is a serial point.** `shared + journal` is not faster than the locked path at 4+ writers (8.0M vs 6.6M at
-  4, 5.7M vs 5.0M at 8): every write takes the journal's `Mutex`. A lock-free ring would fix it; not built.
-* **The frame thread waits longer for exclusive access.** With writers saturating the read lock, the lock-holder (the
-  renderer) waits p99 224 us at 8 writers, against 31 us for the old path (writers there queue behind it). The old path
-  stalls the *writers*; this one can stall the *renderer*. In the hammer the writers run 100 % duty; a network thread at
-  125 Hz will not, but the lock is `std::sync::RwLock` and its fairness is the platform's. Fix if it matters: a
-  write-preferring lock or an epoch gate in `SharedWorld::exclusive`.
-* **Hot single row, 8 writers**: 8.4M, roughly the raw seqlock (8.9M); both are limited by one cache line.
-* bevy_ecs cannot write one component from threads outside its schedule except behind a lock; the number is "the best a
-  lock-wrapped ECS does", not a claim about its scheduler (which runs systems with disjoint access in parallel and needs
-  no lock inside them). Flecs, EnTT, DOTS and the MassEntity framework were not run here; the survey below is design only.
-  No published numbers for concurrent same-component writes exist for any of them (none offers it); there is nothing to
-  match.
+* **Against a raw seqlock array with no ECS and no lock SceneDB is 2.3x-3.3x slower** (e.g. 195M vs 644M at 8 disjoint
+  writers): the price of entity lookup, the sharded gate (two `SeqCst` read-modify-writes per op) and the hook checks. The
+  earlier "within noise of raw" claim was made against a raw array that took a `std` `RwLock` per operation; it was not the
+  upper bound.
+* **One hot row, 8 writers**: 3.8M, equal to the old locked path and below bevy behind a lock (4.9M) and the raw seqlock
+  (11.7M). The stripe CAS convoys; there is no fix short of not writing one row from 8 threads.
+* **The journal still costs 2-9x** (195M -> 21.8M at 8 disjoint writers): lanes remove the shared counter, but each record
+  is still a slot claim plus stamp, and the drain (under the journal mutex, at the next read) is single-threaded. It scales
+  (18M -> 33M) and beats the old path, but it is the dominant cost of an observed component. The replication change
+  tracker, if attached, is still one mutex.
+* **Frame wait with the journal on** is worse than without (p99 153 us at 8 writers; max 0.5 ms): not understood. The frame
+  thread does not touch the journal; suspected cache and scheduler pressure from the drains. Unresolved.
+* bevy_ecs cannot write one component from threads outside its schedule except behind a lock; that row is "the best a
+  lock-wrapped ECS does", not a claim about its scheduler. Flecs, EnTT, DOTS and MassEntity were not run (no offline
+  build of them here); the survey below is design only. None of them offers this operation, so there are no published
+  numbers to match.
 
 ### Existing paths: before / after (`benches/existing_paths.rs`)
 
-Same bench binary on `main` and on this branch, built into separate folders and alternated (3 rounds each, criterion
-means):
+The same bench binary built on commit 4fb8cf6 ("before") and on this branch ("after"), run from separate folders and
+alternated, 3 rounds, criterion means (the machine was busier than for the earlier run, so absolute values differ):
 
-| path | before | after |
+| path (x4096 unless noted) | before | after |
 |---|---:|---:|
-| `get` x4096 | 25.2-25.9 us | 25.1-25.8 us |
-| `get_mut` x4096 | 133-138 us | 134-137 us |
-| `insert` in place x4096 | 75.5-76.9 us | 75.4-79.4 us |
-| 2-component query | 2.31-2.39 us | 2.29-2.32 us |
-| spawn + 2 inserts x256 | 23.1-23.3 us | 23.4-23.6 us |
+| `get` | 25.4-43.5 us | 25.4-27.2 us |
+| `get_mut` | 158-165 us | 151-159 us |
+| `get_mut` + journal on, drained each pass | 245-255 us | 237-239 us |
+| `insert` in place | 76-91 us | 77-81 us |
+| 2-component query | 2.27-2.34 us | 2.28-2.33 us |
+| spawn + 2 inserts x256 | 23.2-24.0 us | 23.2-24.4 us |
 
-Unchanged within noise. (A first single "after" reading of `get` 44 us was noise; alternating removed it.)
+Unchanged within noise (the 43.5 us first "before" `get` is a cold-start outlier).
 
 ## Survey: how other ECSs handle it
 
@@ -144,12 +159,14 @@ The closest analogue to this feature is Unity's `NativeDisableParallelForRestric
 
 ## Unverified / open
 
-* Only Windows x86-64 measured; weaker memory models (ARM) rely on the fences in `shared.rs`, untested here.
+* Only Windows x86-64 measured and tested; ARM (consoles, phones, headsets) relies on the fences in `shared.rs` and the
+  loom model, neither run there.
 * `Vec::as_ptr` provenance for the in-place atomic store: sound in practice (the allocation is ours); a strict
-  aliasing-model checker has not been run.
-* GPU mirror under shared writes: hooks are wired and compile (`--features gpu`), and the mirror is `Sync`, but no test
-  drives a live mirror from several writer threads.
-* Journal ring overflow under shared write rates (65 536 entries) is the existing `Overflowed` behaviour; readers must
-  keep up or rescan.
-* Follow-up: the collab net thread (`ui_level_editor/src/core/collab/core.rs`) is not switched; it holds `Arc<RwLock<SceneDb>>`,
-  so it needs a `SharedWorld` inside `SceneDb` first.
+  aliasing-model checker (Miri) has not been run.
+* Handle-carrying components and the replication change tracker are not lock-free (documented above).
+* Journal ring overflow (65 536 entries) is the existing `Overflowed` behaviour; readers must keep up or rescan.
+* `world_state` fails 2 tests on `gpu/vram.rs` statics and `scenedb_impl --lib` fails
+  `classify_with_undrained_transitions_panics_in_debug` in release: both exist without this branch (the second is the
+  known release-only `should_panic`).
+* Follow-up: the collab net thread (`ui_level_editor/src/core/collab/core.rs`) is not switched; it holds
+  `Arc<RwLock<SceneDb>>`, so it needs a `SharedWorld` inside `SceneDb` first.

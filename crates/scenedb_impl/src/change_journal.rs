@@ -123,6 +123,7 @@ impl ChangeJournalsDefaultImpl for ChangeJournals {
         Self {
             id: (crate::runtime::runtime().next_journals_id)(),
             journals: AHashMap::default(),
+            staged: Arc::new(StagedChanges::new()),
         }
     }
 }
@@ -150,6 +151,7 @@ pub(crate) trait ChangeJournalsChangeJournalImpl: Sized {
 
 impl ChangeJournalsChangeJournalImpl for ChangeJournals {
      fn open(&mut self, component: ComponentId) -> ChangeCursor {
+        self.drain_staged();
         let end = self.journal(component).end();
         ChangeCursor { journals: self.id, component, next: end }
     }
@@ -165,12 +167,16 @@ impl ChangeJournalsChangeJournalImpl for ChangeJournals {
     /// Records `kind` for `(entity, component)` if that type is journaled.
     #[inline]
      fn record(&mut self, entity: Entity, component: ComponentId, kind: ComponentChangeKind) {
+        if self.staged.pending() {
+            self.drain_staged();
+        }
         if let Some(journal) = self.journals.get_mut(&component) {
             journal.push(ComponentChange { entity, kind });
         }
     }
 
      fn read(&mut self, cursor: &mut ChangeCursor, out: &mut Vec<ComponentChange>) -> ChangeRead {
+        self.drain_staged();
         let id = self.id;
         let journal = self.journal(cursor.component);
         if cursor.journals != id {
@@ -291,4 +297,24 @@ pub(crate) fn new_handle() -> ChangeJournalHandle {
     std::sync::Arc::new(std::sync::Mutex::new(
         <ChangeJournals as ChangeJournalsDefaultImpl>::imp_fwd_default_default(),
     ))
+}
+
+pub(crate) trait DrainStaged {
+    fn drain_staged(&mut self);
+}
+
+impl DrainStaged for ChangeJournals {
+    /// Move every published staged record into its journal, in claim order.
+    /// Called with the journals' lock held (the only consumer).
+    #[inline]
+    fn drain_staged(&mut self) {
+        let staged = Arc::clone(&self.staged);
+        // Bounded: a drain that races steady producers must still end.
+        for _ in 0..16 * 1024 {
+            let Some((component, entity, kind)) = staged.pop() else { break };
+            if let Some(journal) = self.journals.get_mut(&component) {
+                journal.push(ComponentChange { entity, kind });
+            }
+        }
+    }
 }

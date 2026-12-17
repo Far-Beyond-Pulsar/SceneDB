@@ -190,19 +190,18 @@ struct Row {
 }
 struct RawSeqlock {
     rows: Vec<Row>,
-    frame_lock: RwLock<()>,
+
 }
 impl RawSeqlock {
     fn new(n: usize) -> Self {
         Self {
             rows: (0..n).map(|_| Row { seq: AtomicU32::new(0), words: Default::default() }).collect(),
-            frame_lock: RwLock::new(()),
+
         }
     }
 }
 impl Backend for RawSeqlock {
     fn write(&self, ent: usize, v: u32) {
-        let _g = self.frame_lock.read().unwrap();
         let r = &self.rows[ent];
         let s = loop {
             let s = r.seq.load(Ordering::Relaxed);
@@ -218,12 +217,10 @@ impl Backend for RawSeqlock {
         r.seq.store(s + 2, Ordering::Release);
     }
     fn observe(&self, ent: usize) -> [u32; 8] {
-        let _g = self.frame_lock.read().unwrap();
         self.read_row(ent)
     }
     fn frame(&self, n: usize, hold: Duration) -> (u64, bool) {
         let t = Instant::now();
-        let _g = self.frame_lock.write().unwrap();
         let wait = t.elapsed().as_nanos() as u64;
         let ok = (0..n).all(|i| consistent(&self.read_row(i)));
         hold_for(hold);
@@ -401,6 +398,7 @@ fn main() {
     let mut writers = vec![1usize, 2, 4, 8];
     let mut entities = 64usize;
     let mut json: Option<String> = None;
+    let mut repeats = 3usize;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -409,6 +407,7 @@ fn main() {
             "--writers" => { writers = args[i + 1].split(',').map(|s| s.parse().unwrap()).collect(); i += 1; }
             "--entities" => { entities = args[i + 1].parse().unwrap(); i += 1; }
             "--json" => { json = Some(args[i + 1].clone()); i += 1; }
+            "--repeats" => { repeats = args[i + 1].parse().unwrap(); i += 1; }
             other => panic!("unknown argument {other}"),
         }
         i += 1;
@@ -420,15 +419,32 @@ fn main() {
     let mut cells = Vec::new();
     for mode in [Mode::Disjoint, Mode::Hot] {
         for &w in &writers {
-            let backends: Vec<(&'static str, Arc<dyn Backend>)> = vec![
-                ("scenedb write-lock (before)", Arc::new(SceneLocked::new(entities))),
-                ("scenedb shared (new)", Arc::new(SceneShared::new(entities, false))),
-                ("scenedb shared + journal", Arc::new(SceneShared::new(entities, true))),
-                ("bevy_ecs RwLock<World>", Arc::new(BevyLocked::new(entities))),
-                ("raw seqlock, no ECS", Arc::new(RawSeqlock::new(entities))),
+            let names = [
+                "scenedb write-lock (before)",
+                "scenedb shared (new)",
+                "scenedb shared + journal",
+                "bevy_ecs RwLock<World>",
+                "raw seqlock, no ECS, no lock",
             ];
-            for (name, b) in backends {
-                let c = run(name, b, mode, w, entities, secs);
+            for (idx, name) in names.iter().enumerate() {
+                // Median run (by writes/s) of `repeats` fresh runs; torn/lost summed over all of them.
+                let mut runs: Vec<Cell> = (0..repeats)
+                    .map(|_| {
+                        let b: Arc<dyn Backend> = match idx {
+                            0 => Arc::new(SceneLocked::new(entities)),
+                            1 => Arc::new(SceneShared::new(entities, false)),
+                            2 => Arc::new(SceneShared::new(entities, true)),
+                            3 => Arc::new(BevyLocked::new(entities)),
+                            _ => Arc::new(RawSeqlock::new(entities)),
+                        };
+                        run(name, b, mode, w, entities, secs)
+                    })
+                    .collect();
+                let bad: u64 = runs.iter().map(|c| c.torn + c.lost).sum();
+                runs.sort_by(|a, b| a.writes_per_s.partial_cmp(&b.writes_per_s).unwrap());
+                let mut c = runs[runs.len() / 2].clone();
+                c.torn = bad;
+                c.lost = 0;
                 println!(
                     "| {} | {} | {} | {:.2}M | {} | {} | {:.2}M | {:.1} | {:.1} | {:.1} | {} | {} |",
                     c.backend, c.mode, c.writers, c.writes_per_s / 1e6, c.write_p50_ns, c.write_p99_ns,

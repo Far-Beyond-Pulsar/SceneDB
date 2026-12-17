@@ -262,3 +262,120 @@ fn subscribers_are_handed_the_value_just_written() {
     }
     assert_eq!(hits.load(Ordering::Relaxed), 10_000);
 }
+
+// ---- ordering against structural/exclusive writes ----------------------------
+
+#[test]
+fn journal_order_is_exact_across_shared_and_exclusive_writes() {
+    let (w, es) = world_with(1);
+    let mut cursor = w.open_change_cursor::<Eight>();
+    let w = SharedWorld::new(w);
+    // shared write, then an exclusive remove: the journal must read Mutated, Removed.
+    w.shared().write(es[0], Eight::all(1)).unwrap();
+    w.exclusive().remove::<Eight>(es[0]);
+    let mut out = Vec::new();
+    assert_eq!(w.shared().read_changes(&mut cursor, &mut out), ChangeRead::Complete);
+    let kinds: Vec<_> = out.iter().map(|c| c.kind).collect();
+    use pulsar_scenedb::ComponentChangeKind::*;
+    assert_eq!(kinds, [Mutated, Removed]);
+}
+
+#[test]
+fn a_full_staging_queue_falls_back_without_losing_or_reordering() {
+    // More writes than the staging queue holds, with no read in between.
+    let (w, es) = world_with(1);
+    let mut cursor = w.open_change_cursor::<Eight>();
+    let w = Arc::new(SharedWorld::new(w));
+    let hs: Vec<_> = (0..4)
+        .map(|_| {
+            let (w, e) = (w.clone(), es[0]);
+            thread::spawn(move || {
+                for k in 0..5_000u32 {
+                    w.shared().write(e, Eight::all(k)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    let mut out = Vec::new();
+    assert_eq!(w.shared().read_changes(&mut cursor, &mut out), ChangeRead::Complete);
+    assert_eq!(out.len(), 20_000);
+}
+
+// ---- values that are not whole words ---------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Odd([u8; 7]);
+unsafe impl SharedPlain for Odd {}
+
+#[test]
+fn odd_sized_values_are_never_torn() {
+    let mut w = World::new();
+    let e = w.spawn();
+    w.insert(e, Odd([0; 7]));
+    let w = Arc::new(SharedWorld::new(w));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (1..=3u8)
+        .map(|t| {
+            let w = w.clone();
+            thread::spawn(move || {
+                for i in 0..100_000u32 {
+                    w.shared().write(e, Odd([t.wrapping_add(i as u8); 7])).unwrap();
+                }
+            })
+        })
+        .collect();
+    let reader = {
+        let (w, stop) = (w.clone(), stop.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let v = w.shared().read::<Odd>(e).unwrap();
+                assert!(v.0.iter().all(|b| *b == v.0[0]), "torn: {v:?}");
+            }
+        })
+    };
+    for h in writers {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+}
+
+// ---- the renderer is not starved ---------------------------------------------
+
+#[test]
+fn exclusive_access_is_not_starved_by_saturating_writers() {
+    let (w, es) = world_with(8);
+    let w = Arc::new(SharedWorld::new(w));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..8)
+        .map(|i| {
+            let (w, stop, e) = (w.clone(), stop.clone(), es[i]);
+            thread::spawn(move || {
+                let mut k = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    k += 1;
+                    w.shared().write(e, Eight::all(k)).unwrap();
+                }
+            })
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let mut worst = std::time::Duration::ZERO;
+    for _ in 0..500 {
+        let t = std::time::Instant::now();
+        let g = w.exclusive();
+        worst = worst.max(t.elapsed());
+        assert!(es.iter().all(|e| g.get::<Eight>(*e).unwrap().consistent()));
+        drop(g);
+        thread::sleep(std::time::Duration::from_micros(50));
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in writers {
+        h.join().unwrap();
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "exclusive access starved");
+    assert!(worst < std::time::Duration::from_millis(50), "worst wait {worst:?}");
+}
