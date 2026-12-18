@@ -275,6 +275,23 @@ mod tests {
     }
 
     #[test]
+    fn dropped_staged_records_overflow_a_caught_up_cursor() {
+        let cid = crate::component::component_id::<u32>();
+        let mut journals = ChangeJournals::default();
+        let mut cursor = journals.open(cid);
+        journals.record(entity(1), cid, ComponentChangeKind::Mutated);
+        let mut out = Vec::new();
+        assert_eq!(journals.read(&mut cursor, &mut out), ChangeRead::Complete);
+        // A full lane dropped a shared write, and nothing else is in the drain.
+        journals.staged.mark_overflow();
+        out.clear();
+        assert_eq!(journals.read(&mut cursor, &mut out), ChangeRead::Overflowed);
+        journals.record(entity(2), cid, ComponentChangeKind::Mutated);
+        assert_eq!(journals.read(&mut cursor, &mut out), ChangeRead::Complete);
+        assert_eq!(out.iter().map(|c| c.entity).collect::<Vec<_>>(), [entity(2)]);
+    }
+
+    #[test]
     fn a_lagging_reader_overflows_instead_of_reading_a_gap() {
         let cid = crate::component::component_id::<u32>();
         let mut journals = ChangeJournals::default();
@@ -325,7 +342,9 @@ impl DrainStaged for ChangeJournals {
         });
         if staged.take_overflow() {
             for journal in journals.values_mut() {
-                journal.first = journal.end();
+                // One past the end: a cursor that had read everything is behind `first` too, so it
+                // is told. With `first = end()` it read `Complete` and the dropped change was lost.
+                journal.first = journal.end() + 1;
                 journal.entries.clear();
             }
         }
