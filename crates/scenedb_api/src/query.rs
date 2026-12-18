@@ -75,6 +75,17 @@ pub trait WorldQuery<'w>: Sized {
     unsafe fn fetch(fetch: Self::Fetch, row: usize) -> Self::Item;
 }
 
+/// A query that only reads, and so may run on `&World`.
+///
+/// # Safety
+/// `fetch` yields no `&mut` and nothing that can write a column.
+pub unsafe trait ReadOnlyQuery<'w>: WorldQuery<'w> {}
+
+// SAFETY: shared references only.
+unsafe impl<'w, T: Component> ReadOnlyQuery<'w> for &'w T {}
+// SAFETY: yields nothing.
+unsafe impl<'w> ReadOnlyQuery<'w> for () {}
+
 impl<'w, T: Component> WorldQuery<'w> for &'w T {
     type Item = &'w T;
     /// Base pointer into the column's `Vec<T>` backing storage — `fetch`
@@ -174,6 +185,9 @@ impl<'w> WorldQuery<'w> for () {
 
 macro_rules! impl_world_query_tuple {
     ($($Q:ident),+) => {
+        // SAFETY: every element is read-only.
+        unsafe impl<'w, $($Q: ReadOnlyQuery<'w>),+> ReadOnlyQuery<'w> for ($($Q,)+) {}
+
         impl<'w, $($Q: WorldQuery<'w>),+> WorldQuery<'w> for ($($Q,)+) {
             type Item = ($($Q::Item,)+);
             type Fetch = ($($Q::Fetch,)+);
@@ -264,7 +278,7 @@ pub struct QueryIter<'w, Q: WorldQuery<'w>> {
 }
 
 impl<'w, Q: WorldQuery<'w>> QueryIter<'w, Q> {
-    #[doc(hidden)] pub fn new(world: &'w World) -> Self {
+    pub(crate) fn new(world: &'w World) -> Self {
         let mut iter = Self {
             archetypes: &world.archetypes,
             arch_idx: 0,
@@ -381,7 +395,7 @@ pub struct QueryItemsIter<'w, Q: WorldQuery<'w>> {
 }
 
 impl<'w, Q: WorldQuery<'w>> QueryItemsIter<'w, Q> {
-    #[doc(hidden)] pub fn new(world: &'w World) -> Self {
+    pub(crate) fn new(world: &'w World) -> Self {
         let mut iter = Self {
             archetypes: &world.archetypes,
             arch_idx: 0,
@@ -462,7 +476,12 @@ impl World {
     ///
     /// An empty tuple `()` matches every archetype and can be used to iterate
     /// all entities without fetching any component data.
-    pub fn query<'w, Q: WorldQuery<'w>>(&'w self) -> QueryIter<'w, Q> {
+    pub fn query<'w, Q: ReadOnlyQuery<'w>>(&'w self) -> QueryIter<'w, Q> {
+        QueryIter::new(self)
+    }
+
+    /// [`query`](Self::query) for patterns with `&mut` components.
+    pub fn query_mut<'w, Q: WorldQuery<'w>>(&'w mut self) -> QueryIter<'w, Q> {
         QueryIter::new(self)
     }
 
@@ -483,7 +502,12 @@ impl World {
     ///     // ...
     /// }
     /// ```
-    pub fn query_items<'w, Q: WorldQuery<'w>>(&'w self) -> QueryItemsIter<'w, Q> {
+    pub fn query_items<'w, Q: ReadOnlyQuery<'w>>(&'w self) -> QueryItemsIter<'w, Q> {
+        QueryItemsIter::new(self)
+    }
+
+    /// [`query_items`](Self::query_items) for patterns with `&mut` components.
+    pub fn query_items_mut<'w, Q: WorldQuery<'w>>(&'w mut self) -> QueryItemsIter<'w, Q> {
         QueryItemsIter::new(self)
     }
 }

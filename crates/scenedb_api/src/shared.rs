@@ -1,77 +1,61 @@
-//! Shared-reference component access: write and read a fixed-size plain-data
-//! component through `&World`, from several threads at once, without the
-//! world write lock.
+//! Shared-reference component access: write a fixed-size plain-data component
+//! through `&World`, from several threads at once, while other threads read it
+//! through the same `&World`.
 //!
-//! # Why
+//! # The rule is a type
 //!
-//! Every other write path takes `&mut World`, so a second thread that moves an
-//! object (a collaborator's drag, a network replica) has to take the whole
-//! world's write lock, and a thread that holds that lock every frame (a
-//! renderer flushing its mirror) and the writer stall each other. This module
-//! is the narrow opt-in alternative: a component value is overwritten in
-//! place under a *shared* borrow, and readers never see a half-written value.
+//! A component that is written shared is stored as a [`SharedCell<V>`] (or a
+//! newtype over one, [`shared_component!`](crate::shared_component)). The
+//! value sits in an `UnsafeCell` beside its own sequence number, and the only
+//! read through `&SharedCell<V>` is [`SharedCell::load`], an atomic seqlock
+//! copy. So `get`, queries and reflected reads keep working under `&World`
+//! and hand out `&SharedCell<V>`, but **no `&V` can be obtained from a shared
+//! borrow**: code that used to read fields of the component no longer
+//! compiles. A plain `&mut V` exists only through `&mut World`, which excludes
+//! every shared writer.
+//!
 //! Structural changes (spawn, despawn, adding or removing components, column
-//! growth) are unchanged and still need `&mut World`; because that is
-//! exclusive with every `&World` holder, a shared write can never race one.
+//! growth) still need `&mut World`.
 //!
 //! # Cost
 //!
-//! * Code that does not call [`World::write_shared`], [`World::update_shared`]
-//!   or [`World::read_shared`] pays nothing: no field on a column, row or
-//!   entity slot changes, `get`/`get_mut` read the same memory and run the
-//!   same instructions. The one addition to `World` is a lazily created
-//!   stripe table (a `OnceLock`, one pointer), touched only here.
-//! * A shared write: one hash of the value's address, one compare-exchange on
-//!   its stripe (uncontended: one cache line, usually the writer's own), the
-//!   value stored as relaxed `u32` words, one release store; then the hooks a
-//!   write owes (below), each only if its subsystem is present.
-//! * A shared read: two acquire loads on the stripe and the value as relaxed
-//!   `u32` loads; no stores, so readers never make writers' cache lines
-//!   bounce except when a row is actually being written.
+//! * A read: two loads of the row's sequence and the value as relaxed words.
+//!   No store.
+//! * A write: one compare-exchange on the row's own sequence (no other row is
+//!   touched), the words, one release store, one `SeqCst` fence, then a load
+//!   or two per attached hook once the entity is already marked (below).
+//! * Memory: 8 bytes per row (the sequence).
 //!
-//! # The protocol (a striped seqlock)
+//! # The protocol (a per-row seqlock)
 //!
-//! A stripe is a `u64` sequence number on its own cache line (64 bits: a
-//! 32-bit one would repeat after 2^31 writes, which a hot row reaches in under a
-//! minute, and a reader paused across that many writes would accept a torn copy).
-//! A row maps to a stripe by hashing its entity index, so every component of one
-//! entity shares a stripe: writers of the same GPU-mirror row (components can share
-//! one buffer row) are serialised, not only writers of the same value. A writer takes the stripe by
-//! compare-exchanging an even sequence to the next odd one, stores the value
-//! as relaxed atomic words, and publishes by storing the following even
-//! number with release ordering. A reader loads the sequence (acquire), copies
-//! the words (relaxed atomic loads), fences (acquire) and loads the sequence
-//! again; it keeps the copy only if both loads were equal and even. This is
-//! the formulation in Boehm, "Can Seqlocks Get Along With Programming
-//! Language Memory Models?" (MSPC 2012): all value accesses are atomic, so
-//! there is no data race in the language's sense, and no `unsafe` reasoning
-//! about torn plain reads. Writers to different stripes never wait for each
-//! other; two rows that hash to one stripe share it, which costs a retry or a
-//! short wait, never correctness.
+//! A writer takes the row by compare-exchanging an even sequence to the next
+//! odd one, stores the value as relaxed atomic words, and publishes by storing
+//! the following even number with release ordering. A reader loads the
+//! sequence (acquire), copies the words (relaxed atomic loads), fences
+//! (acquire) and loads the sequence again; it keeps the copy only if both
+//! loads were equal and even (Boehm, "Can Seqlocks Get Along With Programming
+//! Language Memory Models?", MSPC 2012).
 //!
 //! # Write hooks
 //!
-//! A shared write owes what [`World::get_mut`] owes, through the same
-//! machinery, each made safe for concurrent callers by the lock it already
-//! has or a small one of its own:
-//!
-//! | hook | how it is made safe |
+//! | hook | what a shared write does |
 //! |---|---|
-//! | GPU mirror upload | inside the stripe, so two writers of one row leave the mirror holding the value the row holds (the mirror's own buffers are internally locked) |
-//! | change tracker | its existing `Mutex` |
-//! | change journal | lock-free staging lanes (only for a component someone opened a cursor on), drained in claim order by the next journal access; recorded after the value is published, so a reader that sees an entry reads that write or a later one |
-//! | object subscriptions | callbacks get the value just written (a local copy), never the shared slot; delivered in per-row commit order (a second per-stripe flag is held from before the store until after the callbacks, which run outside the sequence, so a callback may read but must not write a row of its own stripe). The world's `ObjectResolver` receives `&World`: it must not read a component that is written shared |
-//! | handle ledger | not supported: a [`SharedPlain`] type must hold no handles (debug-asserted) |
+//! | GPU mirror | marks the entity dirty. `World::flush_gpu_mirror` reads each marked row once (a whole committed value) and uploads it, so writers never touch the mirror's locks |
+//! | change tracker | marks the entity dirty; folded into the tracker by its next lock |
+//! | change journal | coalesced cursor: marks the entity dirty; plain cursor: stages one record lock-free |
+//! | object subscriptions | callbacks get a copy of the value written, in per-row commit order (a callback may read but must not write a row of its own stripe) |
+//! | handle ledger | not supported (the [`SharedPlain`] contract: no handles) |
 //!
-//! # The contract that cannot be a type
+//! A mark is one bit per entity. The writer's `SeqCst` fence between storing
+//! the value and testing the bit, against the fence after a consumer clears
+//! it, means a consumer that does not see the new value will see the mark.
 //!
-//! `World::get` and queries hand out `&T`. If one of them reads a component
-//! while a shared write to it runs, that is a data race. So, for a component
-//! type that is ever written shared, **every read made while a shared writer
-//! may run must be a [`World::read_shared`]**; plain `get`/queries are for
-//! code that holds `&mut World` (the write lock), which excludes shared
-//! writers. This is why the raw calls are `pub(crate) unsafe` and the public API is
-//! [`SharedView`] / [`SharedWorld`], on which a plain read does not exist (compile-time enforced).
+//! # Batches
+//!
+//! [`SharedView::write_batch`] commits up to [`MAX_BATCH`] rows that a GPU
+//! flush uploads either all or none of, and that (being under one borrow of
+//! the world) no `&mut World` holder can see half of. A concurrent `&World`
+//! reader can.
 
 use crate::change_journal::{ComponentChangeKind, StagedChanges};
 use crate::component::{component_id, Component, ComponentId};
@@ -83,11 +67,11 @@ use std::mem::{size_of, MaybeUninit};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Marks a component type as plain data: copyable bytewise, with no `Drop`,
-/// no pointers, no handles.
+/// Marks a value type as plain data: copyable bytewise, with no `Drop`, no
+/// pointers, no handles.
 ///
 /// Values whose size is a multiple of 4 and alignment at least 4 move as
-/// 32-bit words (the fast case: `Transform`, vectors, matrices); anything else
+/// 32-bit words (the fast case: transforms, vectors, matrices); anything else
 /// moves byte by byte, which is correct but slower. Zero-sized types are
 /// refused at compile time.
 ///
@@ -96,10 +80,244 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// The implementor guarantees that `Self` is `Copy` with no `Drop` glue, no
 /// handle fields (the handle ledger is not consulted by shared writes; this
 /// is debug-asserted), and **no padding bytes**: every byte of the value is an
-/// initialized part of a field (a `#[repr(C)]` struct of `f32`s, an array of
-/// integers). Values move as raw integers, and reading a padding byte as one is
-/// undefined behavior.
+/// initialized part of a field. Values move as raw integers, and reading a
+/// padding byte as one is undefined behavior.
 pub unsafe trait SharedPlain: Component + Copy {}
+
+/// A component value that may be written through `&World`. See the module docs.
+///
+/// Store it as a component (`world.insert(e, SharedCell::new(v))`), or wrap it
+/// in a named component with [`shared_component!`](crate::shared_component).
+#[repr(C)]
+pub struct SharedCell<V: SharedPlain> {
+    /// First, so a pointer to the cell is a pointer to the value (GPU mirror
+    /// dispatch functions read it as one).
+    value: UnsafeCell<V>,
+    /// Odd while a writer holds the row. 64 bits: a 32-bit one would repeat
+    /// after 2^31 writes, which a hot row reaches in minutes.
+    seq: AtomicU64,
+}
+
+// SAFETY: every access to `value` through `&Self` is atomic under the seqlock
+// protocol; plain access needs `&mut Self`.
+unsafe impl<V: SharedPlain> Sync for SharedCell<V> {}
+
+impl<V: SharedPlain> SharedCell<V> {
+    #[inline]
+    pub fn new(value: V) -> Self {
+        const { let _ = words::<V>(); }
+        Self { value: UnsafeCell::new(value), seq: AtomicU64::new(0) }
+    }
+
+    /// A consistent copy of the value, also while shared writes to it run.
+    /// Retries while a writer holds the row; never blocks a writer.
+    ///
+    /// Do not call it from inside an `update` closure of the same row.
+    #[inline]
+    pub fn load(&self) -> V {
+        let mut spins = 0u32;
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 == 0 {
+                // SAFETY: atomic loads of a live value; kept only if the
+                // sequence did not move.
+                let copy = unsafe { load_atomic::<V>(self.value.get()) };
+                fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == s1 {
+                    // SAFETY: an unmoved even sequence means `copy` is one
+                    // whole value some writer (or the constructor) stored.
+                    return unsafe { copy.assume_init() };
+                }
+            }
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// The value, for a holder of `&mut` (no shared writer can exist): no
+    /// atomics, the cost of a plain field.
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut V {
+        self.value.get_mut()
+    }
+
+    /// Overwrite through `&mut`.
+    #[inline]
+    pub fn set(&mut self, value: V) {
+        *self.value.get_mut() = value;
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> V {
+        self.value.into_inner()
+    }
+
+    /// Read-modify-write under the row's sequence. Private: a write that
+    /// skipped the world's hooks would be invisible to journals and the GPU.
+    #[inline]
+    fn commit(&self, f: impl FnOnce(&mut V)) -> V {
+        let s = lock_seq(&self.seq);
+        // Released on drop, also if `f` panics (the old value stays).
+        let held = Held { seq: &self.seq, s };
+        fence(Ordering::Release);
+        // SAFETY: the sequence is held: no other writer of this row; readers
+        // validate against it.
+        let mut value = unsafe { load_atomic::<V>(self.value.get()).assume_init() };
+        f(&mut value);
+        // SAFETY: as above; the pointer comes from the `UnsafeCell`.
+        unsafe { store_atomic(self.value.get(), &value) };
+        drop(held);
+        value
+    }
+}
+
+impl<V: SharedPlain> Clone for SharedCell<V> {
+    fn clone(&self) -> Self {
+        Self::new(self.load())
+    }
+}
+
+impl<V: SharedPlain + Default> Default for SharedCell<V> {
+    fn default() -> Self {
+        Self::new(V::default())
+    }
+}
+
+impl<V: SharedPlain + PartialEq> PartialEq for SharedCell<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.load() == other.load()
+    }
+}
+
+impl<V: SharedPlain + std::fmt::Debug> std::fmt::Debug for SharedCell<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.load().fmt(f)
+    }
+}
+
+/// A component that is written shared: a [`SharedCell`], or a newtype over one.
+/// Implement it with [`shared_component!`](crate::shared_component).
+///
+/// # Safety
+///
+/// `Self` is `SharedCell<Self::Value>` or a `repr(transparent)` wrapper of it,
+/// and `cell` returns that cell.
+pub unsafe trait SharedComponent: Component {
+    type Value: SharedPlain;
+    fn cell(&self) -> &SharedCell<Self::Value>;
+    fn from_value(value: Self::Value) -> Self;
+}
+
+// SAFETY: it is the cell.
+unsafe impl<V: SharedPlain> SharedComponent for SharedCell<V> {
+    type Value = V;
+    #[inline]
+    fn cell(&self) -> &SharedCell<V> {
+        self
+    }
+    #[inline]
+    fn from_value(value: V) -> Self {
+        Self::new(value)
+    }
+}
+
+/// Declare a named shared-writable component over a [`SharedPlain`] value.
+///
+/// ```ignore
+/// pulsar_scenedb::shared_component! {
+///     #[derive(Clone, Debug, Default, PartialEq)]
+///     pub struct Transform(TransformValue);
+/// }
+/// ```
+///
+/// The type derefs to [`SharedCell`] (`load`, `get_mut`, `set`) and has
+/// `new(value)`; write it from threads with
+/// `world.shared_view().write::<Transform>(entity, value)`.
+#[macro_export]
+macro_rules! shared_component {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident($value:ty);) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        $vis struct $name($crate::SharedCell<$value>);
+
+        impl $name {
+            #[inline]
+            $vis fn new(value: $value) -> Self {
+                Self($crate::SharedCell::new(value))
+            }
+        }
+
+        impl ::core::ops::Deref for $name {
+            type Target = $crate::SharedCell<$value>;
+            #[inline]
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl ::core::ops::DerefMut for $name {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+
+        // SAFETY: a transparent wrapper of the cell.
+        unsafe impl $crate::SharedComponent for $name {
+            type Value = $value;
+            #[inline]
+            fn cell(&self) -> &$crate::SharedCell<$value> {
+                &self.0
+            }
+            #[inline]
+            fn from_value(value: $value) -> Self {
+                Self::new(value)
+            }
+        }
+    };
+}
+
+/// Give a shared component the GPU columns its value type declares with
+/// `#[derive(SceneStore)]`. (A dispatch function registered by hand for the
+/// component's own id needs no forwarding: its data pointer is the component,
+/// and it reads through [`SharedCell::load`].)
+#[cfg(feature = "gpu")]
+#[macro_export]
+macro_rules! shared_gpu_forward {
+    ($component:ty) => {
+        const _: () = {
+            fn dispatch(mirror: &$crate::gpu::GpuMirrorHandle, row: u32, data: *const (), first: bool) {
+                let id = $crate::component::component_id::<<$component as $crate::SharedComponent>::Value>();
+                for f in $crate::gpu::world_mirror::dispatch_for(id).unwrap_or_default() {
+                    // The component starts with its value, so `data` points at one.
+                    f(mirror, row, data, first);
+                }
+            }
+            fn clear(mirror: &$crate::gpu::GpuMirrorHandle, row: u32) {
+                let id = $crate::component::component_id::<<$component as $crate::SharedComponent>::Value>();
+                for f in $crate::gpu::world_mirror::clear_dispatch_for(id).unwrap_or_default() {
+                    f(mirror, row);
+                }
+            }
+            $crate::pulsar_reflection::inventory::submit! {
+                $crate::gpu::GpuMirrorRegistration {
+                    component_id: $crate::component::component_id::<$component>,
+                    dispatch,
+                }
+            }
+            $crate::pulsar_reflection::inventory::submit! {
+                $crate::gpu::GpuClearRegistration {
+                    component_id: $crate::component::component_id::<$component>,
+                    clear,
+                }
+            }
+        };
+    };
+}
 
 /// Why a shared access did nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,35 +328,72 @@ pub enum SharedMiss {
     Missing,
 }
 
+/// The most rows one [`SharedView::write_batch`] commits, which bounds how long
+/// a GPU flush can wait for it.
+pub const MAX_BATCH: usize = 16_384;
+
+/// A batch over [`MAX_BATCH`] rows; nothing was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchTooLarge;
+
 const STRIPES: usize = 1024;
 
+/// Per-row locks that are not the value's own sequence.
 #[repr(align(64))]
 struct Stripe {
-    seq: AtomicU64,
-    /// Held from before a write's store until its subscriptions have been
-    /// told, so notifications of one row arrive in commit order. Taken only
-    /// when the world has object subscriptions.
+    /// Held from before a write until its subscriptions have been told, so
+    /// notifications of one row arrive in commit order.
     order: AtomicBool,
+    /// Held while one row is read and uploaded to the GPU mirror: components
+    /// of one entity can share a buffer row.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    mirror: AtomicBool,
 }
 
-/// A world's shared-access state: seqlock stripes and the journal staging
-/// queue's handle. Created by the first shared call.
+/// Rows written shared since the last GPU flush, and how to upload each
+/// component type.
+#[cfg(feature = "gpu")]
+struct MirrorPending {
+    dirty: StagedChanges,
+    flush: Box<[OnceLock<fn(&World, Entity)>]>,
+}
+
+#[cfg(feature = "gpu")]
+impl MirrorPending {
+    fn new() -> Self {
+        Self {
+            dirty: StagedChanges::new(),
+            flush: (0..StagedChanges::WATCHED_IDS).map(|_| OnceLock::new()).collect(),
+        }
+    }
+}
+
+/// A world's shared-access state. Created by the first shared write.
 #[doc(hidden)]
 pub struct SharedStripes {
     stripes: Box<[Stripe]>,
     staged: OnceLock<Arc<StagedChanges>>,
+    /// Batches hold it shared, the mirror drain exclusive.
+    commit: Gate,
+    #[cfg(feature = "gpu")]
+    mirror: OnceLock<MirrorPending>,
 }
 
 impl SharedStripes {
     fn new() -> Self {
         Self {
-            stripes: (0..STRIPES).map(|_| Stripe { seq: AtomicU64::new(0), order: AtomicBool::new(false) }).collect(),
+            stripes: (0..STRIPES)
+                .map(|_| Stripe { order: AtomicBool::new(false), mirror: AtomicBool::new(false) })
+                .collect(),
             staged: OnceLock::new(),
+            commit: Gate::new(),
+            #[cfg(feature = "gpu")]
+            mirror: OnceLock::new(),
         }
     }
 
-    /// The stripe of an entity's row: Fibonacci hash of its index, so
-    /// neighbouring entities land on different stripes.
+    /// The stripe of an entity: Fibonacci hash of its index, so neighbouring
+    /// entities land on different stripes.
     #[inline]
     fn of(&self, entity: Entity) -> &Stripe {
         let h = (entity.index() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -146,9 +401,8 @@ impl SharedStripes {
     }
 }
 
-/// A held stripe: released (sequence advanced to the next even number) on
-/// drop, also when the update closure or a GPU dispatch unwinds, so a panic
-/// can never leave a stripe locked.
+/// A held sequence: advanced to the next even number on drop, also when the
+/// update closure unwinds.
 struct Held<'a> {
     seq: &'a AtomicU64,
     s: u64,
@@ -161,33 +415,34 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Holds a stripe's ordering flag; see [`Stripe::order`].
-struct Ordered<'a>(Option<&'a AtomicBool>);
+/// A held stripe flag.
+struct Flag<'a>(&'a AtomicBool);
 
-impl Drop for Ordered<'_> {
+impl<'a> Flag<'a> {
+    #[inline]
+    fn lock(flag: &'a AtomicBool) -> Self {
+        let mut spins = 0u32;
+        while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            spins += 1;
+            if spins < 512 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        Flag(flag)
+    }
+}
+
+impl Drop for Flag<'_> {
     #[inline]
     fn drop(&mut self) {
-        if let Some(flag) = self.0 {
-            flag.store(false, Ordering::Release);
-        }
+        self.0.store(false, Ordering::Release);
     }
 }
 
 #[inline]
-fn lock_order(flag: &AtomicBool) {
-    let mut spins = 0u32;
-    while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        spins += 1;
-        if spins < 512 {
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
-    }
-}
-
-#[inline]
-fn lock_stripe(seq: &AtomicU64) -> u64 {
+fn lock_seq(seq: &AtomicU64) -> u64 {
     let mut spins = 0u32;
     loop {
         let s = seq.load(Ordering::Relaxed);
@@ -225,15 +480,17 @@ const fn words<T>() -> bool {
 #[inline]
 unsafe fn load_atomic<T>(src: *const T) -> MaybeUninit<T> {
     let mut out = MaybeUninit::<T>::uninit();
-    if words::<T>() {
-        let (s, d) = (src as *const u32, out.as_mut_ptr() as *mut u32);
-        for i in 0..size_of::<T>() / 4 {
-            d.add(i).write(AtomicU32::from_ptr(s.add(i) as *mut u32).load(Ordering::Relaxed));
-        }
-    } else {
-        let (s, d) = (src as *const u8, out.as_mut_ptr() as *mut u8);
-        for i in 0..size_of::<T>() {
-            d.add(i).write(AtomicU8::from_ptr(s.add(i) as *mut u8).load(Ordering::Relaxed));
+    unsafe {
+        if words::<T>() {
+            let (s, d) = (src as *const u32, out.as_mut_ptr() as *mut u32);
+            for i in 0..size_of::<T>() / 4 {
+                d.add(i).write(AtomicU32::from_ptr(s.add(i) as *mut u32).load(Ordering::Relaxed));
+            }
+        } else {
+            let (s, d) = (src as *const u8, out.as_mut_ptr() as *mut u8);
+            for i in 0..size_of::<T>() {
+                d.add(i).write(AtomicU8::from_ptr(s.add(i) as *mut u8).load(Ordering::Relaxed));
+            }
         }
     }
     out
@@ -242,19 +499,37 @@ unsafe fn load_atomic<T>(src: *const T) -> MaybeUninit<T> {
 /// Store `*value` with atomic relaxed stores.
 ///
 /// # Safety
-/// As [`load_atomic`].
+/// As [`load_atomic`], and `dst` comes from an `UnsafeCell`.
 #[inline]
 unsafe fn store_atomic<T>(dst: *mut T, value: &T) {
-    if words::<T>() {
-        let (s, d) = (value as *const T as *const u32, dst as *mut u32);
-        for i in 0..size_of::<T>() / 4 {
-            AtomicU32::from_ptr(d.add(i)).store(s.add(i).read(), Ordering::Relaxed);
+    unsafe {
+        if words::<T>() {
+            let (s, d) = (value as *const T as *const u32, dst as *mut u32);
+            for i in 0..size_of::<T>() / 4 {
+                AtomicU32::from_ptr(d.add(i)).store(s.add(i).read(), Ordering::Relaxed);
+            }
+        } else {
+            let (s, d) = (value as *const T as *const u8, dst as *mut u8);
+            for i in 0..size_of::<T>() {
+                AtomicU8::from_ptr(d.add(i)).store(s.add(i).read(), Ordering::Relaxed);
+            }
         }
-    } else {
-        let (s, d) = (value as *const T as *const u8, dst as *mut u8);
-        for i in 0..size_of::<T>() {
-            AtomicU8::from_ptr(d.add(i)).store(s.add(i).read(), Ordering::Relaxed);
-        }
+    }
+}
+
+/// Upload one shared-written row: the value as committed now.
+#[cfg(feature = "gpu")]
+fn flush_row<C: SharedComponent>(world: &World, entity: Entity) {
+    let Some(mirror) = &world.gpu_mirror else { return };
+    let cid = component_id::<C>();
+    // Despawned or removed since it was written: the removal cleared the row.
+    let Ok(component) = world.shared_lookup::<C>(cid, entity) else { return };
+    let Some(dispatches) = crate::gpu::world_mirror::dispatch_for(cid) else { return };
+    // Read inside the row lock, so the later of two uploads carries the newer value.
+    let _row = Flag::lock(&world.stripes().of(entity).mirror);
+    let copy = C::from_value(component.cell().load());
+    for dispatch in dispatches {
+        dispatch(mirror, entity.index(), &copy as *const C as *const (), false);
     }
 }
 
@@ -264,10 +539,9 @@ impl World {
         self.shared_stripes.get_or_init(SharedStripes::new)
     }
 
-    /// Address of `entity`'s `T`, or why there is none. Valid while `&self`.
+    /// `entity`'s `C`, or why there is none.
     #[inline]
-    fn shared_slot<T: SharedPlain>(&self, cid: ComponentId, entity: Entity) -> Result<*mut T, SharedMiss> {
-        const { let _ = words::<T>(); }
+    fn shared_lookup<C: SharedComponent>(&self, cid: ComponentId, entity: Entity) -> Result<&C, SharedMiss> {
         let slot = self.entity_slots.get(entity.index() as usize).ok_or(SharedMiss::Dead)?;
         if slot.generation != entity.generation() {
             return Err(SharedMiss::Dead);
@@ -278,87 +552,45 @@ impl World {
         if arch.entities.get(slot.row as usize) != Some(&entity) {
             return Err(SharedMiss::Dead);
         }
-        let col = arch.columns.get(cid.0 as usize).and_then(|c| c.as_ref()).ok_or(SharedMiss::Missing)?;
-        let col = col
-            .as_any()
-            .downcast_ref::<crate::component::Column<T>>()
-            .ok_or(SharedMiss::Missing)?;
-        // `Vec::as_ptr` returns the allocation's own pointer (no intermediate slice
-        // reference is formed), which keeps write provenance. Not checked under
-        // Miri: the implementation is a dynamically loaded library.
-        Ok(unsafe { col.data.as_ptr().add(slot.row as usize) as *mut T })
+        arch.columns
+            .get(cid.0 as usize)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.as_any().downcast_ref::<crate::component::Column<C>>())
+            .map(|col| &col.data[slot.row as usize])
+            .ok_or(SharedMiss::Missing)
     }
 
-    /// Read-modify-write `entity`'s `T` in place under a shared borrow and
-    /// return the value written. `f` runs inside the row's stripe.
-    ///
-    /// # Safety
-    ///
-    /// For the lifetime of any shared write to `T`, every concurrent read of
-    /// `T` from this world must be [`World::read_shared`]. Holding `&World`
-    /// already excludes structural changes. [`SharedView`] makes this a type.
-    pub(crate) unsafe fn update_shared<T: SharedPlain>(
+    /// The write itself, once the row is resolved: commit, then hooks.
+    #[inline]
+    fn commit_shared<C: SharedComponent>(
         &self,
+        cid: ComponentId,
+        component: &C,
         entity: Entity,
-        f: impl FnOnce(&mut T),
-    ) -> Result<T, SharedMiss> {
-        let cid = component_id::<T>();
-        let slot = self.shared_slot::<T>(cid, entity)?;
+        f: impl FnOnce(&mut C::Value),
+    ) -> C::Value {
         debug_assert!(
             crate::handle_ledger::collect_fn_for(cid).is_none(),
             "a SharedPlain component must hold no handles"
         );
-        Ok(unsafe { self.commit_shared::<T>(cid, slot, entity, f) })
-    }
-
-    /// The write itself, once the row is resolved: stripe, store, hooks.
-    ///
-    /// # Safety
-    /// As [`World::update_shared`]; `slot` is `entity`'s `T` as `shared_slot` returned it for this world,
-    /// with no structural change since.
-    #[inline]
-    pub(crate) unsafe fn commit_shared<T: SharedPlain>(
-        &self,
-        cid: ComponentId,
-        slot: *mut T,
-        entity: Entity,
-        f: impl FnOnce(&mut T),
-    ) -> T {
-        let stripes = self.stripes();
-        let stripe = stripes.of(entity);
-        // Subscriptions are told in commit order: the ordering flag is taken before the
-        // stripe and dropped after the callbacks (declared first, so dropped last).
+        // Subscriptions are told in commit order: taken before the write, dropped after the callbacks.
         let subscribed = self.object_subscriptions.is_some();
-        let _order = Ordered(subscribed.then(|| &stripe.order));
-        if subscribed {
-            lock_order(&stripe.order);
-        }
-        let s = lock_stripe(&stripe.seq);
-        // Released on drop, also if `f` or a dispatch panics.
-        let held = Held { seq: &stripe.seq, s };
-        fence(Ordering::Release);
-        // SAFETY: stripe held: no other shared writer of this row; readers
-        // validate against the sequence.
-        let mut value = unsafe { load_atomic::<T>(slot).assume_init() };
-        f(&mut value);
-        unsafe { store_atomic(slot, &value) };
-        // GPU mirror inside the stripe so mirror and row agree on the last writer; the
-        // stripe is per entity, so components sharing a buffer row are serialised too.
+        let _order = subscribed.then(|| Flag::lock(&self.stripes().of(entity).order));
+        let value = component.cell().commit(f);
+        // Store-load: the value is visible before any hook looks at whether a consumer still has to be told.
+        fence(Ordering::SeqCst);
         #[cfg(feature = "gpu")]
-        if let Some(mirror) = &self.gpu_mirror {
-            for dispatch in crate::gpu::world_mirror::dispatch_for(cid).unwrap_or_default() {
-                dispatch(mirror, entity.index(), &value as *const T as *const (), true);
-            }
+        if self.gpu_mirror.is_some() {
+            self.stage_mirror::<C>(cid, entity);
         }
-        drop(held);
-
-        if let Some(shared) = &self.change_tracker {
-            shared.lock().record_component_change(entity, cid, 0, Vec::new());
+        if let Some(tracker) = &self.change_tracker {
+            tracker.record_shared(entity, cid);
         }
         if let Some(journals) = self.change_journals.get() {
             // Lock-free: staged, drained in order by the next journal access. Only for a
             // component somebody opened a cursor on; the rest costs one bit test.
-            let staged = stripes
+            let staged = self
+                .stripes()
                 .staged
                 .get_or_init(|| Arc::clone(&crate::change_journal::lock(journals).staged));
             if staged.is_watched(cid) && !(staged.is_coalesced(cid) && staged.mark_dirty(cid, entity)) {
@@ -373,60 +605,58 @@ impl World {
                 }
             }
         }
-        if !subscribed {
-            return value;
-        }
-        if let Some((object, callbacks)) = self.object_subscribers(entity) {
-            crate::object_subscriptions::deliver(
-                &callbacks,
-                object,
-                crate::object_subscriptions::ObjectChange {
-                    entity,
-                    component: cid,
-                    kind: ComponentChangeKind::Mutated,
-                    value: Some(&value as &dyn Any),
-                },
-            );
+        if subscribed {
+            if let Some((object, callbacks)) = self.object_subscribers(entity) {
+                let copy = C::from_value(value);
+                crate::object_subscriptions::deliver(
+                    &callbacks,
+                    object,
+                    crate::object_subscriptions::ObjectChange {
+                        entity,
+                        component: cid,
+                        kind: ComponentChangeKind::Mutated,
+                        value: Some(&copy as &dyn Any),
+                    },
+                );
+            }
         }
         value
     }
 
-    /// Overwrite `entity`'s `T` in place under a shared borrow.
-    ///
-    /// # Safety
-    ///
-    /// As [`World::update_shared`].
+    #[cfg(feature = "gpu")]
     #[inline]
-    pub(crate) unsafe fn write_shared<T: SharedPlain>(&self, entity: Entity, value: T) -> Result<(), SharedMiss> {
-        unsafe { self.update_shared::<T>(entity, |v| *v = value) }.map(|_| ())
+    fn stage_mirror<C: SharedComponent>(&self, cid: ComponentId, entity: Entity) {
+        let pending = self.stripes().mirror.get_or_init(MirrorPending::new);
+        if let Some(flush) = pending.flush.get(cid.0 as usize) {
+            flush.get_or_init(|| flush_row::<C> as fn(&World, Entity));
+            if pending.dirty.mark_dirty(cid, entity) {
+                return;
+            }
+            pending.dirty.watch_coalesced(cid);
+            fence(Ordering::SeqCst);
+            if pending.dirty.mark_dirty(cid, entity) {
+                return;
+            }
+        }
+        // Beyond what the dirty set tracks (component id 1024, entity index 64 M): upload now.
+        flush_row::<C>(self, entity);
     }
 
-    /// Copy out `entity`'s `T`, consistent even while shared writes to it run.
-    /// Retries while a writer holds the row; never blocks a writer.
-    #[inline]
-    pub(crate) fn read_shared<T: SharedPlain>(&self, entity: Entity) -> Result<T, SharedMiss> {
-        let slot = self.shared_slot::<T>(component_id::<T>(), entity)?;
-        let seq = &self.stripes().of(entity).seq;
-        let mut spins = 0u32;
-        loop {
-            let s1 = seq.load(Ordering::Acquire);
-            if s1 & 1 == 0 {
-                // SAFETY: atomic loads of a live row; kept only if the
-                // sequence did not move.
-                let copy = unsafe { load_atomic::<T>(slot) };
-                fence(Ordering::Acquire);
-                if seq.load(Ordering::Relaxed) == s1 {
-                    // SAFETY: an unmoved even sequence means `copy` is one
-                    // whole value some writer (or the initial insert) stored.
-                    return Ok(unsafe { copy.assume_init() });
+    /// Bring the GPU mirror's shadow up to date with every row written shared
+    /// since the last call. `flush_gpu_mirror` does this first.
+    #[doc(hidden)]
+    pub fn drain_shared_mirror(&self) {
+        #[cfg(feature = "gpu")]
+        {
+            let Some(state) = self.shared_stripes.get() else { return };
+            let Some(pending) = state.mirror.get() else { return };
+            // Waits for batches in flight and holds new ones back: a batch is uploaded whole or not at all.
+            let _whole = state.commit.enter_exclusive();
+            pending.dirty.drain_dirty(|cid, entity| {
+                if let Some(flush) = pending.flush.get(cid.0 as usize).and_then(|f| f.get()) {
+                    flush(self, entity);
                 }
-            }
-            spins += 1;
-            if spins < 64 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            });
         }
     }
 }
@@ -436,18 +666,11 @@ impl World {
 pub type SharedStripesCell = OnceLock<SharedStripes>;
 
 // ---------------------------------------------------------------------------
-// Compile-time enforcement of the contract
+// The writer handle
 // ---------------------------------------------------------------------------
 
-/// A world seen only through shared access: the three shared calls, change
-/// journals, and nothing else. There is **no** `get`, query or `Deref` to
-/// [`World`], so code holding a `&SharedView` cannot take a plain `&T` of a
-/// component that a shared writer may be storing to; that is the contract of
-/// the `unsafe` methods above, turned into "the call does not exist".
-///
-/// Obtained two ways, both of which make a plain `&World` unobtainable for as
-/// long as the view lives: [`World::shared_view`] (borrows the world
-/// exclusively for the view's lifetime, for a phase of a frame) and
+/// The writer handle: a world seen as its shared calls. Obtained from
+/// [`World::shared_view`] (any `&World`, such as a scene read guard) or
 /// [`SharedWorld::shared`].
 #[repr(transparent)]
 pub struct SharedView(World);
@@ -459,25 +682,55 @@ impl SharedView {
         unsafe { &*(world as *const World as *const SharedView) }
     }
 
-    /// Overwrite `entity`'s `T` in place. See the module docs.
+    /// The world, for reads.
     #[inline]
-    pub fn write<T: SharedPlain>(&self, entity: Entity, value: T) -> Result<(), SharedMiss> {
-        // SAFETY: a `SharedView` offers no plain read of any component.
-        unsafe { self.0.write_shared(entity, value) }
+    pub fn world(&self) -> &World {
+        &self.0
     }
 
-    /// Read-modify-write `entity`'s `T` in place; `f` runs inside the row's
-    /// stripe (keep it short) and the value written is returned.
+    /// Overwrite `entity`'s `C`.
     #[inline]
-    pub fn update<T: SharedPlain>(&self, entity: Entity, f: impl FnOnce(&mut T)) -> Result<T, SharedMiss> {
-        // SAFETY: as `write`.
-        unsafe { self.0.update_shared(entity, f) }
+    pub fn write<C: SharedComponent>(&self, entity: Entity, value: C::Value) -> Result<(), SharedMiss> {
+        self.update::<C>(entity, |v| *v = value).map(|_| ())
     }
 
-    /// A consistent copy of `entity`'s `T`.
+    /// Read-modify-write `entity`'s `C`; `f` runs while the row is held (keep
+    /// it short, and do not read the same row from it) and the value written
+    /// is returned.
     #[inline]
-    pub fn read<T: SharedPlain>(&self, entity: Entity) -> Result<T, SharedMiss> {
-        self.0.read_shared(entity)
+    pub fn update<C: SharedComponent>(
+        &self,
+        entity: Entity,
+        f: impl FnOnce(&mut C::Value),
+    ) -> Result<C::Value, SharedMiss> {
+        let cid = component_id::<C>();
+        let component = self.0.shared_lookup::<C>(cid, entity)?;
+        Ok(self.0.commit_shared(cid, component, entity, f))
+    }
+
+    /// A consistent copy of `entity`'s `C`.
+    #[inline]
+    pub fn read<C: SharedComponent>(&self, entity: Entity) -> Result<C::Value, SharedMiss> {
+        Ok(self.0.shared_lookup::<C>(component_id::<C>(), entity)?.cell().load())
+    }
+
+    /// Write `items` as one commit: a GPU flush uploads all of them or none,
+    /// and no `&mut World` holder sees half. Use it for a group move. Returns
+    /// how many entities were skipped (dead, or without a `C`).
+    pub fn write_batch<C: SharedComponent>(&self, items: &[(Entity, C::Value)]) -> Result<usize, BatchTooLarge> {
+        if items.len() > MAX_BATCH {
+            return Err(BatchTooLarge);
+        }
+        let _whole = self.0.stripes().commit.enter();
+        Ok(items.iter().filter(|&&(e, v)| self.write::<C>(e, v).is_err()).count())
+    }
+
+    /// Look up `entity`'s `C` once, for repeated writes and reads; see [`SharedSlot`].
+    #[inline]
+    pub fn slot<C: SharedComponent>(&self, entity: Entity) -> Result<SharedSlot<'_, C>, SharedMiss> {
+        let cid = component_id::<C>();
+        let component = self.0.shared_lookup::<C>(cid, entity)?;
+        Ok(SharedSlot { world: &self.0, cid, component, entity })
     }
 
     /// Whether `entity` is alive. (Liveness changes only under `&mut World`.)
@@ -491,10 +744,7 @@ impl SharedView {
         self.0.open_change_cursor::<T>()
     }
 
-    /// [`open_change_cursor`](Self::open_change_cursor) for a consumer that wants "what changed since I last
-    /// looked": shared writes to `T` are coalesced, so any number of writes to one entity between two reads give
-    /// one `Mutated` record, and a write costs a load once the entity is already marked. Applies to every cursor
-    /// on `T`; the order of `Mutated` records among entities is by index. Inserts and removes keep their order.
+    /// See [`World::open_change_cursor_coalesced`].
     pub fn open_change_cursor_coalesced<T: Component>(&self) -> crate::change_journal::ChangeCursor {
         self.0.open_change_cursor_coalesced::<T>()
     }
@@ -510,7 +760,10 @@ impl SharedView {
 }
 
 impl World {
-    /// See [`SharedView::open_change_cursor_coalesced`].
+    /// [`open_change_cursor`](Self::open_change_cursor) for a consumer that wants "what changed since I last
+    /// looked": shared writes to `T` are coalesced, so any number of writes to one entity between two reads give
+    /// one `Mutated` record, and a write costs a load once the entity is already marked. Applies to every cursor
+    /// on `T`; the order of `Mutated` records among entities is by index. Inserts and removes keep their order.
     pub fn open_change_cursor_coalesced<T: Component>(&self) -> crate::change_journal::ChangeCursor {
         let cursor = self.open_change_cursor::<T>();
         if let Some(journals) = self.change_journals.get() {
@@ -520,13 +773,10 @@ impl World {
         cursor
     }
 
-    /// Borrow the world exclusively and view it through shared access only,
-    /// for a phase in which several threads read and write plain-data
-    /// components together. The `&mut` borrow lasts as long as the returned
-    /// view, so plain reads, queries and structural changes are compile errors
-    /// until it ends (`world.get::<T>(e)` while `view` is alive does not
-    /// compile: the world is borrowed by `view`).
-    pub fn shared_view(&mut self) -> &SharedView {
+    /// The writer handle for this world: shared writes of [`SharedComponent`]s
+    /// from any number of threads holding `&World`.
+    #[inline]
+    pub fn shared_view(&self) -> &SharedView {
         SharedView::of(self)
     }
 }
@@ -550,6 +800,27 @@ struct Gate {
     writers: Mutex<()>,
 }
 
+/// A shared hold on a [`Gate`].
+struct Entered<'a>(&'a Gate, usize);
+
+impl Drop for Entered<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.shards[self.1].0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The exclusive hold on a [`Gate`]; new shared callers wait until it drops.
+struct Excluded<'a> {
+    gate: &'a Gate,
+    _writers: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Excluded<'_> {
+    fn drop(&mut self) {
+        self.gate.writer.store(false, Ordering::SeqCst);
+    }
+}
 
 impl Gate {
     fn new() -> Self {
@@ -561,7 +832,7 @@ impl Gate {
     }
 
     #[inline]
-    fn enter_shared(&self) -> usize {
+    fn enter(&self) -> Entered<'_> {
         // No state: the stack address tells threads apart (stacks are megabytes apart).
         let i = thread_hint() & (SHARDS - 1);
         loop {
@@ -573,7 +844,7 @@ impl Gate {
                 panic!("SharedWorld: too many shared guards held or leaked on one shard");
             }
             if !self.writer.load(Ordering::SeqCst) {
-                return i;
+                return Entered(self, i);
             }
             self.shards[i].0.fetch_sub(1, Ordering::SeqCst);
             let mut spins = 0u32;
@@ -588,12 +859,7 @@ impl Gate {
         }
     }
 
-    #[inline]
-    fn leave_shared(&self, shard: usize) {
-        self.shards[shard].0.fetch_sub(1, Ordering::Release);
-    }
-
-    fn enter_exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn enter_exclusive(&self) -> Excluded<'_> {
         let guard = self.writers.lock().unwrap_or_else(|p| p.into_inner());
         self.writer.store(true, Ordering::SeqCst);
         let mut spins = 0u32;
@@ -605,36 +871,34 @@ impl Gate {
                 std::thread::yield_now();
             }
         }
-        guard
+        Excluded { gate: self, _writers: guard }
     }
 }
 
-/// A [`World`] behind a gate whose only shared mode is a [`SharedView`]:
-/// many threads write and read plain-data components concurrently
-/// ([`SharedWorld::shared`]), while anything else (queries, plain `get`,
-/// spawn, despawn, GPU flush) takes [`SharedWorld::exclusive`], which excludes
-/// every view. There is no way to hold a plain `&World` beside a view, so the
-/// shared calls are safe to offer.
+/// A [`World`] behind a gate: many threads write shared components and read
+/// concurrently ([`SharedWorld::shared`]), while structural changes, `get_mut`
+/// and the GPU flush take [`SharedWorld::exclusive`], which excludes every
+/// shared guard. A host that already has an `RwLock` around its world does not
+/// need this: its read guard gives [`World::shared_view`].
 ///
 /// The gate prefers the exclusive side: once `exclusive()` is waiting, new
 /// `shared()` callers wait, so a renderer that takes the world every frame is
-/// never starved by writers (it waits for the views already inside, which are
-/// each a few nanoseconds). As with any lock, a thread holding a `shared()`
+/// never starved by writers. As with any lock, a thread holding a `shared()`
 /// guard must not call `shared()` or `exclusive()` again.
 pub struct SharedWorld {
     world: UnsafeCell<World>,
     gate: Gate,
 }
 
-// SAFETY: access to `world` is mediated by `gate`: shared guards give only a
-// `SharedView` (atomic-protocol access), exclusive guards exclude them.
+// SAFETY: access to `world` is mediated by `gate`: shared guards give only
+// `&World`, exclusive guards exclude them.
 unsafe impl Sync for SharedWorld where World: Send + Sync {}
 unsafe impl Send for SharedWorld where World: Send {}
 
 /// A shared hold on a [`SharedWorld`]; derefs to [`SharedView`].
 pub struct SharedGuard<'a> {
     world: &'a SharedWorld,
-    shard: usize,
+    _entered: Entered<'a>,
 }
 
 impl std::ops::Deref for SharedGuard<'_> {
@@ -646,17 +910,10 @@ impl std::ops::Deref for SharedGuard<'_> {
     }
 }
 
-impl Drop for SharedGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.world.gate.leave_shared(self.shard);
-    }
-}
-
 /// Exclusive hold on a [`SharedWorld`]; derefs to [`World`].
 pub struct ExclusiveGuard<'a> {
     world: &'a SharedWorld,
-    _writers: std::sync::MutexGuard<'a, ()>,
+    _excluded: Excluded<'a>,
 }
 
 impl std::ops::Deref for ExclusiveGuard<'_> {
@@ -674,12 +931,6 @@ impl std::ops::DerefMut for ExclusiveGuard<'_> {
     }
 }
 
-impl Drop for ExclusiveGuard<'_> {
-    fn drop(&mut self) {
-        self.world.gate.writer.store(false, Ordering::SeqCst);
-    }
-}
-
 impl SharedWorld {
     pub fn new(world: World) -> Self {
         Self { world: UnsafeCell::new(world), gate: Gate::new() }
@@ -688,12 +939,12 @@ impl SharedWorld {
     /// Shared access: concurrent with every other `shared()`, exclusive with `exclusive()`.
     #[inline]
     pub fn shared(&self) -> SharedGuard<'_> {
-        SharedGuard { world: self, shard: self.gate.enter_shared() }
+        SharedGuard { world: self, _entered: self.gate.enter() }
     }
 
     /// Full access (`&mut World`), exclusive with every `shared()`.
     pub fn exclusive(&self) -> ExclusiveGuard<'_> {
-        ExclusiveGuard { world: self, _writers: self.gate.enter_exclusive() }
+        ExclusiveGuard { world: self, _excluded: self.gate.enter_exclusive() }
     }
 
     pub fn into_inner(self) -> World {
@@ -713,48 +964,41 @@ fn thread_hint() -> usize {
 // Resolved slots
 // ---------------------------------------------------------------------------
 
-/// One entity's `T`, looked up once and written many times.
+/// One entity's `C`, looked up once and written many times.
 ///
 /// [`SharedView::write`] resolves the row (entity table, archetype, column, a type check) on every call. A
-/// slot does that once; each write after it is the stripe, the store and the hooks. It borrows the view it was
-/// made from, and structural changes need `&mut World`, so the row cannot move while a slot is alive: no
-/// revalidation is needed and none is done.
+/// slot does that once. It borrows the view it was made from, and structural changes need `&mut World`, so
+/// the row cannot move while a slot is alive.
 ///
 /// ```ignore
 /// let g = world.shared();
 /// let slot = g.slot::<Transform>(entity)?;
 /// for t in updates { slot.write(t); }
 /// ```
-pub struct SharedSlot<'v, T: SharedPlain> {
+pub struct SharedSlot<'v, C: SharedComponent> {
     world: &'v World,
     cid: ComponentId,
-    ptr: *mut T,
+    component: &'v C,
     entity: Entity,
 }
 
-// SAFETY: a slot only performs the striped shared write/read, which is what makes them thread-safe.
-unsafe impl<T: SharedPlain + Send> Send for SharedSlot<'_, T> {}
-unsafe impl<T: SharedPlain + Send> Sync for SharedSlot<'_, T> {}
-
-impl<'v, T: SharedPlain> SharedSlot<'v, T> {
+impl<C: SharedComponent> SharedSlot<'_, C> {
     /// Overwrite the value.
     #[inline]
-    pub fn write(&self, value: T) {
-        // SAFETY: the view offers no plain read; `ptr` was resolved against this world and the borrow
-        // excludes structural change.
-        unsafe { self.world.commit_shared::<T>(self.cid, self.ptr, self.entity, |v| *v = value) };
+    pub fn write(&self, value: C::Value) {
+        self.world.commit_shared(self.cid, self.component, self.entity, |v| *v = value);
     }
 
-    /// Read-modify-write; `f` runs inside the row's stripe. Returns the value written.
+    /// Read-modify-write; `f` runs while the row is held. Returns the value written.
     #[inline]
-    pub fn update(&self, f: impl FnOnce(&mut T)) -> T {
-        unsafe { self.world.commit_shared::<T>(self.cid, self.ptr, self.entity, f) }
+    pub fn update(&self, f: impl FnOnce(&mut C::Value)) -> C::Value {
+        self.world.commit_shared(self.cid, self.component, self.entity, f)
     }
 
     /// A consistent copy of the value.
     #[inline]
-    pub fn read(&self) -> T {
-        self.world.read_resolved::<T>(self.ptr, self.entity)
+    pub fn read(&self) -> C::Value {
+        self.component.cell().load()
     }
 
     #[inline]
@@ -763,56 +1007,28 @@ impl<'v, T: SharedPlain> SharedSlot<'v, T> {
     }
 }
 
-impl World {
-    #[inline]
-    fn read_resolved<T: SharedPlain>(&self, slot: *mut T, entity: Entity) -> T {
-        let seq = &self.stripes().of(entity).seq;
-        let mut spins = 0u32;
-        loop {
-            let s1 = seq.load(Ordering::Acquire);
-            if s1 & 1 == 0 {
-                let copy = unsafe { load_atomic::<T>(slot) };
-                fence(Ordering::Acquire);
-                if seq.load(Ordering::Relaxed) == s1 {
-                    return unsafe { copy.assume_init() };
-                }
-            }
-            spins += 1;
-            if spins < 64 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
-}
-
-impl SharedView {
-    /// Look up `entity`'s `T` once, for repeated writes and reads; see [`SharedSlot`].
-    #[inline]
-    pub fn slot<T: SharedPlain>(&self, entity: Entity) -> Result<SharedSlot<'_, T>, SharedMiss> {
-        let cid = component_id::<T>();
-        let ptr = self.0.shared_slot::<T>(cid, entity)?;
-        Ok(SharedSlot { world: &self.0, cid, ptr, entity })
-    }
-}
-
 impl SharedWorld {
-    /// Overwrite many entities' `T` with one gate entry per chunk of 64, instead of one per write.
+    /// Overwrite many entities' `C` with one gate entry per chunk of 64, instead of one per write.
     ///
     /// Entering and leaving the shared gate costs two atomic read-modify-writes, which on a fast write is
     /// most of its price. A chunk is short enough that an exclusive taker (the frame) waits for at most 64
-    /// writes. Returns how many entities were skipped because they were dead or lacked a `T`.
-    pub fn write_many<T: SharedPlain>(&self, items: &[(Entity, T)]) -> usize {
+    /// writes; it may therefore run between two chunks. Use [`write_batch`](Self::write_batch) when the items
+    /// must appear together. Returns how many entities were skipped because they were dead or lacked a `C`.
+    pub fn write_many<C: SharedComponent>(&self, items: &[(Entity, C::Value)]) -> usize {
         let mut missed = 0;
         for chunk in items.chunks(64) {
             let g = self.shared();
             for &(e, v) in chunk {
-                if g.write(e, v).is_err() {
+                if g.write::<C>(e, v).is_err() {
                     missed += 1;
                 }
             }
         }
         missed
+    }
+
+    /// [`SharedView::write_batch`] under one gate entry.
+    pub fn write_batch<C: SharedComponent>(&self, items: &[(Entity, C::Value)]) -> Result<usize, BatchTooLarge> {
+        self.shared().write_batch::<C>(items)
     }
 }

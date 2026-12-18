@@ -1118,6 +1118,7 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
             spawned: Vec::new(),
             despawned: Vec::new(),
             component_changes: Vec::new(),
+            change_index: Default::default(),
             component_removals: Vec::new(),
             events: Vec::new(),
             frame: 0,
@@ -1162,11 +1163,9 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
     ) {
         self.revision = self.revision.wrapping_add(1);
         // Find existing ComponentDelta for this entity+component, or create one.
-        if let Some(existing) = self
-            .component_changes
-            .iter_mut()
-            .find(|cd| cd.entity == entity && cd.component_type == component_type)
-        {
+        let next = self.component_changes.len();
+        let at = *self.change_index.entry((entity, component_type)).or_insert(next);
+        if let Some(existing) = self.component_changes.get_mut(at) {
             // Ensure field_data is large enough, then insert at field_index.
             let idx = field_index as usize;
             if idx >= existing.field_data.len() {
@@ -1199,6 +1198,7 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
         _client: ClientId,
         _authority: &AuthorityTable,
     ) -> (Delta, Vec<ReplicatedEvent>) {
+        self.change_index.clear();
         let delta = Delta {
             frame: self.frame,
             base_frame: self.frame.wrapping_sub(1),
@@ -1224,6 +1224,7 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
     /// cannot do this — it has no `World` access, so its blob is just a
     /// placeholder frame marker.
      fn imp_drain_with_world(&mut self, world: &crate::World) -> Delta {
+        self.change_index.clear();
         let spawned = mem::take(&mut self.spawned)
             .into_iter()
             .map(|e| {
@@ -1288,14 +1289,14 @@ pub(crate) trait SharedChangeTrackerReplicationImpl: Sized {
 impl SharedChangeTrackerReplicationImpl for SharedChangeTracker {
     /// Wraps a fresh, empty [`ChangeTracker`].
      fn imp_new() -> Self {
-        Self(Arc::new(Mutex::new(ChangeTracker::imp_new())))
+        Self::imp_from_tracker(ChangeTracker::imp_new())
     }
 
     /// Wraps an existing [`ChangeTracker`] (e.g. one already populated by
     /// some earlier `_tracked` calls, or with a non-zero `frame` counter
     /// restored from elsewhere).
      fn imp_from_tracker(tracker: ChangeTracker) -> Self {
-        Self(Arc::new(Mutex::new(tracker)))
+        Self(Arc::new(Mutex::new(tracker)), Arc::new(crate::change_journal::StagedChanges::new()))
     }
 
     /// Drain this frame's accumulated changes into a [`Delta`] -- same
@@ -1359,7 +1360,13 @@ impl SharedChangeTrackerReplicationImpl for SharedChangeTracker {
     /// use in this crate accepts rather than silently continuing on
     /// possibly-inconsistent tracker state.
      fn imp_lock(&self) -> std::sync::MutexGuard<'_, ChangeTracker> {
-        self.0.lock().expect("SharedChangeTracker: mutex poisoned")
+        let mut tracker = self.0.lock().expect("SharedChangeTracker: mutex poisoned");
+        // Folded before anything else is recorded or read, so a later exclusive write of the
+        // same component lands on top.
+        self.1.drain_dirty(|component, entity| {
+            tracker.imp_record_component_change(entity, component, 0, Vec::new());
+        });
+        tracker
     }
 
 }

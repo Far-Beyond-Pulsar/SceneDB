@@ -130,9 +130,8 @@ impl WorldWorldTelemetryImpl for World {
                                 // SAFETY: `ptr` points at a live element of
                                 // this column, valid for `element_size`
                                 // bytes.
-                                let bytes =
-                                    unsafe { std::slice::from_raw_parts(ptr, element_size) };
-                                rows_hex.push(hex_encode(bytes));
+                                let bytes = unsafe { racy_bytes(ptr, element_size) };
+                                rows_hex.push(hex_encode(&bytes));
                             }
                         }
 
@@ -221,8 +220,9 @@ impl WorldWorldTelemetryImpl for World {
                 values.push(RUNTIME_TYPE_REGISTRY.serialize_json_for_any(col.get_any(row)).unwrap_or_else(|error| serde_json::json!({"__reflection_error__": error.to_string()})));
             } else {
                 let ptr = unsafe { col.get_raw(row) } as *const u8;
-                let bytes = unsafe { std::slice::from_raw_parts(ptr, col.element_size()) };
-                rows_hex.push(hex_encode(bytes));
+                // SAFETY: as above.
+                let bytes = unsafe { racy_bytes(ptr, col.element_size()) };
+                rows_hex.push(hex_encode(&bytes));
             }
         }
         Some(InspectorCpuResponse { archetype_id: request.archetype_id, component_id: request.component_id, row_start: start, entities, rows_hex, rows_reflected })
@@ -353,4 +353,30 @@ mod tests {
             "row 1 must address the same entity in both columns"
         );
     }
+}
+
+/// A column element's bytes, copied with atomic loads: a shared writer may be
+/// storing to a `SharedCell` while this runs under `&World` (the result may be
+/// torn across words, which a debug view tolerates). Word-shaped elements are
+/// read as `u32`s, the width shared writers store them with.
+///
+/// # Safety
+/// `ptr` points at `len` live bytes.
+unsafe fn racy_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
+    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+    let mut out = Vec::with_capacity(len);
+    // SAFETY: in bounds and aligned (checked for the word path).
+    unsafe {
+        if len % 4 == 0 && ptr as usize % 4 == 0 {
+            for i in 0..len / 4 {
+                let word = AtomicU32::from_ptr((ptr as *mut u32).add(i)).load(Ordering::Relaxed);
+                out.extend_from_slice(&word.to_ne_bytes());
+            }
+        } else {
+            for i in 0..len {
+                out.push(AtomicU8::from_ptr((ptr as *mut u8).add(i)).load(Ordering::Relaxed));
+            }
+        }
+    }
+    out
 }

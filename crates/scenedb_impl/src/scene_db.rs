@@ -212,6 +212,7 @@ impl SceneDbSceneDbImpl for SceneDb {
     /// no mirror is attached; never panics either way.
     #[cfg(feature = "gpu")]
     fn flush_world_gpu_mirror(&self) -> SyncStats {
+        self.world.drain_shared_mirror();
         match self.world.gpu_mirror() {
             Some(mirror) => {
                 let queue = mirror.queue();

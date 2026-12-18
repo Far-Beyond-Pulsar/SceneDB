@@ -15,7 +15,7 @@
 //! makes the run exit non-zero.
 //!
 //! ```text
-//! cargo run --release -p scenedb_api --example shared_hammer -- [--secs 2] [--writers 1,2,4,8] [--entities 64] [--json out.json]
+//! cargo run --release -p scenedb_api --features gpu --example shared_hammer -- [--secs 2] [--writers 1,2,4,8] [--entities 64] [--json out.json]
 //! ```
 //!
 //! Output is a markdown table; with `--json` it also writes the cells as JSON
@@ -24,7 +24,8 @@
 extern crate scenedb_api as pulsar_scenedb;
 
 use bevy_ecs::component::Component as BevyComponent;
-use pulsar_scenedb::{Entity, SharedPlain, SharedWorld, World};
+use pulsar_scenedb::replication::SharedChangeTracker;
+use pulsar_scenedb::{Entity, SharedCell, SharedPlain, SharedWorld, World};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ use std::time::{Duration, Instant};
 #[repr(C)]
 struct Eight([u32; 8]);
 unsafe impl SharedPlain for Eight {}
+type E = SharedCell<Eight>;
 #[derive(BevyComponent, Clone, Copy)]
 struct BevyEight([u32; 8]);
 
@@ -81,7 +83,7 @@ impl SceneLocked {
         let es = (0..n)
             .map(|_| {
                 let e = w.spawn();
-                w.insert(e, Eight(all(0)));
+                w.insert(e, E::new(Eight(all(0))));
                 e
             })
             .collect();
@@ -91,16 +93,16 @@ impl SceneLocked {
 impl Backend for SceneLocked {
     fn write(&self, ent: usize, v: u32) {
         let mut g = self.w.write().unwrap();
-        g.get_mut::<Eight>(self.es[ent]).unwrap().0 = all(v);
+        g.get_mut::<E>(self.es[ent]).unwrap().get_mut().0 = all(v);
     }
     fn observe(&self, ent: usize) -> [u32; 8] {
-        self.w.read().unwrap().get::<Eight>(self.es[ent]).unwrap().0
+        self.w.read().unwrap().get::<E>(self.es[ent]).unwrap().load().0
     }
     fn frame(&self, n: usize, hold: Duration) -> (u64, bool) {
         let t = Instant::now();
         let g = self.w.write().unwrap();
         let wait = t.elapsed().as_nanos() as u64;
-        let ok = (0..n).all(|i| consistent(&g.get::<Eight>(self.es[i]).unwrap().0));
+        let ok = (0..n).all(|i| consistent(&g.get::<E>(self.es[i]).unwrap().load().0));
         hold_for(hold);
         (wait, ok)
     }
@@ -113,27 +115,33 @@ impl Backend for SceneLocked {
 
 struct SceneShared {
     batched: bool,
+    /// Drained by the frame thread when attached, as the editor's sync does.
+    tracker: Option<SharedChangeTracker>,
     w: SharedWorld,
     es: Vec<Entity>,
     /// With a journal: the frame thread (the renderer) drains it every frame, as a real consumer does.
     cursor: Mutex<Option<pulsar_scenedb::ChangeCursor>>,
 }
 impl SceneShared {
-    fn new(n: usize, journal: bool, batched: bool, coalesced: bool) -> Self {
+    fn new(n: usize, journal: bool, batched: bool, coalesced: bool, tracked: bool) -> Self {
         let mut w = World::new();
         let es: Vec<_> = (0..n)
             .map(|_| {
                 let e = w.spawn();
-                w.insert(e, Eight(all(0)));
+                w.insert(e, E::new(Eight(all(0))));
                 e
             })
             .collect();
         let mut cursor = None;
         if journal {
             // The frame thread drains it every frame (a renderer-like consumer).
-            cursor = Some(if coalesced { w.open_change_cursor_coalesced::<Eight>() } else { w.open_change_cursor::<Eight>() });
+            cursor = Some(if coalesced { w.open_change_cursor_coalesced::<E>() } else { w.open_change_cursor::<E>() });
         }
-        Self { batched, w: SharedWorld::new(w), es, cursor: Mutex::new(cursor) }
+        let tracker = tracked.then(SharedChangeTracker::new);
+        if let Some(t) = &tracker {
+            w.attach_change_tracker(t.clone());
+        }
+        Self { batched, tracker, w: SharedWorld::new(w), es, cursor: Mutex::new(cursor) }
     }
 }
 impl Backend for SceneShared {
@@ -145,29 +153,126 @@ impl Backend for SceneShared {
         for (slot, &(e, v)) in items.iter_mut().zip(run) {
             *slot = (self.es[e], Eight(all(v)));
         }
-        self.w.write_many(&items[..run.len().min(32)]);
+        self.w.write_many::<E>(&items[..run.len().min(32)]);
     }
     #[inline]
     fn write(&self, ent: usize, v: u32) {
-        self.w.shared().write(self.es[ent], Eight(all(v))).unwrap();
+        self.w.shared().write::<E>(self.es[ent], Eight(all(v))).unwrap();
     }
     fn observe(&self, ent: usize) -> [u32; 8] {
-        self.w.shared().read::<Eight>(self.es[ent]).unwrap().0
+        self.w.shared().read::<E>(self.es[ent]).unwrap().0
     }
     fn frame(&self, n: usize, hold: Duration) -> (u64, bool) {
         let t = Instant::now();
         let g = self.w.exclusive();
         let wait = t.elapsed().as_nanos() as u64;
-        let ok = (0..n).all(|i| consistent(&g.get::<Eight>(self.es[i]).unwrap().0));
+        let ok = (0..n).all(|i| consistent(&g.get::<E>(self.es[i]).unwrap().load().0));
         hold_for(hold);
         if let Some(c) = self.cursor.lock().unwrap().as_mut() {
             let mut out = Vec::new();
             let _ = g.read_changes(c, &mut out);
         }
+        if let Some(t) = &self.tracker {
+            let _ = t.drain_with_world(&g);
+        }
         (wait, ok)
     }
     fn value(&self, ent: usize) -> [u32; 8] {
         self.observe(ent)
+    }
+}
+
+// ---- shared, journal, change tracker and GPU mirror: how the editor's scene is built --------
+
+#[cfg(feature = "gpu")]
+mod mirrored {
+    use super::*;
+
+    #[derive(pulsar_scenedb_derive::SceneStore, Clone, Copy)]
+    struct Words {
+        #[gpu]
+        v: [u32; 8],
+    }
+    unsafe impl SharedPlain for Words {}
+
+    pulsar_scenedb::shared_component! {
+        struct Mirrored(Words);
+    }
+    pulsar_scenedb::shared_gpu_forward!(Mirrored);
+
+    pub struct SceneMirrored {
+        w: SharedWorld,
+        es: Vec<Entity>,
+        cursor: Mutex<pulsar_scenedb::ChangeCursor>,
+        tracker: Option<SharedChangeTracker>,
+        queue: Arc<wgpu::Queue>,
+    }
+
+    impl SceneMirrored {
+        pub fn new(n: usize, tracked: bool) -> Self {
+            use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, RegionClassConfig, SceneGpuConfig, SceneGpuStore};
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .expect("adapter");
+            let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("device");
+            let ctx = EngineGpuContext::new(Arc::new(device), Arc::new(queue));
+            let mut store = SceneGpuStore::new(
+                &ctx,
+                SceneGpuConfig {
+                    classes: vec![RegionClassConfig { capacity: n as u32 * 2, max_resident_cells: 1 }],
+                    tombstone_headroom: 8,
+                    max_cells_metadata: 16,
+                },
+            );
+            Words::register_gpu_columns_growable(&mut store, n as u32 * 2, ctx.device());
+            let mut w = World::new();
+            w.attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), Arc::clone(ctx.queue())));
+            let es = (0..n)
+                .map(|_| {
+                    let e = w.spawn();
+                    w.insert(e, Mirrored::new(Words { v: all(0) }));
+                    e
+                })
+                .collect();
+            let cursor = Mutex::new(w.open_change_cursor_coalesced::<Mirrored>());
+            let tracker = tracked.then(SharedChangeTracker::new);
+            if let Some(t) = &tracker {
+                w.attach_change_tracker(t.clone());
+            }
+            Self { w: SharedWorld::new(w), es, cursor, tracker, queue: Arc::clone(ctx.queue()) }
+        }
+    }
+
+    impl Backend for SceneMirrored {
+        fn write(&self, ent: usize, v: u32) {
+            self.w.shared().write::<Mirrored>(self.es[ent], Words { v: all(v) }).unwrap();
+        }
+        fn observe(&self, ent: usize) -> [u32; 8] {
+            self.w.shared().read::<Mirrored>(self.es[ent]).unwrap().v
+        }
+        fn frame(&self, n: usize, hold: Duration) -> (u64, bool) {
+            let t = Instant::now();
+            let g = self.w.exclusive();
+            let wait = t.elapsed().as_nanos() as u64;
+            let ok = (0..n).all(|i| consistent(&g.get::<Mirrored>(self.es[i]).unwrap().load().v));
+            let mut out = Vec::new();
+            let _ = g.read_changes(&mut self.cursor.lock().unwrap(), &mut out);
+            if let Some(tracker) = &self.tracker {
+                let _ = tracker.drain_with_world(&g);
+            }
+            g.flush_gpu_mirror(&self.queue);
+            hold_for(hold);
+            self.queue.submit([]);
+            (wait, ok)
+        }
+        fn value(&self, ent: usize) -> [u32; 8] {
+            self.observe(ent)
+        }
     }
 }
 
@@ -463,7 +568,8 @@ fn main() {
     let mut cells = Vec::new();
     for mode in [Mode::Disjoint, Mode::Hot] {
         for &w in &writers {
-            let names = [
+            #[allow(unused_mut)]
+            let mut names = vec![
                 "scenedb write-lock (before)",
                 "scenedb shared (new)",
                 "scenedb shared + journal",
@@ -471,18 +577,29 @@ fn main() {
                 "scenedb shared + coalesced journal",
                 "bevy_ecs RwLock<World>",
                 "raw seqlock, no ECS, no lock",
+                "scenedb shared + coalesced journal + change tracker",
             ];
+            #[cfg(feature = "gpu")]
+            names.extend([
+                "scenedb shared + coalesced journal + GPU mirror",
+                "scenedb shared + coalesced journal + GPU mirror + change tracker",
+            ]);
             for (idx, name) in names.iter().enumerate() {
                 // Median run (by writes/s) of `repeats` fresh runs; torn/lost summed over all of them.
                 let mut runs: Vec<Cell> = (0..repeats)
                     .map(|_| {
                         let b: Arc<dyn Backend> = match idx {
                             0 => Arc::new(SceneLocked::new(entities)),
-                            1 => Arc::new(SceneShared::new(entities, false, false, false)),
-                            2 => Arc::new(SceneShared::new(entities, true, false, false)),
-                            3 => Arc::new(SceneShared::new(entities, false, true, false)),
-                            4 => Arc::new(SceneShared::new(entities, true, false, true)),
+                            1 => Arc::new(SceneShared::new(entities, false, false, false, false)),
+                            2 => Arc::new(SceneShared::new(entities, true, false, false, false)),
+                            3 => Arc::new(SceneShared::new(entities, false, true, false, false)),
+                            4 => Arc::new(SceneShared::new(entities, true, false, true, false)),
                             5 => Arc::new(BevyLocked::new(entities)),
+                            7 => Arc::new(SceneShared::new(entities, true, false, true, true)),
+                            #[cfg(feature = "gpu")]
+                            8 => Arc::new(mirrored::SceneMirrored::new(entities, false)),
+                            #[cfg(feature = "gpu")]
+                            9 => Arc::new(mirrored::SceneMirrored::new(entities, true)),
                             _ => Arc::new(RawSeqlock::new(entities)),
                         };
                         run(name, b, mode, w, entities, secs)

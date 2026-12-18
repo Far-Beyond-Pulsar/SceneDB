@@ -617,6 +617,7 @@ impl WorldWorldImpl for World {
     #[cfg(feature = "gpu")]
      fn imp_flush_gpu_mirror(&self, queue: &wgpu::Queue) -> Option<crate::gpu::SyncStats> {
         profiling::profile_scope_loc!("World::flush_gpu_mirror");
+        self.drain_shared_mirror();
         let stats = self.gpu_mirror.as_ref().map(|m| {
             m.generations().flush(queue);
             m.store().imp_flush_gpu_mirror(queue)

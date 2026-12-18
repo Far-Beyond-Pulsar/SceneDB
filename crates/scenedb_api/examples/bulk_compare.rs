@@ -8,7 +8,7 @@
 //!
 //!   bevy_ecs, 1 thread           `Query::iter_mut`
 //!   bevy_ecs, N threads          `Query::par_iter_mut` on a task pool of N threads (its idiomatic parallel path)
-//!   SceneDB, 1 thread, query     `World::query_items::<&mut T>` (the like-for-like of `iter_mut`; SceneDB has no parallel query)
+//!   SceneDB, 1 thread, query     `World::query_items_mut::<&mut T>` (the like-for-like of `iter_mut`; SceneDB has no parallel query)
 //!   SceneDB, 1 thread, by handle `World::get_mut` per entity under `&mut World` (random access by entity)
 //!   SceneDB, N threads, shared   N threads each overwrite their slice through `SharedWorld` (the new path)
 //!
@@ -20,7 +20,7 @@
 extern crate scenedb_api as pulsar_scenedb;
 
 use bevy_ecs::component::Component as BevyComponent;
-use pulsar_scenedb::{Entity, SharedPlain, SharedWorld, World};
+use pulsar_scenedb::{Entity, SharedCell, SharedPlain, SharedWorld, World};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -104,12 +104,12 @@ fn main() {
     let mut tq = Vec::new();
     for p in 0..passes {
         let t = Instant::now();
-        for c in w.query_items::<&mut Eight>() {
+        for c in w.query_items_mut::<&mut Eight>() {
             c.0 = [p as u32 + 1; 8];
         }
         tq.push(t.elapsed().as_secs_f64());
     }
-    row("SceneDB `query_items::<&mut T>`", 1, median(tq));
+    row("SceneDB `query_items_mut::<&mut T>`", 1, median(tq));
 
     let mut tp = Vec::new();
     for p in 0..passes {
@@ -119,6 +119,15 @@ fn main() {
     }
     row("SceneDB `par_for_each`", threads, median(tp));
 
+    drop(w);
+    let mut w = World::new();
+    let es: Vec<Entity> = (0..n)
+        .map(|_| {
+            let e = w.spawn();
+            w.insert(e, SharedCell::new(Eight([0; 8])));
+            e
+        })
+        .collect();
     let sw = Arc::new(SharedWorld::new(w));
     let es = Arc::new(es);
     let mut tn = Vec::new();
@@ -131,7 +140,7 @@ fn main() {
                     let g = sw.shared();
                     let per = es.len().div_ceil(threads);
                     for e in es.iter().skip(k * per).take(per) {
-                        let _ = g.write(*e, Eight([p as u32 + 1; 8]));
+                        let _ = g.write::<SharedCell<Eight>>(*e, Eight([p as u32 + 1; 8]));
                     }
                 })
             })

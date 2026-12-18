@@ -271,8 +271,10 @@ impl StagedChanges {
     pub fn watch(&self, component: ComponentId) {
         let i = component.0 as usize;
         if i < Self::WATCHED_IDS {
-            self.watched[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Release);
+            self.watched[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::SeqCst);
         }
+        // Against the writer's fence: a writer that does not see the watch stored a value the scan that follows does.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Make cursors on `component` coalesced: a shared write marks the entity dirty (a load when it already is)
@@ -283,7 +285,7 @@ impl StagedChanges {
         let i = component.0 as usize;
         if i < Self::WATCHED_IDS {
             self.dirty[i].get_or_init(DirtySet::new);
-            self.coalesced[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Release);
+            self.coalesced[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -296,6 +298,10 @@ impl StagedChanges {
     }
 
     /// Mark `entity` changed. `false` when it cannot be tracked (the caller queues a record instead).
+    ///
+    /// The caller has stored the value and then issued a `SeqCst` fence, which pairs with the fence
+    /// [`drain_dirty`](Self::drain_dirty) issues after taking a mark: either this sees the mark gone and sets
+    /// it again, or the consumer of that drain sees the value.
     #[inline]
     pub fn mark_dirty(&self, component: ComponentId, entity: Entity) -> bool {
         use std::sync::atomic::Ordering::*;
@@ -306,13 +312,13 @@ impl StagedChanges {
         let local = idx & (DirtySegment::ENTITIES - 1);
         let word = &seg.bits[local >> 6];
         let mask = 1u64 << (local & 63);
-        // Already dirty: nothing to do but the load. The value was stored before this check, and the drain
-        // clears the bit before its consumer reads the value, so the consumer sees it.
-        if word.load(Acquire) & mask == 0 {
+        // Already dirty for this very entity: nothing to do but two loads. An index reused since the mark
+        // (despawn and spawn) must replace the stale handle, or the drain would report the dead one only.
+        if word.load(Acquire) & mask == 0 || seg.entities[local].load(Relaxed) != entity.0 {
             seg.entities[local].store(entity.0, Relaxed);
-            word.fetch_or(mask, Release);
-            if !self.dirty_pending.load(Relaxed) {
-                self.dirty_pending.store(true, Release);
+            word.fetch_or(mask, SeqCst);
+            if !self.dirty_pending.load(SeqCst) {
+                self.dirty_pending.store(true, SeqCst);
             }
         }
         true
@@ -321,7 +327,7 @@ impl StagedChanges {
     /// Hand every dirty entity to `sink` as `Mutated` and clear the marks. Journals lock holder only.
     pub fn drain_dirty(&self, mut sink: impl FnMut(ComponentId, Entity)) {
         use std::sync::atomic::Ordering::*;
-        if !self.dirty_pending.swap(false, AcqRel) {
+        if !self.dirty_pending.swap(false, SeqCst) {
             return;
         }
         for (i, cell) in self.dirty.iter().enumerate() {
@@ -332,7 +338,9 @@ impl StagedChanges {
                     if word.load(Relaxed) == 0 {
                         continue;
                     }
-                    let mut bits = word.swap(0, AcqRel);
+                    let mut bits = word.swap(0, SeqCst);
+                    // Before the consumer reads any value: see `mark_dirty`.
+                    std::sync::atomic::fence(SeqCst);
                     while bits != 0 {
                         let b = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
@@ -408,7 +416,9 @@ impl StagedChanges {
 
     /// Whether records were dropped since the last call; clears the flag. Journals lock holder only.
     pub fn take_overflow(&self) -> bool {
-        self.overflow.swap(false, std::sync::atomic::Ordering::AcqRel)
+        let dropped = self.overflow.swap(false, std::sync::atomic::Ordering::SeqCst);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        dropped
     }
 
     /// Whether anything may be waiting. For a journal no shared writer ever

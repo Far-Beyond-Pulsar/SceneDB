@@ -876,6 +876,8 @@ pub struct ChangeTracker {
     #[doc(hidden)] pub spawned: Vec<Entity>,
     #[doc(hidden)] pub despawned: Vec<Entity>,
     #[doc(hidden)] pub component_changes: Vec<ComponentDelta>,
+    /// Where each `(entity, component)` sits in `component_changes`.
+    #[doc(hidden)] pub change_index: ahash::AHashMap<(Entity, ComponentId), usize>,
     /// `(entity, component_type)` pairs for a component that stopped
     /// existing on `entity` since the last drain -- `World::remove::<T>`
     /// (entity survives, just loses `T`) and `World::despawn` (every
@@ -963,7 +965,30 @@ pulsar_boundary::boundary! {
 /// also be attached. This type is purely additive: a second, opt-in way to
 /// reach a `ChangeTracker`, not a replacement for the first.
 #[derive(Clone)]
-pub struct SharedChangeTracker(#[doc(hidden)] pub Arc<Mutex<ChangeTracker>>);
+pub struct SharedChangeTracker(
+    #[doc(hidden)] pub Arc<Mutex<ChangeTracker>>,
+    /// Shared writes not yet folded into the tracker: one dirty bit per entity and component.
+    #[doc(hidden)] pub Arc<crate::change_journal::StagedChanges>,
+);
+
+impl SharedChangeTracker {
+    /// Record a shared write without the tracker's lock: mark it, and let the
+    /// next [`Self::lock`] (every drain and `revision` takes it) fold the marks
+    /// in. The caller has issued a `SeqCst` fence after storing the value.
+    #[doc(hidden)]
+    #[inline]
+    pub fn record_shared(&self, entity: Entity, component: ComponentId) {
+        if self.1.mark_dirty(component, entity) {
+            return;
+        }
+        self.1.watch_coalesced(component);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if !self.1.mark_dirty(component, entity) {
+            // Beyond what the dirty set tracks.
+            self.lock().record_component_change(entity, component, 0, Vec::new());
+        }
+    }
+}
 
 pulsar_boundary::boundary! {
     #[doc(hidden)]

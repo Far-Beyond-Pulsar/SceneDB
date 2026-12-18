@@ -83,3 +83,29 @@ fn two_writers_are_serialised() {
         assert_eq!(r.seq.load(Ordering::Relaxed), 4, "two completed writes advance the sequence by 4");
     });
 }
+
+/// The coalesced dirty bit: a writer stores the value, fences and tests the bit; a consumer takes the bit,
+/// fences and reads the value. Whatever the order, the consumer sees the new value or a mark is left for it.
+#[test]
+fn a_write_is_seen_by_the_drain_or_leaves_its_mark() {
+    bounded().check(|| {
+        // The bit starts set: an earlier write is waiting to be drained.
+        let value = Arc::new(AtomicU32::new(0));
+        let bit = Arc::new(AtomicU32::new(1));
+        let w = {
+            let (value, bit) = (value.clone(), bit.clone());
+            thread::spawn(move || {
+                value.store(1, Ordering::Release);
+                fence(Ordering::SeqCst);
+                if bit.load(Ordering::Acquire) == 0 {
+                    bit.fetch_or(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let taken = bit.swap(0, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let seen = if taken == 1 { value.load(Ordering::Acquire) } else { 0 };
+        w.join().unwrap();
+        assert!(seen == 1 || bit.load(Ordering::SeqCst) == 1, "the write was lost");
+    });
+}

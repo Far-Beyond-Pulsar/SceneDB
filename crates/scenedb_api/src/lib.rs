@@ -211,7 +211,7 @@ pub use page::{
     Column, ColumnDesc, GenericColumn, LayoutError, Page, PageLayout, Pod, PodColumn,
     DEFAULT_PAGE_CAPACITY, MAX_PAGE_CAPACITY, MAX_STRIDE_BYTES,
 };
-pub use query::{QueryItemsIter, QueryIter, WorldQuery};
+pub use query::{QueryItemsIter, QueryIter, ReadOnlyQuery, WorldQuery};
 pub use registry::{HandleRegistry, NULL_ROW};
 pub use relation::{ConflictEntry, ConflictReason, RelationIndex, RelationView};
 pub use schedule::Schedule;
@@ -225,7 +225,10 @@ pub use token::{HasTypeToken, TypeToken};
 pub use component_ref::{ComponentHandle, ComponentRef};
 pub use mut_guard::{Mut, MutDyn};
 pub use world::{InsertDynError, World};
-pub use shared::{ExclusiveGuard, SharedGuard, SharedMiss, SharedPlain, SharedSlot, SharedView, SharedWorld};
+pub use shared::{
+    BatchTooLarge, ExclusiveGuard, SharedCell, SharedComponent, SharedGuard, SharedMiss, SharedPlain, SharedSlot,
+    SharedView, SharedWorld, MAX_BATCH,
+};
 
 #[cfg(feature = "telemetry")]
 pub use telemetry::{TelemetryServer, TelemetrySnapshot};
