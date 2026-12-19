@@ -58,6 +58,8 @@ pub(crate) trait SceneDbSceneDbImpl: Sized {
     fn imp_dispatch(&mut self, subsystem_name: &str, method_name: &str, args: pulsar_reflection::DynMethodArgs) -> Result<pulsar_reflection::DynMethodReturnValue, super::subsystem::SubsystemDispatchError>;
     #[allow(dead_code, clippy::all)]
     fn imp_step(&mut self);
+    #[allow(dead_code, clippy::all)]
+    fn imp_simulate(&mut self);
     #[cfg(feature = "gpu")]
 #[allow(dead_code, clippy::all)]
     fn imp_step_gpu(&mut self, store: &mut SceneGpuStore, cells: &mut [CellSlot<'_>]) -> SyncStats;
@@ -151,12 +153,16 @@ impl SceneDbSceneDbImpl for SceneDb {
     /// `harvest`/`boundary` subsystem hook wants: freshly dirtied data still
     /// reaches the GPU before `step_gpu` returns.
      fn imp_step(&mut self) {
+        self.imp_simulate();
+        #[cfg(feature = "gpu")]
+        self.flush_world_gpu_mirror();
+    }
+
+     fn imp_simulate(&mut self) {
         let sim_a = self.driver.imp_begin();
         self.subsystems.imp_simulate_a(&mut self.world, &sim_a);
         let sim_b = sim_a.imp_end();
         self.subsystems.imp_simulate_b(&mut self.world, &sim_b);
-        #[cfg(feature = "gpu")]
-        self.flush_world_gpu_mirror();
     }
 
     /// GPU-phase step: `Harvest` → `Boundary` (retire → compact → sync),
@@ -232,6 +238,7 @@ pub(crate) const API_SCENE_DB_SCENEDB: pulsar_scenedb::scene_db::SceneDbSceneDbF
     subsystem_by_name_mut: <SceneDb as SceneDbSceneDbImpl>::imp_subsystem_by_name_mut,
     dispatch: <SceneDb as SceneDbSceneDbImpl>::imp_dispatch,
     step: <SceneDb as SceneDbSceneDbImpl>::imp_step,
+    simulate: <SceneDb as SceneDbSceneDbImpl>::imp_simulate,
     #[cfg(feature = "gpu")]
     step_gpu: <SceneDb as SceneDbSceneDbImpl>::imp_step_gpu,
 };

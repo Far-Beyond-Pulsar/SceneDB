@@ -1360,7 +1360,13 @@ impl SharedChangeTrackerReplicationImpl for SharedChangeTracker {
     /// use in this crate accepts rather than silently continuing on
     /// possibly-inconsistent tracker state.
      fn imp_lock(&self) -> std::sync::MutexGuard<'_, ChangeTracker> {
-        let mut tracker = self.0.lock().expect("SharedChangeTracker: mutex poisoned");
+        let mut tracker = match self.0.try_lock() {
+            Ok(tracker) => tracker,
+            Err(_) => {
+                profiling::profile_scope!("SceneDB change tracker lock wait");
+                self.0.lock().expect("SharedChangeTracker: mutex poisoned")
+            }
+        };
         // Folded before anything else is recorded or read, so a later exclusive write of the
         // same component lands on top.
         self.1.drain_dirty(|component, entity| {

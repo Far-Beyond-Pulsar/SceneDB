@@ -134,6 +134,22 @@ impl<T: Copy> ShadowRow<T> {
     #[doc(hidden)] pub flushed: DynamicGpuBuffer<u32>,
     #[doc(hidden)] pub flushed_count: u32,
     #[doc(hidden)] pub flush_sequence: u64,
+    /// Set by every mark, cleared by the flush that uploads them: what lets
+    /// an idle column's flush return without the write lock or a mask scan.
+    #[doc(hidden)] pub pending: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Pod> DirtyTrackedState<T> {
+    #[inline]
+    fn mark(&self, row: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dirty.mark(row);
+        // Loaded first: concurrent markers then share the line instead of
+        // each taking it. The flush's lock orders this against its reads.
+        if !self.pending.load(Relaxed) {
+            self.pending.store(true, Relaxed);
+        }
+    }
 }
 
 /// The rows the most recent non-empty [`DirtyTrackedSceneBuffer::flush`]
@@ -353,6 +369,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
                 flushed: DynamicGpuBuffer::new(&device, &format!("{label}-flushed-rows"), 1),
                 flushed_count: 0,
                 flush_sequence: 0,
+                pending: Default::default(),
             }),
             device,
         }
@@ -378,7 +395,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
             let state = self.state.read().expect("DirtyTrackedSceneBuffer lock poisoned");
             if (row as usize) < state.shadow.len() {
                 state.shadow[row as usize].set(value);
-                state.dirty.mark(row);
+                state.mark(row);
                 return;
             }
         }
@@ -391,7 +408,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
             grow_shadow_to(&mut state, new_len);
         }
         state.shadow[row as usize].set(value);
-        state.dirty.mark(row);
+        state.mark(row);
     }
 
     /// Grows the CPU-side shadow (and `DirtyMask`) to cover `capacity` right
@@ -452,6 +469,15 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
     #[doc(hidden)] pub const SCATTER_RUN_THRESHOLD: u32 = 4;
 
     pub fn flush(&self, queue: &wgpu::Queue) -> SyncStats {
+        {
+            let state = self.state.read().expect("DirtyTrackedSceneBuffer lock poisoned");
+            // A mark racing this is picked up by the next flush.
+            if !state.pending.load(std::sync::atomic::Ordering::Relaxed)
+                && state.buf.capacity() as usize >= state.shadow.len()
+            {
+                return SyncStats { ranges: 0, bytes: 0 };
+            }
+        }
         let mut state = self.state.write().expect("DirtyTrackedSceneBuffer lock poisoned");
         let shadow_len = state.shadow.len() as u32;
         if state.buf.capacity() < shadow_len {
@@ -477,6 +503,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
             dirty_rows.push(row);
         });
         if dirty_rows.is_empty() {
+            *state.pending.get_mut() = false;
             return SyncStats { ranges: 0, bytes: 0 };
         }
 
@@ -500,6 +527,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
         state.flushed_count = count;
         state.flush_sequence += 1;
         state.dirty.clear_all();
+        *state.pending.get_mut() = false;
         stats
     }
 

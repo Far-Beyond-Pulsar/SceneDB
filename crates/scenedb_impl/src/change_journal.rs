@@ -135,6 +135,10 @@ pub(crate) const API_CHANGE_JOURNAL_CHANGEJOURNALS_DEFAULT: pulsar_scenedb::chan
 
 
 pub(crate) fn lock(handle: &ChangeJournalHandle) -> std::sync::MutexGuard<'_, ChangeJournals> {
+    if let Ok(journals) = handle.try_lock() {
+        return journals;
+    }
+    profiling::profile_scope!("SceneDB change journal lock wait");
     handle.lock().expect("World change journals: mutex poisoned")
 }
 

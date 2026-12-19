@@ -143,6 +143,11 @@ pulsar_boundary::boundary! {
         /// `harvest`/`boundary` subsystem hook wants: freshly dirtied data still
         /// reaches the GPU before `step_gpu` returns.
         pub fn step(&mut self);
+        /// [`Self::step`] without the mirror flush, for a host that flushes on
+        /// its own afterwards (`World::flush_gpu_mirror`, which needs only a
+        /// shared borrow): a host that keeps the `SceneDb` behind a lock does
+        /// not then upload while holding it exclusively.
+        pub fn simulate(&mut self);
         /// GPU-phase step: `Harvest` → `Boundary` (retire → compact → sync),
         /// dispatching every registered subsystem's `harvest`/`boundary` hook.
         /// Takes the caller's real `SceneGpuStore`/`CellSlot`s (see module docs
