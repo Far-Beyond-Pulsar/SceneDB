@@ -1,10 +1,9 @@
 name: Sibling sources
 description: >
-  scenedb_api and the pinned profiler depend on `pulsar_boundary` by the path ../../../pulsar-boundary
-  (it lives in Pulsar-Native and has no repository of its own). Put it, and the profiler checkout the
-  [patch] below points at, beside this repository, where those paths reach. The profiler's libraries
-  then build in this workspace's graph (scenedb_impl names profiling_impl as a dev-dependency), so the
-  libraries loaded at run time get the same features, hence the same symbol names.
+  Put the profiler's repository beside this one and patch it in, so the profiler's libraries build in
+  this workspace's graph (scenedb_impl names profiling_impl as a dev-dependency) and the libraries
+  loaded at run time get the same features, hence the same symbol names. `pulsar_boundary` comes with
+  it, patched to the same checkout, so there is one copy.
 runs:
   using: composite
   steps:
@@ -12,29 +11,22 @@ runs:
       run: |
         set -euo pipefail
         root="$(dirname "$GITHUB_WORKSPACE")"
-        git clone --depth 1 --filter=blob:none --sparse https://github.com/Far-Beyond-Pulsar/Pulsar-Native "$root/pulsar-native-src"
-        git -C "$root/pulsar-native-src" sparse-checkout set --no-cone /crates/external/pulsar-boundary
-        cp -r "$root/pulsar-native-src/crates/external/pulsar-boundary" "$root/pulsar-boundary"
-        # The profiler revision SceneDB pins (crates/scenedb_api/Cargo.toml); its own path to the
-        # boundary crate reaches the same sibling directory.
-        rev="$(grep -o 'Pulsar-Profiling", rev = "[0-9a-f]*"' "$GITHUB_WORKSPACE/crates/scenedb_api/Cargo.toml" | head -1 | grep -o '[0-9a-f]\{40\}')"
-        git clone --filter=blob:none https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling "$root/pulsar-profiling"
-        git -C "$root/pulsar-profiling" checkout -q "$rev"
+        git clone --depth 1 https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling "$root/pulsar-profiling"
         cat >> "$GITHUB_WORKSPACE/.cargo/config.toml" <<'TOML'
 
         [patch."https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"]
         profiling_api = { path = "../pulsar-profiling/crates/profiling_api" }
         profiling_impl = { path = "../pulsar-profiling/crates/profiling_impl" }
+        pulsar_boundary = { path = "../pulsar-profiling/crates/pulsar_boundary" }
         TOML
         # The fuzz targets link the profiler's implementation in (the library cannot be built to match a
-        # sanitizer-flagged binary): give the pinned checkout an rlib to link.
+        # sanitizer-flagged binary): give the checkout an rlib to link.
         sed -i 's/^crate-type = \["cdylib"\]/crate-type = ["cdylib", "rlib"]/' "$root/pulsar-profiling/crates/profiling_impl/Cargo.toml"
         # Name the profiler's implementation as a dev-dependency of scenedb_impl so `-p profiling_impl` builds
         # it in the same graph (same features, same symbol names) as the pair. Not in the manifest: inside
         # Pulsar-Native that crate is a workspace member and the engine's own build selects it.
-        cat >> "$GITHUB_WORKSPACE/crates/scenedb_impl/Cargo.toml" <<TOML
+        cat >> "$GITHUB_WORKSPACE/crates/scenedb_impl/Cargo.toml" <<'TOML'
 
         [dev-dependencies.profiling_impl]
         git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"
-        rev = "$rev"
         TOML

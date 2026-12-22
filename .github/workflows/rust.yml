@@ -29,6 +29,29 @@ jobs:
     - name: Run tests
       run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --no-fail-fast
 
+  git-consumer:
+    # A consumer that takes SceneDB as a git dependency gets this repository alone: every path
+    # dependency has to stay inside it. No sibling checkouts and no patches here, on purpose.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Resolve a crate that depends on SceneDB by git
+      run: |
+        set -euo pipefail
+        consumer="$RUNNER_TEMP/consumer"
+        mkdir -p "$consumer/src"
+        touch "$consumer/src/lib.rs"
+        cat > "$consumer/Cargo.toml" <<TOML
+        [package]
+        name = "consumer"
+        version = "0.0.0"
+        edition = "2021"
+
+        [dependencies]
+        scenedb_api = { git = "file://$GITHUB_WORKSPACE", rev = "$(git rev-parse HEAD)", features = ["gpu"] }
+        TOML
+        cargo metadata --manifest-path "$consumer/Cargo.toml" --format-version 1 > /dev/null
+
   no-default-features:
     # C0 compliance: the core crate must build and pass its tests with zero GPU dependencies.
     runs-on: ubuntu-latest
