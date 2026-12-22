@@ -47,7 +47,7 @@
 //! ([`TilePool::set_hold_ms`]), which is the hysteresis against a view that looks back and
 //! forth. Pinned pages (micro pages) are never replaced.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::gpu::texture_entry::{TILED_BASE_MAX, TILED_BASE_UNIT};
@@ -478,12 +478,12 @@ pub enum TilePoolError {
 /// What [`TilePool::request_page`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageRequest {
-    /// A page is reserved and the bytes are queued: the entry points at it once
-    /// [`TilePool::advance`] has written them.
+    /// A page is reserved and (from [`TilePool::request_page`]) the bytes are queued: the entry
+    /// points at it once [`TilePool::advance`] has written them.
     Queued { replaced: bool },
     /// The tile is resident (its recency was refreshed).
     Resident,
-    /// The bytes are already queued.
+    /// The tile already has a page: reserved, or its bytes queued.
     AlreadyQueued,
 }
 
@@ -533,7 +533,10 @@ pub struct TilePool {
     table_high_water: u32,
     pages: PageAllocator,
     pending: VecDeque<PendingPage>,
+    /// Words with a page reserved or their bytes queued.
     queued: HashSet<u32>,
+    /// Word -> the page reserved for it, until [`TilePool::fill_page`] gives its texels.
+    reserved: HashMap<u32, u32>,
     hold_ms: u64,
     stats: PoolStats,
 }
@@ -595,6 +598,7 @@ impl TilePool {
             pages: PageAllocator::new(capacity),
             pending: VecDeque::new(),
             queued: HashSet::new(),
+            reserved: HashMap::new(),
             hold_ms: config.hold_ms,
             stats: PoolStats::default(),
         })
@@ -764,6 +768,11 @@ impl TilePool {
             self.queued.remove(&pending.word);
             self.pages.release(pending.page);
         }
+        // Nor are the pages reserved for them.
+        let reserved: Vec<u32> = self.reserved.keys().copied().filter(|word| (first..last).contains(word)).collect();
+        for word in reserved {
+            self.cancel_reservation(word);
+        }
         self.mark_dirty(first, last - first);
         self.blocks.release(base_units, units);
     }
@@ -812,15 +821,26 @@ impl TilePool {
     /// (`page_bytes` of them, in the layout [`Self::page_layout`] gives). `pinned` pages are never
     /// replaced. A tile that is resident or queued is not made again (a resident one is refreshed).
     pub fn request_page(&mut self, word: u32, bytes: Vec<u8>, pinned: bool, now_ms: u64) -> Result<PageRequest, TilePoolError> {
+        if self.page_of(word).is_none() && !self.queued.contains(&word) && bytes.len() != self.page_bytes {
+            return Err(TilePoolError::WrongPageSize);
+        }
+        let request = self.reserve_page(word, pinned, now_ms)?;
+        if let PageRequest::Queued { .. } = request {
+            self.fill_page(word, bytes)?;
+        }
+        Ok(request)
+    }
+
+    /// A page for the tile whose table word is `word` before its texels are at hand (they are read
+    /// elsewhere); [`Self::fill_page`] gives them. Until then the page is not replaceable and the
+    /// entry does not point at it. A replaced tile's entry is cleared now.
+    pub fn reserve_page(&mut self, word: u32, pinned: bool, now_ms: u64) -> Result<PageRequest, TilePoolError> {
         if let Some(page) = self.page_of(word) {
             self.pages.touch(page, now_ms);
             return Ok(PageRequest::Resident);
         }
         if self.queued.contains(&word) {
             return Ok(PageRequest::AlreadyQueued);
-        }
-        if bytes.len() != self.page_bytes {
-            return Err(TilePoolError::WrongPageSize);
         }
         self.stats.pages_requested += 1;
         match self.pages.acquire(word, pinned, now_ms, self.hold_ms) {
@@ -832,13 +852,35 @@ impl TilePool {
                     self.stats.pages_replaced += 1;
                 }
                 self.queued.insert(word);
-                self.pending.push_back(PendingPage { page, word, bytes });
+                self.reserved.insert(word, page);
                 Ok(PageRequest::Queued { replaced: evicted.is_some() })
             }
             Err(PageError::Full) => {
                 self.stats.requests_refused += 1;
                 Err(TilePoolError::PagesFull)
             }
+        }
+    }
+
+    /// The texels of the page reserved for `word` ([`Self::reserve_page`]), queued for
+    /// [`Self::advance`]. `false` when there is no reservation (its block was freed): the bytes
+    /// are dropped.
+    pub fn fill_page(&mut self, word: u32, bytes: Vec<u8>) -> Result<bool, TilePoolError> {
+        if bytes.len() != self.page_bytes {
+            return Err(TilePoolError::WrongPageSize);
+        }
+        let Some(page) = self.reserved.remove(&word) else {
+            return Ok(false);
+        };
+        self.pending.push_back(PendingPage { page, word, bytes });
+        Ok(true)
+    }
+
+    /// Gives back a page reserved for `word` whose texels will not come.
+    pub fn cancel_reservation(&mut self, word: u32) {
+        if let Some(page) = self.reserved.remove(&word) {
+            self.queued.remove(&word);
+            self.pages.release(page);
         }
     }
 
