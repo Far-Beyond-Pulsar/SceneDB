@@ -184,3 +184,33 @@ fn a_tiled_id_names_the_pool_and_the_table_and_owns_no_physical_slot() {
     let _ = TextureEntry::default();
     let _ = TileLayout::new(256, 256);
 }
+
+#[test]
+fn a_reserved_page_is_not_replaced_or_visible_until_filled_and_is_given_back_on_cancel() {
+    let Some(gpu) = gpu("tile_pool_reservation") else { return };
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut pool = TilePool::new(gpu.device.clone(), config(format, 1, 0)).unwrap();
+    let base = pool.alloc_block(64).unwrap();
+    let first = base * texture_entry::TILED_BASE_UNIT;
+    assert_eq!(pool.reserve_page(first + 10, false, 0), Ok(PageRequest::Queued { replaced: false }));
+    assert!(pool.is_queued(first + 10));
+    assert_eq!(pool.reserve_page(first + 10, false, 0), Ok(PageRequest::AlreadyQueued));
+    pool.advance(&gpu.queue, no_limit());
+    assert_eq!(pool.page_of(first + 10), None, "reserved, not written");
+    // The only page is reserved: even past the hold time another tile cannot take it.
+    assert_eq!(pool.reserve_page(first + 11, false, 1000), Err(TilePoolError::PagesFull));
+    assert_eq!(pool.fill_page(first + 10, vec![0; 3]), Err(TilePoolError::WrongPageSize));
+    assert_eq!(pool.fill_page(first + 10, page(format, 1)), Ok(true));
+    pool.advance(&gpu.queue, no_limit());
+    assert!(pool.page_of(first + 10).is_some());
+    // A cancelled reservation frees the page, and late bytes are dropped.
+    assert_eq!(pool.reserve_page(first + 11, false, 1000), Ok(PageRequest::Queued { replaced: true }));
+    pool.cancel_reservation(first + 11);
+    assert_eq!((pool.pages_used(), pool.is_queued(first + 11)), (0, false));
+    assert_eq!(pool.fill_page(first + 11, page(format, 2)), Ok(false));
+    // Freeing the block gives a reservation back too.
+    pool.reserve_page(first + 12, true, 1000).unwrap();
+    pool.free_block(base, 64);
+    assert_eq!((pool.pages_used(), pool.pages_pinned()), (0, 0));
+    assert!(!pool.is_queued(first + 12));
+}
