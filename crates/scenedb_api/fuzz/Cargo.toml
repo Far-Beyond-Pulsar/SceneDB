@@ -54,8 +54,6 @@ path = "../../scenedb_impl"
 [dependencies.profiling]
 package = "profiling_api"
 git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"
-rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea"
 
 [dependencies.profiling_impl]
 git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"
-rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea"

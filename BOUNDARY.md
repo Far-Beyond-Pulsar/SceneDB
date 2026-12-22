@@ -210,6 +210,6 @@ Each may expose something SceneDB does not (GPUI's closure-heavy API above all).
 | | Question | Recommendation |
 |---|---|---|
 | D1 | May trivial accessors stay in the dylib? | Yes, only one field read or bit operation: calling out costs more than the work. Each is listed |
-| D2 | Where does `pulsar_boundary` live? | Its own small repository |
+| D2 | Where does `pulsar_boundary` live? | In the Pulsar-Profiling repository (`crates/pulsar_boundary`), the lowest shared library, so every library reaches it by git. A path that leaves a repository breaks its git consumers (#97). Its own repository remains possible |
 | D3 | Accept one extra call in generic paths such as `World::get`, so the id cache is `impl` state? | Yes, if the benchmark in step 4 stays within a limit you set; else keep a per-caller cache as a listed exception |
 | D4 | Games and the static build | Games ship `scenedb_impl`; the static build links the implementation directly. Prototype both in step 0, because they shape the macros |
