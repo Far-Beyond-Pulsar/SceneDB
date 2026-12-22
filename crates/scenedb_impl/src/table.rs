@@ -69,15 +69,15 @@ pub(crate) static API: pulsar_scenedb::boundary::Api = pulsar_scenedb::boundary:
     runtime_attacherror_display: crate::runtime::API_RUNTIME_ATTACHERROR_DISPLAY,
     runtime_unsafe: crate::runtime::API_RUNTIME_UNSAFE,
     runtime_free: crate::runtime::API_RUNTIME_FREE,
-        #[cfg(feature = "gpu")]
+    #[cfg(feature = "reflection")]
     scene_db_scenedb: crate::scene_db::API_SCENE_DB_SCENEDB,
     schedule_schedule: crate::schedule::API_SCHEDULE_SCHEDULE,
     snapshot_livenesssnapshot: crate::snapshot::API_SNAPSHOT_LIVENESSSNAPSHOT,
     snapshot_revocationflag: crate::snapshot::API_SNAPSHOT_REVOCATIONFLAG,
     spatial_spatialcell: crate::spatial::API_SPATIAL_SPATIALCELL,
-        #[cfg(feature = "gpu")]
+    #[cfg(feature = "reflection")]
     subsystem_subsystemregistry: crate::subsystem::API_SUBSYSTEM_SUBSYSTEMREGISTRY,
-        #[cfg(feature = "gpu")]
+    #[cfg(feature = "reflection")]
     subsystem_subsystemdispatcherror_display: crate::subsystem::API_SUBSYSTEM_SUBSYSTEMDISPATCHERROR_DISPLAY,
         #[cfg(feature = "telemetry")]
     telemetry_querylog: crate::telemetry::API_TELEMETRY_QUERYLOG,
@@ -142,10 +142,8 @@ pub(crate) static API: pulsar_scenedb::boundary::Api = pulsar_scenedb::boundary:
     gpu_interned_pool_internstate: crate::gpu::interned_pool::API_GPU_INTERNED_POOL_INTERNSTATE,
         #[cfg(feature = "gpu")]
     gpu_interned_pool_free: crate::gpu::interned_pool::API_GPU_INTERNED_POOL_FREE,
-        #[cfg(feature = "gpu")]
-    gpu_phase_framedriver: crate::gpu::phase::API_GPU_PHASE_FRAMEDRIVER,
-        #[cfg(feature = "gpu")]
-    gpu_phase_simulatea: crate::gpu::phase::API_GPU_PHASE_SIMULATEA,
+    phase_framedriver: crate::phase::API_PHASE_FRAMEDRIVER,
+    phase_simulatea: crate::phase::API_PHASE_SIMULATEA,
         #[cfg(feature = "gpu")]
     gpu_phase_simulateb: crate::gpu::phase::API_GPU_PHASE_SIMULATEB,
         #[cfg(feature = "gpu")]
