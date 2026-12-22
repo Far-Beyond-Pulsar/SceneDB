@@ -21,7 +21,7 @@ telemetry = ["gpu", "dep:socket2", "dep:serde", "pulsar_scenedb/telemetry"]
 
 [dependencies]
 pulsar_scenedb = { package = "scenedb_api", path = "../scenedb_api", default-features = false }
-pulsar_boundary = { path = "../../../pulsar-boundary" }
+pulsar_boundary = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
 # Pulsar-Reflection `main` (PR #8, merged): the TypeId-keyed method registry
 # (`pulsar_reflection::methods`) that component methods are built on, plus the
 # built-in array registrations from 1c64758. Keep in step with the
@@ -32,7 +32,7 @@ socket2           = { workspace = true, optional = true }
 serde             = { workspace = true, optional = true }
 inventory         = "0.3"
 ahash             = "0.8"
-profiling         = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea" }
+profiling         = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
 tracing           = { workspace = true }
 wgpu              = { version = "30", optional = true }
 # Real (non-dev) dependency so `pub use pulsar_scenedb_derive::SceneStore`
