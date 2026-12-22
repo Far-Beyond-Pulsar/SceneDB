@@ -776,7 +776,7 @@ pub fn generate_var_len_bearing_type(
                 pub fn register_gpu_columns_growable(
                     store: &::pulsar_scenedb::gpu::SceneGpuStore,
                     initial_capacity: u32,
-                    device: &::std::sync::Arc<::wgpu::Device>,
+                    device: &::std::sync::Arc<::pulsar_scenedb::wgpu::Device>,
                 ) where
                     #(#register_field_ty_bounds),*
                 {

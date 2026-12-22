@@ -35,7 +35,7 @@ pub fn generate_gpu_column_set(
                 pub fn register_gpu_columns(
                     _store: &::pulsar_scenedb::gpu::SceneGpuStore,
                     _capacity: u32,
-                    _device: &::wgpu::Device,
+                    _device: &::pulsar_scenedb::wgpu::Device,
                 ) {
                 }
 
@@ -43,7 +43,7 @@ pub fn generate_gpu_column_set(
                 pub fn register_gpu_columns_growable(
                     _store: &::pulsar_scenedb::gpu::SceneGpuStore,
                     _initial_capacity: u32,
-                    _device: &::std::sync::Arc<::wgpu::Device>,
+                    _device: &::std::sync::Arc<::pulsar_scenedb::wgpu::Device>,
                 ) {
                 }
             }
@@ -647,7 +647,7 @@ pub fn generate_gpu_column_set(
             pub fn register_gpu_columns(
                 store: &::pulsar_scenedb::gpu::SceneGpuStore,
                 capacity: u32,
-                device: &::wgpu::Device,
+                device: &::pulsar_scenedb::wgpu::Device,
             ) where
                 #(#register_field_ty_bounds),*
             {
@@ -669,7 +669,7 @@ pub fn generate_gpu_column_set(
             pub fn register_gpu_columns_growable(
                 store: &::pulsar_scenedb::gpu::SceneGpuStore,
                 initial_capacity: u32,
-                device: &::std::sync::Arc<::wgpu::Device>,
+                device: &::std::sync::Arc<::pulsar_scenedb::wgpu::Device>,
             ) where
                 #(#register_field_ty_bounds),*
             {

@@ -201,10 +201,13 @@ pub use gpu::{
 // Re-exported so `#[derive(SceneStore)]`'s generated code (which lands in
 // whatever crate uses the derive, not here) can reach `inventory::submit!`
 // via `::pulsar_scenedb::pulsar_reflection::inventory` without that crate
-// needing its own direct `pulsar_reflection` dependency — same reasoning
-// `wgpu` re-exports work by for `#[gpu]` field types.
+// needing its own direct `pulsar_reflection` dependency. `wgpu` likewise, for
+// the code of `#[gpu]` fields: a crate deriving them needs no `wgpu` of its own,
+// which it could not know to ask for (`if_gpu!`).
 #[cfg(feature = "reflection")]
 pub use pulsar_reflection;
+#[cfg(feature = "gpu")]
+pub use wgpu;
 // The registration lists (the handle ledger's works without reflection).
 pub use inventory;
 // Facade re-export: any crate that already depends on `pulsar_scenedb` gets
