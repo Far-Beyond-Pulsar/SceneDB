@@ -231,6 +231,17 @@ fn write_cached(
 
 
 
+/// Whether the file at `path` is what a write that never finished left (the
+/// process ended in the middle of it). A write takes seconds; an hour leaves room
+/// for one of another process.
+fn is_left_behind(path: &Path, modified: Option<SystemTime>) -> bool {
+    const OLD: std::time::Duration = std::time::Duration::from_secs(3600);
+    path.extension().is_some_and(|ext| ext == "tmp")
+        && modified
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > OLD)
+}
+
 /// Delete the least recently used derived files until the cache is at most
 /// `max_bytes`. Recency is the file's modification time, which [`derive_cached`]
 /// refreshes on every hit.
@@ -249,6 +260,8 @@ pub fn prune_derived_cache(max_bytes: u64) -> std::io::Result<PruneReport> {
                 if let Ok(meta) = entry.metadata() {
                     files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), path));
                 }
+            } else if is_left_behind(&path, entry.metadata().and_then(|meta| meta.modified()).ok()) {
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -338,6 +351,15 @@ pub(crate) const API_DERIVED_FREE: pulsar_scenedb::derived::DerivedFreeFns = pul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_old_unfinished_write_is_left_behind() {
+        let old = SystemTime::now().checked_sub(std::time::Duration::from_secs(7200));
+        assert!(is_left_behind(Path::new(".0a.12.3.tmp"), old));
+        assert!(!is_left_behind(Path::new(".0a.12.3.tmp"), Some(SystemTime::now())));
+        assert!(!is_left_behind(Path::new("0a.pdd"), old));
+        assert!(!is_left_behind(Path::new(".0a.12.3.tmp"), None));
+    }
 
     #[test]
     fn the_cache_leaves_space_on_its_disk() {
