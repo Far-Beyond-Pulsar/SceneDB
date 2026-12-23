@@ -31,7 +31,7 @@ fn spawn(world: &mut World, kind: &'static str, sources: &[String]) -> Vec<Entit
         .map(|source| {
             let entity = world.spawn();
             let asset = AssetId::declare(kind, source);
-            world.insert(entity, Thing { asset, bound: 0 }).unwrap();
+            world.insert(entity, Thing { asset, bound: 0 });
             entity
         })
         .collect()
