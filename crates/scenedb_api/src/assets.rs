@@ -74,6 +74,13 @@
 //! (a component sees [`AssetView::tier`] and [`AssetView::complete`]) and the
 //! next tier is requested, after every first-tier load, again nearest first.
 //!
+//! How many loads run says nothing of their size. A kind that registers
+//! [`register_load_cost`] is held to a budget in bytes too, one for the
+//! process ([`set_load_budget`]): a level that names hundreds of large assets
+//! takes what it keeps plus the budget, not all their files at once. A kind that
+//! registers [`register_asset_extent`] loads by size on screen, not by distance
+//! alone.
+//!
 //! Loaders and bindings are registered process-wide, once, by the crate that
 //! defines the asset kind; every world uses them.
 //!
@@ -226,6 +233,56 @@ pub fn register_tiered_loader(
 /// How many bytes a loaded payload holds, for the cache budget.
 pub type SizeFn = fn(&AssetPayload) -> usize;
 
+/// How many bytes loading a source (at a tier) takes at its height, beyond
+/// what the loaded asset keeps. Runs on a loader thread; it may read a header,
+/// not the asset.
+pub type LoadCostFn = fn(&str, u8) -> u64;
+
+/// The radius of what an asset shows, in metres, when it is known: asked under
+/// the world's lock, so it must not read a file.
+pub type ExtentFn = fn(AssetId) -> Option<f32>;
+
+/// What a load holds of the budget ([`set_load_budget`]); given back when
+/// dropped.
+#[doc(hidden)] pub type LoadLease = Box<dyn Any + Send + Sync>;
+
+/// What the loads in flight take of their budget ([`load_budget_use`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadBudgetUse {
+    /// The budget, bytes.
+    pub limit: u64,
+    /// What the loads that run, or whose result is not bound yet, take.
+    pub in_flight: u64,
+    /// The most that was in flight at once.
+    pub peak: u64,
+    /// The largest single load since the budget was set: one past it runs alone.
+    pub largest: u64,
+    /// Loads waiting for the budget.
+    pub waiting: usize,
+}
+
+/// Register what loads of `kind` take while they run, replacing any earlier
+/// one: they are held to the budget of the loads in flight
+/// ([`set_load_budget`]). Loads of other kinds are not counted.
+pub fn register_load_cost(kind: &'static str, cost: LoadCostFn) {
+    registries()
+        .load_costs
+        .write()
+        .expect("asset load costs poisoned")
+        .insert(kind, cost);
+}
+
+/// Register how large the assets of `kind` are, replacing any earlier one: a
+/// load's score is divided by it, so of two assets equally far away the larger
+/// loads first. An asset of no known extent counts as 1 m.
+pub fn register_asset_extent(kind: &'static str, extent: ExtentFn) {
+    registries()
+        .extents
+        .write()
+        .expect("asset extents poisoned")
+        .insert(kind, extent);
+}
+
 /// Register how components of type `T` take in assets of `kind`, replacing
 /// an earlier registration for the same kind and component: `bind`
 /// runs, through `get_mut`, on every `T` whose `AssetId` fields name an
@@ -341,6 +398,8 @@ pub fn register_composer(
     #[doc(hidden)] pub loaders: RwLock<HashMap<&'static str, TieredLoadFn>>,
     #[doc(hidden)] pub bindings: RwLock<HashMap<&'static str, Vec<Binding>>>,
     #[doc(hidden)] pub sizes: RwLock<HashMap<&'static str, SizeFn>>,
+    #[doc(hidden)] pub load_costs: RwLock<HashMap<&'static str, LoadCostFn>>,
+    #[doc(hidden)] pub extents: RwLock<HashMap<&'static str, ExtentFn>>,
     #[doc(hidden)] pub composers: RwLock<HashMap<&'static str, Composer>>,
     /// The residency cache (see [`crate::residency`]).
     #[doc(hidden)] pub residency: Mutex<crate::residency::State>,
@@ -403,6 +462,16 @@ pub fn register_composer(
     /// The result of a compose step, not of the loader.
     #[doc(hidden)] pub composed: bool,
     #[doc(hidden)] pub result: Result<TierLoad, String>,
+    /// What the load holds of the budget, until its result is on the GPU.
+    #[doc(hidden)] pub lease: Option<LoadLease>,
+}
+
+/// A load whose result was applied, and what it still holds of the budget.
+#[doc(hidden)] pub struct Landing {
+    #[doc(hidden)] pub id: AssetId,
+    #[doc(hidden)] pub lease: LoadLease,
+    /// The first pump that found it bound: a frame later it is uploaded.
+    #[doc(hidden)] pub bound_at: Option<u64>,
 }
 
 /// How an entity ranks for loading: lower loads sooner (a camera distance,
@@ -477,6 +546,8 @@ impl AssetBudget {
     #[doc(hidden)] pub budget: usize,
     /// Finished loads received but not applied yet (over budget).
     #[doc(hidden)] pub arrived: Vec<Completion>,
+    /// Applied loads that still count against the budget of loads in flight.
+    #[doc(hidden)] pub landing: Vec<Landing>,
     /// Applied assets whose dependents are not bound yet.
     #[doc(hidden)] pub bind_queue: Vec<AssetId>,
     /// For each asset another needs, the assets that need it.
@@ -687,6 +758,15 @@ pulsar_boundary::boundary! {
         /// is a cook: all-core CPU work that would otherwise preempt them and show up
         /// as frame-time spikes while a level streams in). Loads beyond it queue.
         pub fn asset_load_workers() -> usize;
+        /// The most bytes the loads in flight may take together, over all worlds;
+        /// `None` (the start): a sixteenth of the machine's memory, from 256 MiB
+        /// to 4 GiB. Counts the kinds that registered [`register_load_cost`], from
+        /// the start of a load until what it made is bound and uploaded. The rest
+        /// wait in the order they were started; a load larger than the budget runs
+        /// alone.
+        pub fn set_load_budget(bytes: Option<u64>);
+        /// What the loads in flight take of it now.
+        pub fn load_budget_use() -> LoadBudgetUse;
         /// Queue `job` on the loader threads, starting them on first use.
         #[doc(hidden)]
         pub fn run_load(job: LoadJob);

@@ -136,6 +136,39 @@ pub fn free_space(_: &std::path::Path) -> Option<u64> {
     None
 }
 
+/// The memory this machine has, in bytes; `None` where that is not known.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn machine_memory() -> Option<u64> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut u64) -> i32;
+    }
+    // MEMORYSTATUSEX: two 32-bit fields (its size, 64, and the load), then seven
+    // 64-bit ones, the first of them the memory there is.
+    let mut status = [0u64; 8];
+    status[0] = u64::from(64u32.to_le());
+    // SAFETY: `status` has the structure's size and alignment and is writable.
+    let known = unsafe { GlobalMemoryStatusEx(status.as_mut_ptr()) };
+    (known != 0).then_some(status[1])
+}
+
+#[doc(hidden)]
+#[cfg(unix)]
+pub fn machine_memory() -> Option<u64> {
+    // SAFETY: `sysconf` only reads its argument.
+    let (pages, size) =
+        unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let (pages, size) = (u64::try_from(pages).ok()?, u64::try_from(size).ok()?);
+    pages.checked_mul(size).filter(|bytes| *bytes > 0)
+}
+
+#[doc(hidden)]
+#[cfg(not(any(windows, unix)))]
+pub fn machine_memory() -> Option<u64> {
+    None
+}
+
 /// Whether `file` is on a disk of this machine.
 #[cfg(windows)]
 fn holds_still(file: &std::fs::File) -> bool {
