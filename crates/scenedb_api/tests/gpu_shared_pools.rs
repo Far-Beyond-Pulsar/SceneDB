@@ -467,3 +467,27 @@ fn a_grown_pool_leaves_one_buffer_when_its_holders_are_told() {
         .count();
     assert_eq!(live, 1);
 }
+
+/// A pool told what is coming makes room for it in one growth, and grows by its
+/// steps again once that is written.
+#[test]
+fn a_pool_grows_once_to_what_was_announced() {
+    let gpu = test_device();
+    let store = new_store(&gpu);
+    let key = BufferKey::of("shared90_expected");
+    let pool = store.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &gpu.0);
+    let epoch = || store.resolve_buffer_handle(key).unwrap().epoch;
+    let before = epoch();
+    pool.underlying().expect(100 * 1000);
+    assert_eq!(epoch(), before, "nothing is allocated for an announcement");
+    let data: Vec<Vec<u32>> = (0..100u32).map(|at| vec![at; 1000]).collect();
+    let mut leases = Vec::new();
+    for (at, data) in data.iter().enumerate() {
+        leases.push(pool.acquire_shared(&gpu.1, HandleId(1 + at as u128), data).unwrap());
+    }
+    assert_eq!(epoch(), before + 1, "one growth for the hundred");
+    assert_eq!(pool.underlying().capacity(), 100 * 1000);
+    pool.underlying().expect(0);
+    leases.push(pool.acquire_shared(&gpu.1, HandleId(500), &[1; 8]).unwrap());
+    assert!(pool.underlying().capacity() > 100 * 1000 + 8);
+}

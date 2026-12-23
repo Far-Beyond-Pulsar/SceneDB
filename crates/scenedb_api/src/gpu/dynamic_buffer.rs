@@ -191,6 +191,20 @@ impl<T: Pod> DynamicGpuBuffer<T> {
         queue: &wgpu::Queue,
         min_capacity: u32,
     ) -> Result<bool, CapacityError> {
+        self.ensure_capacity_expecting(device, queue, min_capacity, 0)
+    }
+
+    /// [`Self::ensure_capacity`] for a caller that knows what comes next: a
+    /// growth goes straight to `expected` rows when that is more than
+    /// `min_capacity` (within the ceiling), rather than there in steps that
+    /// each copy the buffer.
+    #[doc(hidden)] pub fn ensure_capacity_expecting(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        min_capacity: u32,
+        expected: u32,
+    ) -> Result<bool, CapacityError> {
         if min_capacity <= self.capacity {
             return Ok(false);
         }
@@ -207,8 +221,14 @@ impl<T: Pod> DynamicGpuBuffer<T> {
         if min_capacity > effective_max {
             return Err(CapacityError { requested: min_capacity, max: effective_max });
         }
-        let new_capacity =
-            grown_capacity::<T>(self.capacity, min_capacity).min(effective_max);
+        let grown = if expected > min_capacity {
+            u64::from(expected)
+                .next_multiple_of(elem_align::<T>())
+                .min(u64::from(u32::MAX)) as u32
+        } else {
+            grown_capacity::<T>(self.capacity, min_capacity)
+        };
+        let new_capacity = grown.min(effective_max);
 
         let new_buf = Self::alloc(device, &self.label, new_capacity, self.usage);
         // Copy the live prefix (the old buffer's full capacity — every row
