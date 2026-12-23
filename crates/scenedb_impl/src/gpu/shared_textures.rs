@@ -620,6 +620,7 @@ pub fn trim(
         format: old.format(),
         usage: old.usage() | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     let new = {
         let _vram_owner = super::vram::owner();

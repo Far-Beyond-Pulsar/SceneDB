@@ -578,6 +578,7 @@ impl TilePool {
             format: config.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let table = Self::make_table(&device, INITIAL_TABLE_ROWS);
         let words = (INITIAL_TABLE_ROWS * TABLE_WIDTH) as usize;
@@ -614,6 +615,7 @@ impl TilePool {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 

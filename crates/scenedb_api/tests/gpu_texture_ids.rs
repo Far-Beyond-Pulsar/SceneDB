@@ -66,6 +66,7 @@ fn texture(gpu: &Gpu) -> wgpu::Texture {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -281,6 +282,7 @@ fn a_staged_revive_holds_its_slot_and_binds_when_whole() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     let mut store = TextureStore::new(3);
     let a = store.register_shared(texture(&gpu), 0).unwrap();
