@@ -89,7 +89,8 @@ const DOUBLE_UNTIL_BYTES: u64 = 64 << 20;
 /// reallocation.
 ///
 /// The buffer's `wgpu::Buffer` **identity changes** on reallocation — any
-/// bind group built against `buffer()` before a growth becomes stale.
+/// bind group built against `buffer()` before a growth becomes stale. Who
+/// keeps bind groups is told ([`super::on_buffer_replaced`]).
 /// [`Self::epoch`] exists specifically so callers holding such bind groups
 /// can detect this cheaply (compare against a cached value each frame)
 /// instead of re-querying `buffer()` and comparing pointers, or rebuilding
@@ -223,7 +224,7 @@ impl<T: Pod> DynamicGpuBuffer<T> {
             queue.submit([encoder.finish()]);
         }
 
-        self.buf = new_buf;
+        super::replaced_buffers::replaced(std::mem::replace(&mut self.buf, new_buf));
         self.capacity = new_capacity;
         self.epoch += 1;
         Ok(true)
@@ -284,7 +285,7 @@ impl<T: Pod> DynamicGpuBuffer<T> {
             encoder.copy_buffer_to_buffer(&self.buf, 0, &new_buf, 0, copy_bytes);
             queue.submit([encoder.finish()]);
         }
-        self.buf = new_buf;
+        super::replaced_buffers::replaced(std::mem::replace(&mut self.buf, new_buf));
         self.capacity = target;
         self.epoch += 1;
         true

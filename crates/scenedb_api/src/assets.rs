@@ -350,6 +350,10 @@ pub fn register_composer(
     /// [`crate::gpu::shared_pool`]).
     #[cfg(feature = "gpu")]
     #[doc(hidden)] pub shared_pools: Mutex<crate::gpu::shared_pool::Table>,
+    /// Who is told of a buffer that growth replaced (see
+    /// [`crate::gpu::on_buffer_replaced`]).
+    #[cfg(feature = "gpu")]
+    #[doc(hidden)] pub replaced_buffer_hooks: Mutex<Vec<crate::gpu::ReplacedHook>>,
     /// GPU textures made from assets (see [`crate::gpu::shared_textures`]).
     #[cfg(feature = "gpu")]
     #[doc(hidden)] pub textures: Mutex<crate::gpu::shared_textures::Table>,

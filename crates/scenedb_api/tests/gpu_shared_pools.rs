@@ -407,3 +407,63 @@ fn a_shared_pool_is_counted_once_and_goes_with_its_last_store() {
     drop((held_b, b, store_b));
     assert_eq!(pools(), 0, "freed with the last store");
 }
+
+/// A bind group kept by something that draws nothing for a while.
+static KEPT: std::sync::Mutex<Option<(wgpu::Buffer, wgpu::BindGroup)>> =
+    std::sync::Mutex::new(None);
+
+/// Growth tells who keeps bind groups, and the old buffers go: none of them is
+/// left once the holder let go, though it never drew again.
+#[test]
+fn a_grown_pool_leaves_one_buffer_when_its_holders_are_told() {
+    let gpu = test_device();
+    let store = new_store(&gpu);
+    let key = BufferKey::of("shared90_replaced");
+    let pool = store.register_shared_interned_var_len_gpu_pool::<u32>(key, 1 << 16, &gpu.0);
+    pulsar_scenedb::gpu::on_buffer_replaced(|old| {
+        let mut kept = KEPT.lock().unwrap();
+        if kept.as_ref().is_some_and(|(buffer, _)| buffer == old) {
+            *kept = None;
+        }
+    });
+    let layout = gpu.0.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let mut leases = Vec::new();
+    let first = store.resolve_buffer_handle(key).unwrap().epoch;
+    for step in 0..4u128 {
+        let buffer = store.resolve_buffer_handle(key).unwrap().buffer;
+        let group = gpu.0.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        *KEPT.lock().unwrap() = Some((buffer, group));
+        let data = vec![step as u32; 1 << (16 + step)];
+        leases.push(pool.acquire_shared(&gpu.1, HandleId(1 + step), &data).unwrap());
+    }
+    assert!(store.resolve_buffer_handle(key).unwrap().epoch >= first + 3, "it grew");
+    gpu.0.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let Some(report) = gpu.0.generate_allocator_report() else {
+        return;
+    };
+    let live = report
+        .allocations
+        .iter()
+        .filter(|allocation| allocation.name.contains("shared90_replaced"))
+        .count();
+    assert_eq!(live, 1);
+}
