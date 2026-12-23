@@ -502,6 +502,9 @@ pub fn write_interned_var_len_field_with_id_at_row<
         return;
     };
     let handle = pool.upsert_row(queue, row, content_id, data);
+    // Growth moves the payload: publish the new buffer, as the named-sibling
+    // path does.
+    store.sync_var_len_pool(pool_key, pool.underlying());
 
     // SAFETY: `VarLenHandle` is `Pod`, exactly `size_of::<VarLenHandle>()`
     // bytes -- same argument as `write_interned_var_len_field_at_row`'s

@@ -331,7 +331,11 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
             }
             return Ok(entry.range);
         }
-        let range = self.pool.write_var_row(queue, VarLenHandle::default(), data)?;
+        let fingerprint = fingerprint(data);
+        let range = match &self.pool.shared {
+            None => self.pool.write_var_row(queue, VarLenHandle::default(), data)?,
+            Some(shared) => self.pool.acquire_interned(shared, queue, id, fingerprint, data)?,
+        };
         let last_use = self
             .engine
             .read()
@@ -343,7 +347,7 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
             InternEntry {
                 range,
                 refcount: 1,
-                fingerprint: fingerprint(data),
+                fingerprint,
                 source: source_of(data),
                 residency: StaticResidency { tier: super::tier::Tier::Ram, last_use },
             },
@@ -405,8 +409,13 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
         entry.refcount = entry.refcount.saturating_sub(1);
         if entry.refcount == 0 {
             let range = entry.range;
+            let fingerprint = entry.fingerprint;
             state.entries.remove(&id);
-            pool.free_handle(range);
+            if pool.shared.is_some() {
+                pool.release_interned(id, fingerprint, range.count);
+            } else {
+                pool.free_handle(range);
+            }
         }
     }
 
@@ -431,6 +440,20 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
             .iter()
             .map(|(&id, e)| (id, e.refcount, e.range.count as u64 * elem_size))
             .collect()
+    }
+}
+
+/// A dropped view of a device-shared pool gives up its reference on every
+/// content it held; its private ranges go with the pool view under it.
+impl<T: Pod> Drop for InternedVarLenPool<T> {
+    fn drop(&mut self) {
+        if self.pool.shared.is_none() {
+            return;
+        }
+        let state = self.state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, entry) in state.entries.drain() {
+            self.pool.release_interned(id, entry.fingerprint, entry.range.count);
+        }
     }
 }
 

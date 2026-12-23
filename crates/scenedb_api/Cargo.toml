@@ -272,6 +272,10 @@ name = "shared_gpu_mirror"
 required-features = ["gpu"]
 
 [[test]]
+name = "gpu_shared_pools"
+required-features = ["gpu"]
+
+[[test]]
 name = "gpu_texture_ids"
 required-features = ["gpu"]
 

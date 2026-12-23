@@ -346,6 +346,10 @@ pub fn register_composer(
     #[doc(hidden)] pub residency: Mutex<crate::residency::State>,
     /// The derived-data cache (see [`crate::derived`]).
     #[doc(hidden)] pub derived: Mutex<crate::derived::State>,
+    /// Var-len pools every store on one device shares (see
+    /// [`crate::gpu::shared_pool`]).
+    #[cfg(feature = "gpu")]
+    #[doc(hidden)] pub shared_pools: Mutex<crate::gpu::shared_pool::Table>,
     /// GPU textures made from assets (see [`crate::gpu::shared_textures`]).
     #[cfg(feature = "gpu")]
     #[doc(hidden)] pub textures: Mutex<crate::gpu::shared_textures::Table>,
