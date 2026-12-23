@@ -95,6 +95,14 @@ fn vertex_key() -> BufferKey {
     BufferKey::of("shared90_vertices")
 }
 
+/// How many live pools have `key` in their label.
+fn pools_named(key: &str) -> usize {
+    pulsar_scenedb::gpu::vram_use()
+        .into_iter()
+        .filter(|pool| pool.label.contains(key))
+        .count()
+}
+
 /// The elements `range` names, read through the store's keyed registry the way
 /// a renderer binds them.
 fn read(gpu: &Gpu, store: &SceneGpuStore, key: BufferKey, range: VarLenHandle) -> Vec<u32> {
@@ -305,16 +313,12 @@ fn a_new_device_gets_its_own_pool() {
     place(&mut world_old, 1, &[10, 11, 12]);
     let b = place(&mut world_new, 1, &[10, 11, 12]);
 
-    assert_ne!(
-        store_old
-            .resolve_buffer_handle(vertex_key())
-            .unwrap()
-            .buffer,
-        store_new
-            .resolve_buffer_handle(vertex_key())
-            .unwrap()
-            .buffer
-    );
+    // Counted, not compared: wgpu 30 gives the buffers of two instances equal
+    // ids, as it does their devices.
+    let key = BufferKey::of("shared90_two_devices");
+    let _a = store_old.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &old.0);
+    let _b = store_new.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &new.0);
+    assert_eq!(pools_named("shared90_two_devices"), 2);
     assert_eq!(
         read(&new, &store_new, vertex_key(), range(&store_new, b)),
         vec![10, 11, 12]
@@ -328,15 +332,23 @@ fn a_new_device_gets_its_own_pool() {
 }
 
 #[test]
+fn every_handle_on_a_device_finds_its_pool() {
+    // The editor wraps the window's device again for each viewport.
+    let (device, queue) = test_device();
+    let again = (Arc::new((*device).clone()), Arc::clone(&queue));
+    let store_a = new_store(&(Arc::clone(&device), queue));
+    let store_b = new_store(&again);
+    let key = BufferKey::of("shared90_two_handles");
+    let _a = store_a.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &device);
+    let _b = store_b.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &again.0);
+    assert_eq!(pools_named("shared90_two_handles"), 1);
+}
+
+#[test]
 fn a_shared_pool_is_counted_once_and_goes_with_its_last_store() {
     let gpu = test_device();
     let key = BufferKey::of("shared90_counted");
-    let pools = || {
-        pulsar_scenedb::gpu::vram_use()
-            .into_iter()
-            .filter(|pool| pool.label.contains("shared90_counted"))
-            .count()
-    };
+    let pools = || pools_named("shared90_counted");
     let store_a = new_store(&gpu);
     let store_b = new_store(&gpu);
     let a = store_a.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &gpu.0);

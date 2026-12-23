@@ -82,7 +82,7 @@ pub(crate) fn adopt_or_create<T: Pod + Send + Sync + 'static>(
         .iter()
         .filter_map(Weak::upgrade)
         .filter_map(|pool| pool.downcast::<SharedPool<T>>().ok())
-        .find(|pool| *pool.device == *device);
+        .find(|pool| same_device(&pool.device, device));
     if let Some(pool) = existing {
         return pool;
     }
@@ -90,4 +90,47 @@ pub(crate) fn adopt_or_create<T: Pod + Send + Sync + 'static>(
     let any: Arc<dyn Any + Send + Sync> = pool.clone();
     pools.push(Arc::downgrade(&any));
     pool
+}
+
+/// Whether `a` and `b` are handles on one device.
+///
+/// wgpu 30's `==` compares ids that are unique only inside one
+/// `wgpu::Instance`. A host that lost its GPU can start over with a new
+/// instance, whose first device has the id the lost one had. The backend's
+/// device object tells them apart: its address is its own while a handle on
+/// it lives, and every clone of a handle leads to the same one.
+///
+/// wgpu 31's `==` compares addresses itself: this function goes with the move
+/// to it.
+fn same_device(a: &wgpu::Device, b: &wgpu::Device) -> bool {
+    a == b && backend_device(a) == backend_device(b)
+}
+
+/// The address of the backend's device behind `device`. The backends are the
+/// ones this crate's manifest asks wgpu for.
+#[cfg(not(target_arch = "wasm32"))]
+fn backend_device(device: &wgpu::Device) -> Option<usize> {
+    use wgpu::hal::api;
+
+    fn address<A: wgpu::hal::Api>(device: &wgpu::Device) -> Option<usize> {
+        // SAFETY: only the address is read. Nothing is called on the
+        // backend's device, and nothing destroys it.
+        let raw = unsafe { device.as_hal::<A>() }?;
+        Some(std::ptr::from_ref::<A::Device>(&raw) as usize)
+    }
+
+    let found = address::<api::Vulkan>(device);
+    #[cfg(windows)]
+    let found = found.or_else(|| address::<api::Dx12>(device));
+    #[cfg(target_vendor = "apple")]
+    let found = found.or_else(|| address::<api::Metal>(device));
+    #[cfg(not(target_vendor = "apple"))]
+    let found = found.or_else(|| address::<api::Gles>(device));
+    found
+}
+
+/// The browser's devices have ids that are unique in the process.
+#[cfg(target_arch = "wasm32")]
+fn backend_device(_: &wgpu::Device) -> Option<usize> {
+    None
 }
