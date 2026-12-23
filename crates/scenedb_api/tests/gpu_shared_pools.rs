@@ -313,8 +313,7 @@ fn a_new_device_gets_its_own_pool() {
     place(&mut world_old, 1, &[10, 11, 12]);
     let b = place(&mut world_new, 1, &[10, 11, 12]);
 
-    // Counted, not compared: wgpu 30 gives the buffers of two instances equal
-    // ids, as it does their devices.
+    // Each device's store has a pool of its own under the one name.
     let key = BufferKey::of("shared90_two_devices");
     let _a = store_old.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &old.0);
     let _b = store_new.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &new.0);
