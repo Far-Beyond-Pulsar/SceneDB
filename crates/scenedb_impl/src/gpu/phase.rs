@@ -60,58 +60,6 @@ use std::sync::atomic::{fence, Ordering};
 
 use super::{CellId, CellSlot, SceneGpuStore, SyncStats};
 
-
-
-pub(crate) trait FrameDriverGpuPhaseImpl: Sized {
-    #[allow(dead_code, clippy::all)]
-    fn imp_new() -> Self;
-    #[allow(dead_code, clippy::all)]
-    fn imp_begin(&mut self) -> SimulateA;
-}
-
-impl FrameDriverGpuPhaseImpl for FrameDriver {
-     fn imp_new() -> Self {
-        Self(())
-    }
-
-    /// Open a new frame: gameplay mutation is now permitted.
-     fn imp_begin(&mut self) -> SimulateA {
-        SimulateA(())
-    }
-
-}
-
-pub(crate) const API_GPU_PHASE_FRAMEDRIVER: pulsar_scenedb::gpu::phase::FrameDriverGpuPhaseFns = pulsar_scenedb::gpu::phase::FrameDriverGpuPhaseFns {
-    new: <FrameDriver as FrameDriverGpuPhaseImpl>::imp_new,
-    begin: <FrameDriver as FrameDriverGpuPhaseImpl>::imp_begin,
-};
-
-
-
-
-
-
-pub(crate) trait SimulateAGpuPhaseImpl: Sized {
-    #[allow(dead_code, clippy::all)]
-    fn imp_end(self) -> SimulateB;
-}
-
-impl SimulateAGpuPhaseImpl for SimulateA {
-    /// Gameplay simulation is done for this frame; hand off to physics
-    /// writeback.
-     fn imp_end(self) -> SimulateB {
-        SimulateB(())
-    }
-
-}
-
-pub(crate) const API_GPU_PHASE_SIMULATEA: pulsar_scenedb::gpu::phase::SimulateAGpuPhaseFns = pulsar_scenedb::gpu::phase::SimulateAGpuPhaseFns {
-    end: <SimulateA as SimulateAGpuPhaseImpl>::imp_end,
-};
-
-
-
-
 pub(crate) trait SimulateBGpuPhaseImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_end(self) -> HarvestPhase;
@@ -145,9 +93,6 @@ pub(crate) const API_GPU_PHASE_SIMULATEB: pulsar_scenedb::gpu::phase::SimulateBG
     end: <SimulateB as SimulateBGpuPhaseImpl>::imp_end,
 };
 
-
-
-
 pub(crate) trait HarvestPhaseGpuPhaseImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_end(self) -> BoundaryPhase;
@@ -171,9 +116,6 @@ impl HarvestPhaseGpuPhaseImpl for HarvestPhase {
 pub(crate) const API_GPU_PHASE_HARVESTPHASE: pulsar_scenedb::gpu::phase::HarvestPhaseGpuPhaseFns = pulsar_scenedb::gpu::phase::HarvestPhaseGpuPhaseFns {
     end: <HarvestPhase as HarvestPhaseGpuPhaseImpl>::imp_end,
 };
-
-
-
 
 pub(crate) trait BoundaryPhaseGpuPhaseImpl: Sized {
     #[allow(dead_code, clippy::all)]
@@ -214,9 +156,6 @@ pub(crate) const API_GPU_PHASE_BOUNDARYPHASE: pulsar_scenedb::gpu::phase::Bounda
     retire: <BoundaryPhase as BoundaryPhaseGpuPhaseImpl>::imp_retire,
 };
 
-
-
-
 pub(crate) trait RetiredPhaseGpuPhaseImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_compact(self, store: &mut SceneGpuStore, cells: &mut [CellSlot<'_>]) -> CompactedPhase;
@@ -234,9 +173,6 @@ pub(crate) const API_GPU_PHASE_RETIREDPHASE: pulsar_scenedb::gpu::phase::Retired
     compact: <RetiredPhase as RetiredPhaseGpuPhaseImpl>::imp_compact,
 };
 
-
-
-
 pub(crate) trait CompactedPhaseGpuPhaseImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_sync(self, store: &mut SceneGpuStore, cells: &mut [CellSlot<'_>]) -> SyncStats;
@@ -252,29 +188,3 @@ impl CompactedPhaseGpuPhaseImpl for CompactedPhase {
 pub(crate) const API_GPU_PHASE_COMPACTEDPHASE: pulsar_scenedb::gpu::phase::CompactedPhaseGpuPhaseFns = pulsar_scenedb::gpu::phase::CompactedPhaseGpuPhaseFns {
     sync: <CompactedPhase as CompactedPhaseGpuPhaseImpl>::imp_sync,
 };
-
-
-
-
-
-
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn simulate_witness_run_tracked_drains_at_boundary() {
-        let mut driver = FrameDriver::new();
-        let sim_a = driver.begin();
-        let mut world = crate::World::new();
-        let mut tracker = crate::replication::ChangeTracker::new();
-
-        let delta = sim_a.run_tracked(&mut world, &mut tracker, |w, t| {
-            w.spawn_tracked(t);
-        });
-        assert_eq!(delta.spawned.len(), 1);
-        assert_eq!(delta.frame, 0);
-    }
-}

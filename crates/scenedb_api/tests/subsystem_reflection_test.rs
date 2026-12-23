@@ -12,7 +12,9 @@
 
 extern crate scenedb_api as pulsar_scenedb;
 
-use pulsar_scenedb::gpu::{HarvestPhase, RetiredPhase, SceneGpuStore, SimulateA, SimulateB};
+#[cfg(feature = "gpu")]
+use pulsar_scenedb::gpu::{HarvestPhase, RetiredPhase, SceneGpuStore};
+use pulsar_scenedb::phase::{SimulateA, SimulateB};
 use pulsar_scenedb::{Handle, SceneDb, Subsystem, World};
 use pulsar_scenedb_derive::{scenedb_subsystem, subsystem_method};
 use std::any::Any;
@@ -62,7 +64,9 @@ impl Subsystem for PhysicsSubsystem {
     }
 
     fn simulate_b(&mut self, _world: &mut World, _witness: &SimulateB) {}
+    #[cfg(feature = "gpu")]
     fn harvest(&mut self, _store: &SceneGpuStore, _phase: &HarvestPhase) {}
+    #[cfg(feature = "gpu")]
     fn boundary(&mut self, _phase: &RetiredPhase) {}
 
     fn as_any(&self) -> &dyn Any {

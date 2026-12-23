@@ -16,8 +16,8 @@ mod var_len;
 ///
 /// # Attributes
 ///
-/// - `#[gpu]` — mark a field as GPU-mirrored (requires the `gpu` feature on
-///   `pulsar_scenedb`).
+/// - `#[gpu]` — mark a field as GPU-mirrored (no effect when
+///   `pulsar_scenedb` is built without its `gpu` feature).
 /// - `#[gpu(mirror = Once)]` — GPU-mirrored field uploaded once at registration.
 /// - `#[gpu(mirror = DirtyTracked)]` — GPU-mirrored field synced every frame
 ///   (default for bare `#[gpu]`).

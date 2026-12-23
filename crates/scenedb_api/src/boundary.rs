@@ -72,15 +72,15 @@ pulsar_boundary::load! {
         pub runtime_attacherror_display: crate::runtime::AttachErrorDisplayFns,
         pub runtime_unsafe: crate::runtime::RuntimeUnsafeFns,
         pub runtime_free: crate::runtime::RuntimeFreeFns,
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "reflection")]
         pub scene_db_scenedb: crate::scene_db::SceneDbSceneDbFns,
         pub schedule_schedule: crate::schedule::ScheduleScheduleFns,
         pub snapshot_livenesssnapshot: crate::snapshot::LivenessSnapshotSnapshotFns,
         pub snapshot_revocationflag: crate::snapshot::RevocationFlagSnapshotFns,
         pub spatial_spatialcell: crate::spatial::SpatialCellSpatialFns,
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "reflection")]
         pub subsystem_subsystemregistry: crate::subsystem::SubsystemRegistrySubsystemFns,
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "reflection")]
         pub subsystem_subsystemdispatcherror_display: crate::subsystem::SubsystemDispatchErrorDisplayFns,
         #[cfg(feature = "telemetry")]
         pub telemetry_querylog: crate::telemetry::QueryLogTelemetryFns,
@@ -145,10 +145,8 @@ pulsar_boundary::load! {
         pub gpu_interned_pool_internstate: crate::gpu::interned_pool::InternStateGpuInternedPoolFns,
         #[cfg(feature = "gpu")]
         pub gpu_interned_pool_free: crate::gpu::interned_pool::GpuInternedPoolFreeFns,
-        #[cfg(feature = "gpu")]
-        pub gpu_phase_framedriver: crate::gpu::phase::FrameDriverGpuPhaseFns,
-        #[cfg(feature = "gpu")]
-        pub gpu_phase_simulatea: crate::gpu::phase::SimulateAGpuPhaseFns,
+        pub phase_framedriver: crate::phase::FrameDriverPhaseFns,
+        pub phase_simulatea: crate::phase::SimulateAPhaseFns,
         #[cfg(feature = "gpu")]
         pub gpu_phase_simulateb: crate::gpu::phase::SimulateBGpuPhaseFns,
         #[cfg(feature = "gpu")]

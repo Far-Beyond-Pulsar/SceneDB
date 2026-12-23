@@ -33,7 +33,7 @@
 //! — it wouldn't stop you from calling `subsystem_mut` outside a phase.
 
 #![allow(unused_imports)]
-use crate::gpu::FrameDriver;
+use crate::phase::FrameDriver;
 use crate::World;
 use crate::subsystem::Subsystem;
 use crate::subsystem::SubsystemRegistry;

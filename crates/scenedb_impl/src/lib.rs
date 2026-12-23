@@ -54,6 +54,7 @@ pub mod handle_ledger;
 pub mod lease;
 pub mod liveness;
 pub mod page;
+pub mod phase;
 pub mod query;
 pub mod registry;
 pub mod relation;
@@ -70,10 +71,10 @@ pub mod world;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub mod subsystem;
 
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub mod scene_db;
 
 #[cfg(feature = "telemetry")]
@@ -139,9 +140,9 @@ pub use component_methods::{
     component_methods as methods_of_component, find_component_method, ComponentCallError,
     ComponentMethod, WorldMethod,
 };
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub use subsystem::{Subsystem, SubsystemRegistry};
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub use scene_db::SceneDb;
 pub use handle::Handle;
 pub use handle_ledger::{ContentAddressed, HandleId, HandleLedgerRegistration};

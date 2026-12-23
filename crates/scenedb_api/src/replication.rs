@@ -1410,7 +1410,7 @@ impl Default for Reconciler {
 }
 
 /// Non-GPU witness for the simulate phase. Always available (no `gpu`
-/// feature required) — the C0 counterpart to `gpu::phase::SimulateWitness`,
+/// feature required) — the counterpart to `phase::SimulateWitness`,
 /// for callers that drive their own frame loop without the GPU-resident
 /// scene store and its compile-time phase machine.
 ///

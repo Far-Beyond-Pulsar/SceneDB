@@ -36,7 +36,7 @@
 pub use pulsar_scenedb::scene_db::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use crate::gpu::FrameDriver;
+use crate::phase::FrameDriver;
 use crate::World;
 
 use super::subsystem::{Subsystem, SubsystemRegistry};
@@ -249,7 +249,7 @@ pub(crate) const API_SCENE_DB_SCENEDB: pulsar_scenedb::scene_db::SceneDbSceneDbF
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{SimulateA, SimulateB};
+    use crate::phase::{SimulateA, SimulateB};
     use std::any::Any;
 
     struct Ticker {
