@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pulsar_scenedb::{
-    derive_cached, derived_stats, prune_derived_cache, set_derived_cache_dir, DerivedRequest,
+    derive_cached, derived_stats, prune_derived_cache, set_derived_cache_dir,
+    set_derived_cache_limit, DerivedRequest,
 };
 
 /// The cache directory and counters are process-wide; tests take turns.
@@ -36,6 +37,7 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         set_derived_cache_dir(None);
+        set_derived_cache_limit(None);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -228,6 +230,38 @@ fn pruning_removes_the_least_recently_used_files_first() {
     assert_eq!(builds.load(Ordering::SeqCst), 5, "a pruned file is rebuilt on demand");
 }
 
+/// One level can write more than the limit in one go.
+#[test]
+fn writing_past_the_limit_prunes_the_cache_without_being_asked() {
+    let _turn = SERIAL.lock().unwrap();
+    let scratch = Scratch::new("limit");
+    let cache = scratch.0.join("cache");
+    set_derived_cache_dir(Some(cache.clone()));
+    let each = 1000 + 32;
+    set_derived_cache_limit(Some(4 * each));
+    let on_disk = || -> u64 {
+        std::fs::read_dir(cache.join("test"))
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    let builds = Arc::new(AtomicUsize::new(0));
+    let sources: Vec<PathBuf> = (0..12)
+        .map(|i| {
+            let path = scratch.0.join(format!("s{i}.bin"));
+            std::fs::write(&path, format!("source {i}")).unwrap();
+            path
+        })
+        .collect();
+    for src in &sources {
+        derive_counting(&request(src, "", 1), &builds, &[7; 1000]).unwrap();
+        assert!(on_disk() <= 5 * each, "{} bytes on disk", on_disk());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    derive_counting(&request(&sources[11], "", 1), &builds, b"unused").unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 12, "the newest is still there");
+}
+
 #[test]
 fn a_forgotten_result_is_built_again() {
     let _turn = SERIAL.lock().unwrap();
@@ -267,4 +301,35 @@ fn ranges_of_a_derived_payload_are_read_without_the_rest() {
     assert!(pulsar_scenedb::derived_ranges(&self::request(&source, "", 2), &[(0, 4)]).is_none(), "another version");
     assert!(pulsar_scenedb::derived_ranges(&self::request(&source, "other", 1), &[(0, 4)]).is_none(), "other settings");
     assert_eq!(builds.load(Ordering::SeqCst), 1, "a ranged read builds nothing");
+}
+
+#[test]
+fn a_mapped_result_is_the_built_bytes_and_is_built_once() {
+    let _turn = SERIAL.lock().unwrap();
+    let scratch = Scratch::new("mapped");
+    set_derived_cache_dir(Some(scratch.0.join("cache")));
+    let src = source(&scratch.0, b"abc");
+    let request = request(&src, "", 1);
+    let payload: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
+    let builds = AtomicUsize::new(0);
+    let derive = || {
+        pulsar_scenedb::derive_mapped(&request, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Ok(payload.clone())
+        })
+        .unwrap()
+    };
+    let built = derive();
+    let read = derive();
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(&*built, &payload[..]);
+    assert_eq!(&*read, &payload[..]);
+    assert_eq!(built.is_mapped(), cfg!(windows));
+    assert_eq!(read.is_mapped(), cfg!(windows));
+    assert_eq!(read.as_ptr() as usize % 32, 0);
+
+    // The heap reader takes the same file, and pruning may delete it under the mapping.
+    assert_eq!(derive_cached(&request, || unreachable!("cached")).unwrap(), payload);
+    prune_derived_cache(0).unwrap();
+    assert_eq!(&*read, &payload[..]);
 }

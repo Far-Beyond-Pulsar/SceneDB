@@ -110,7 +110,7 @@ use std::collections::HashMap;
 /// crate only ever compares them for equality and tests them against
 /// [`Self::ZERO`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct HandleId(pub u128);
 
 impl HandleId {

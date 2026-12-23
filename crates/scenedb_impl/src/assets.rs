@@ -74,6 +74,13 @@
 //! (a component sees [`AssetView::tier`] and [`AssetView::complete`]) and the
 //! next tier is requested, after every first-tier load, again nearest first.
 //!
+//! How many loads run says nothing of their size. A kind that registers
+//! [`register_load_cost`] is held to a budget in bytes too, one for the
+//! process ([`set_load_budget`]): a level that names hundreds of large assets
+//! takes what it keeps plus the budget, not all their files at once. A kind that
+//! registers [`register_asset_extent`] loads by size on screen, not by distance
+//! alone.
+//!
 //! Loaders and bindings are registered process-wide, once, by the crate that
 //! defines the asset kind; every world uses them.
 //!
@@ -366,6 +373,7 @@ impl AssetTableDefaultImpl for AssetTable {
             pumps: 0,
             budget: DEFAULT_ASSET_CACHE_BUDGET,
             arrived: Vec::new(),
+            landing: Vec::new(),
             bind_queue: Vec::new(),
             needed_by: HashMap::new(),
             releasing: HashMap::new(),
@@ -395,6 +403,8 @@ pub(crate) trait WorldAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_pump_assets_within(&mut self, budget: AssetBudget) -> AssetPumpReport;
     #[allow(dead_code, clippy::all)]
+    fn release_landed(&mut self);
+
     fn start_pending_loads(&mut self, report: &mut AssetPumpReport);
     #[allow(dead_code, clippy::all)]
     fn refresh_scores(&mut self, ids: &[AssetId]);
@@ -485,6 +495,8 @@ impl WorldAssetsImpl for World {
             |done: usize| done >= 1 && budget.time.is_some_and(|limit| began.elapsed() >= limit);
         let mut report = AssetPumpReport::default();
         self.assets.pumps += 1;
+        self.release_landed();
+        crate::load_gate::pass_unclaimed();
         let completions_scope =
             profiling::ProfileScope::new_static("Assets::apply_completed_loads");
 
@@ -532,6 +544,9 @@ impl WorldAssetsImpl for World {
             {
                 report.stale += 1;
                 continue;
+            }
+            if let Some(lease) = completion.lease {
+                self.assets.landing.push(Landing { id, lease, bound_at: None });
             }
             let was_upgrade = entry.upgrading;
             entry.upgrading = false;
@@ -676,8 +691,31 @@ impl WorldAssetsImpl for World {
             + self.assets.bind_queue.len()
             + self.assets.partial_binds.len()
             + self.assets.requested.len()
-            + self.assets.upgrades.len();
+            + self.assets.upgrades.len()
+            + self.assets.landing.len();
         report
+    }
+
+    /// Gives back what applied loads hold of the budget, a pump after the one
+    /// that found them bound: the frame between them uploaded what they brought.
+    fn release_landed(&mut self) {
+        if self.assets.landing.is_empty() {
+            return;
+        }
+        let waiting: HashSet<AssetId> = self
+            .assets
+            .bind_queue
+            .iter()
+            .copied()
+            .chain(self.assets.partial_binds.iter().map(|partial| partial.id))
+            .collect();
+        let pumps = self.assets.pumps;
+        self.assets.landing.retain_mut(|landing| {
+            if waiting.contains(&landing.id) {
+                return true;
+            }
+            *landing.bound_at.get_or_insert(pumps) == pumps
+        });
     }
 
     /// Start the nearest requested loads, up to the in-flight cap; finer
@@ -790,6 +828,12 @@ impl WorldAssetsImpl for World {
             }
         }
         for (kind, handles) in by_kind {
+            let extent = registries()
+                .extents
+                .read()
+                .expect("asset extents poisoned")
+                .get(kind)
+                .copied();
             let kind_bindings = bindings()
                 .read()
                 .expect("asset bindings poisoned")
@@ -803,7 +847,11 @@ impl WorldAssetsImpl for World {
                         .iter()
                         .filter_map(|&entity| priority(self, entity))
                         .fold(UNRANKED, f32::min);
-                    let slot = scored.entry(AssetId(handle.0)).or_insert(UNRANKED);
+                    let id = AssetId(handle.0);
+                    let extent = extent.and_then(|extent| extent(id)).unwrap_or(1.0);
+                    // Of one not ranked, the size says nothing.
+                    let best = if best < UNRANKED { best / extent.max(1.0e-3) } else { best };
+                    let slot = scored.entry(id).or_insert(UNRANKED);
                     *slot = slot.min(best);
                 }
             }
@@ -967,6 +1015,7 @@ impl WorldAssetsImpl for World {
             || self.imp_texture_uploads_pending()
             || !self.assets.requested.is_empty()
             || !self.assets.arrived.is_empty()
+            || !self.assets.landing.is_empty()
             || !self.assets.bind_queue.is_empty()
             || !self.assets.partial_binds.is_empty()
             || !self.assets.upgrades.is_empty()
@@ -1415,6 +1464,7 @@ impl WorldAssetsImpl for World {
                 tier,
                 composed: true,
                 result,
+                lease: None,
             });
         }));
     }
@@ -1511,16 +1561,29 @@ impl WorldAssetsImpl for World {
         }
         self.assets.outstanding += 1;
         let sender = self.assets.sender.clone();
+        let cost = registries()
+            .load_costs
+            .read()
+            .expect("asset load costs poisoned")
+            .get(kind)
+            .copied();
         run_load(Box::new(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(&source, tier)))
-                    .unwrap_or_else(|_| Err("the loader panicked".to_owned()));
-            let _ = sender.send(Completion {
-                id,
-                token,
-                tier,
-                composed: false,
-                result,
+            let bytes = cost.map_or(0, |cost| {
+                std::panic::catch_unwind(|| cost(&source, tier)).unwrap_or(0)
+            });
+            crate::load_gate::admit(bytes, move |lease| {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(&source, tier)))
+                        .unwrap_or_else(|_| Err("the loader panicked".to_owned()));
+                crate::load_gate::finished(&lease);
+                let _ = sender.send(Completion {
+                    id,
+                    token,
+                    tier,
+                    composed: false,
+                    result,
+                    lease,
+                });
             });
         }));
         LoadStart::Started
@@ -1760,5 +1823,7 @@ pub(crate) const API_ASSETS_FREE: pulsar_scenedb::assets::AssetsFreeFns = pulsar
     loaders,
     bindings,
     asset_load_workers,
+    set_load_budget: crate::load_gate::set_load_budget,
+    load_budget_use: crate::load_gate::load_budget_use,
     run_load,
 };

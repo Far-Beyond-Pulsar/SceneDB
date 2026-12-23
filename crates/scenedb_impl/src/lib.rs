@@ -35,6 +35,7 @@ mod test_table {
 pub mod archetype;
 pub mod assets;
 pub mod derived;
+mod load_gate;
 pub mod residency;
 pub mod bundle;
 pub mod cell;

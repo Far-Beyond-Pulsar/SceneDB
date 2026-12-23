@@ -48,6 +48,7 @@ use crate::gpu::dynamic_buffer::DynamicGpuBuffer;
 use crate::gpu::freelist::RangeList;
 use crate::gpu::shared_pool::SharedPool;
 use crate::gpu::shared_pool::SharedRange;
+use crate::gpu::interned_pool::source_of;
 use crate::handle_ledger::HandleId;
 use crate::gpu::tier::ByteRange;
 use crate::gpu::tier::TierAuditKey;
@@ -80,6 +81,8 @@ unsafe impl Pod for VarLenHandle {}
 #[doc(hidden)] pub struct Inner<T: Pod> {
     #[doc(hidden)] pub buf: DynamicGpuBuffer<T>,
     #[doc(hidden)] pub free: RangeList,
+    /// Elements announced and not written yet ([`VarLenGpuPool::expect`]).
+    #[doc(hidden)] pub expected: u64,
     /// Tier sidecar (#61 §1): one residency record per LIVE allocation,
     /// keyed by the allocation's pool offset — parallel to the freelist
     /// bookkeeping exactly as the issue specifies. `Off` until
@@ -189,7 +192,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         let free = RangeList::new(initial_capacity as u64);
         Self {
             device,
-            inner: Arc::new(RwLock::new(Inner { buf, free, tier: PoolTierState::Off })),
+            inner: Arc::new(RwLock::new(Inner { buf, free, expected: 0, tier: PoolTierState::Off })),
             shared: None,
             owned: Mutex::new(HashMap::new()),
         }
@@ -232,10 +235,11 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         let content = (id, fingerprint, data.len() as u32);
         if let Some(entry) = interns.get_mut(&content) {
             entry.holders += 1;
+            entry.source = source_of(data);
             return Ok(entry.range);
         }
         let range = self.write_range(queue, VarLenHandle::default(), data)?;
-        interns.insert(content, SharedRange { range, holders: 1 });
+        interns.insert(content, SharedRange { range, holders: 1, source: source_of(data) });
         Ok(range)
     }
 
@@ -396,7 +400,9 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
                 // guaranteed >= old_total + alloc_len by construction.
                 let old_total = guard.buf.capacity() as u64;
                 let min_capacity = old_total.saturating_add(alloc_len).min(u32::MAX as u64) as u32;
-                guard.buf.ensure_capacity(&self.device, queue, min_capacity)?;
+                let used = old_total.saturating_sub(guard.free.free_total());
+                let expected = used.saturating_add(guard.expected).min(u32::MAX as u64) as u32;
+                guard.buf.ensure_capacity_expecting(&self.device, queue, min_capacity, expected)?;
                 self.publish(&guard);
                 let new_total = guard.buf.capacity() as u64;
                 guard.free.extend_total(old_total, new_total);
@@ -460,6 +466,14 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         guard.buf.write_padded(queue, offset, data);
     }
 
+    /// Says that about `elements` more are about to be written (a level's
+    /// meshes, counted from their files): the next growth makes room for all of
+    /// them at once. Nothing is allocated here. The announcement stands until the
+    /// next one; `0` withdraws it.
+    pub fn expect(&self, elements: u64) {
+        self.inner.write().expect("VarLenGpuPool lock poisoned").expected = elements;
+    }
+
     pub fn epoch(&self) -> u64 {
         self.inner.read().expect("VarLenGpuPool lock poisoned").buf.epoch()
     }
@@ -515,6 +529,7 @@ impl<T: Pod> VarLenGpuPool<T> {
         let content = (id, fingerprint, count);
         let Some(entry) = interns.get_mut(&content) else { return };
         entry.holders = entry.holders.saturating_sub(1);
+        entry.source = (0, 0);
         if entry.holders > 0 {
             return;
         }

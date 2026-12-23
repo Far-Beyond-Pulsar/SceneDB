@@ -33,7 +33,7 @@ use crate::gpu::VarLenHandle;
 use crate::handle_ledger::HandleId;
 use crate::page::Pod;
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 /// One content's shared range and how many stores hold it.
@@ -41,6 +41,10 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 pub struct SharedRange {
     pub range: VarLenHandle,
     pub holders: u64,
+    /// Where the bytes last read for it lie (address, length): a store handed
+    /// the same slice under the same id needs no hash of it. Zero once a
+    /// holder let go: the slice may have been its.
+    pub source: (usize, usize),
 }
 
 /// Content id, hash of the bytes, element count.
@@ -53,7 +57,31 @@ pub struct SharedPool<T: Pod> {
     pub device: Arc<wgpu::Device>,
     pub inner: Arc<RwLock<Inner<T>>>,
     pub target: Arc<RwLock<BufferTarget>>,
-    pub interns: Mutex<HashMap<SharedContent, SharedRange>>,
+    pub interns: Mutex<BTreeMap<SharedContent, SharedRange>>,
+}
+
+impl<T: Pod> SharedPool<T> {
+    /// The hash of the slice at `source`, when a store already read it for
+    /// `id`. Hashing it again reads the whole mesh, from the disk where the
+    /// slice is mapped ([`crate::SharedSlice`]), on the thread that draws.
+    #[doc(hidden)]
+    pub fn known_fingerprint(&self, id: HandleId, source: (usize, usize)) -> Option<u64> {
+        let interns = self.interns.lock().unwrap_or_else(PoisonError::into_inner);
+        known_fingerprint(&interns, id, source)
+    }
+}
+
+/// [`SharedPool::known_fingerprint`] over the pool's table.
+#[doc(hidden)]
+pub fn known_fingerprint(
+    interns: &BTreeMap<SharedContent, SharedRange>,
+    id: HandleId,
+    source: (usize, usize),
+) -> Option<u64> {
+    interns
+        .range((id, 0, 0)..=(id, u64::MAX, u32::MAX))
+        .find(|(_, range)| range.source == source)
+        .map(|((_, fingerprint, _), _)| *fingerprint)
 }
 
 type AnyPool = Weak<dyn Any + Send + Sync>;
