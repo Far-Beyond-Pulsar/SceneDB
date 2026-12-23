@@ -268,3 +268,34 @@ fn ranges_of_a_derived_payload_are_read_without_the_rest() {
     assert!(pulsar_scenedb::derived_ranges(&self::request(&source, "other", 1), &[(0, 4)]).is_none(), "other settings");
     assert_eq!(builds.load(Ordering::SeqCst), 1, "a ranged read builds nothing");
 }
+
+#[test]
+fn a_mapped_result_is_the_built_bytes_and_is_built_once() {
+    let _turn = SERIAL.lock().unwrap();
+    let scratch = Scratch::new("mapped");
+    set_derived_cache_dir(Some(scratch.0.join("cache")));
+    let src = source(&scratch.0, b"abc");
+    let request = request(&src, "", 1);
+    let payload: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
+    let builds = AtomicUsize::new(0);
+    let derive = || {
+        pulsar_scenedb::derive_mapped(&request, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Ok(payload.clone())
+        })
+        .unwrap()
+    };
+    let built = derive();
+    let read = derive();
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(&*built, &payload[..]);
+    assert_eq!(&*read, &payload[..]);
+    assert_eq!(built.is_mapped(), cfg!(windows));
+    assert_eq!(read.is_mapped(), cfg!(windows));
+    assert_eq!(read.as_ptr() as usize % 32, 0);
+
+    // The heap reader takes the same file, and pruning may delete it under the mapping.
+    assert_eq!(derive_cached(&request, || unreachable!("cached")).unwrap(), payload);
+    prune_derived_cache(0).unwrap();
+    assert_eq!(&*read, &payload[..]);
+}

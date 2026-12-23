@@ -39,6 +39,8 @@ use crate::imps::*;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use pulsar_scenedb::{MappedFile, SharedSlice};
+
 const MAGIC: [u8; 4] = *b"PDD1";
 const HEADER_LEN: usize = 32;
 const EXTENSION: &str = "pdd";
@@ -115,27 +117,25 @@ fn file_of(dir: &Path, kind: &str, key: u128) -> PathBuf {
 }
 
 fn read_cached(path: &Path, key: u128, version: u32) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < HEADER_LEN || bytes[..4] != MAGIC {
-        return None;
-    }
-    let stored_version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let length = u64::from_le_bytes(bytes[8..16].try_into().ok()?) as usize;
-    let stored_key = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    if stored_version != version
-        || stored_key != key as u64
-        || bytes.len() != HEADER_LEN + length
-    {
-        return None;
-    }
-    Some(bytes[HEADER_LEN..].to_vec())
+    use std::io::Read;
+    let (mut file, length) = open_cached(path, key, version)?;
+    let mut payload = Vec::with_capacity(usize::try_from(length).ok()?);
+    file.read_to_end(&mut payload).ok()?;
+    (payload.len() as u64 == length).then_some(payload)
 }
 
-/// Byte ranges `(offset, length)` of the payload of the cache file at `path`, read without
-/// reading the rest: `None` when the file is not a whole cache file for `key` and `version`, or a
-/// range lies past the payload. The header is checked as [`read_cached`] checks it.
-fn read_cached_ranges(path: &Path, key: u128, version: u32, ranges: &[(u64, usize)]) -> Option<Vec<Vec<u8>>> {
-    use std::io::{Read, Seek, SeekFrom};
+/// The payload of the cache file at `path` where it lies, mapped: `None` when
+/// it is not a whole cache file for `key` and `version`, or cannot be mapped.
+fn map_cached(path: &Path, key: u128, version: u32) -> Option<SharedSlice<u8>> {
+    let (file, _) = open_cached(path, key, version)?;
+    let map = MappedFile::map(&file)?;
+    map.bytes(HEADER_LEN..map.len())
+}
+
+/// Opens the cache file at `path` at its payload, whose length it returns:
+/// `None` when it is not a whole cache file for `key` and `version`.
+fn open_cached(path: &Path, key: u128, version: u32) -> Option<(std::fs::File, u64)> {
+    use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let file_length = file.metadata().ok()?.len();
     let mut header = [0u8; HEADER_LEN];
@@ -146,9 +146,16 @@ fn read_cached_ranges(path: &Path, key: u128, version: u32, ranges: &[(u64, usiz
     let stored_version = u32::from_le_bytes(header[4..8].try_into().ok()?);
     let length = u64::from_le_bytes(header[8..16].try_into().ok()?);
     let stored_key = u64::from_le_bytes(header[16..24].try_into().ok()?);
-    if stored_version != version || stored_key != key as u64 || file_length != HEADER_LEN as u64 + length {
-        return None;
-    }
+    let whole = file_length.checked_sub(HEADER_LEN as u64) == Some(length);
+    (stored_version == version && stored_key == key as u64 && whole).then_some((file, length))
+}
+
+/// Byte ranges `(offset, length)` of the payload of the cache file at `path`, read without
+/// reading the rest: `None` when the file is not a whole cache file for `key` and `version`, or a
+/// range lies past the payload. The header is checked as [`read_cached`] checks it.
+fn read_cached_ranges(path: &Path, key: u128, version: u32, ranges: &[(u64, usize)]) -> Option<Vec<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut file, length) = open_cached(path, key, version)?;
     let mut out = Vec::with_capacity(ranges.len());
     for &(offset, count) in ranges {
         if offset.checked_add(count as u64)? > length {
@@ -171,21 +178,26 @@ fn write_cached(
 ) -> std::io::Result<()> {
     let dir = path.parent().expect("cache files have a folder");
     std::fs::create_dir_all(dir)?;
-    let mut bytes = Vec::with_capacity(HEADER_LEN + payload.len());
+    let mut bytes = Vec::with_capacity(HEADER_LEN);
     bytes.extend_from_slice(&MAGIC);
     bytes.extend_from_slice(&version.to_le_bytes());
     bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&(key as u64).to_le_bytes());
     bytes.extend_from_slice(&[0; 8]);
-    bytes.extend_from_slice(payload);
     let temp = dir.join(format!(
         ".{:032x}.{}.{}.tmp",
         key,
         std::process::id(),
         unique
     ));
-    std::fs::write(&temp, &bytes)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
+    // Header and payload as they are: no second copy of the payload.
+    let write = || {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(&bytes)?;
+        file.write_all(payload)
+    };
+    write().and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&temp);
     })
 }
@@ -254,6 +266,7 @@ pub(crate) const API_DERIVED_FREE: pulsar_scenedb::derived::DerivedFreeFns = pul
     key_of,
     file_of,
     read_cached,
+    map_cached,
     read_cached_ranges,
     write_cached,
     prune_derived_cache,

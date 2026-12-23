@@ -118,7 +118,7 @@ use crate::page::Pod;
 }
 
 /// Where `data` lives, as [`InternEntry::source`] keeps it.
-fn source_of<T: Pod>(data: &[T]) -> (usize, usize) {
+pub(crate) fn source_of<T: Pod>(data: &[T]) -> (usize, usize) {
     (data.as_ptr() as usize, data.len())
 }
 
@@ -331,7 +331,9 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
             }
             return Ok(entry.range);
         }
-        let fingerprint = fingerprint(data);
+        let source = source_of(data);
+        let known = self.pool.shared.as_ref().and_then(|shared| shared.known_fingerprint(id, source));
+        let fingerprint = known.unwrap_or_else(|| fingerprint(data));
         let range = match &self.pool.shared {
             None => self.pool.write_var_row(queue, VarLenHandle::default(), data)?,
             Some(shared) => self.pool.acquire_interned(shared, queue, id, fingerprint, data)?,
@@ -348,7 +350,7 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
                 range,
                 refcount: 1,
                 fingerprint,
-                source: source_of(data),
+                source,
                 residency: StaticResidency { tier: super::tier::Tier::Ram, last_use },
             },
         );

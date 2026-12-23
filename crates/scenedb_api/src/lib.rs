@@ -150,6 +150,7 @@ pub mod time;
 pub mod token;
 pub mod world;
 pub mod shared;
+pub mod shared_slice;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -175,7 +176,7 @@ pub use assets::{
 };
 pub use bundle::Bundle;
 pub use derived::{
-    derive_cached, derived_ranges, derived_cache_dir, forget_derived, derived_stats, prune_derived_cache, set_derived_cache_dir,
+    derive_cached, derive_mapped, derived_ranges, derived_cache_dir, forget_derived, derived_stats, prune_derived_cache, set_derived_cache_dir,
     DerivedRequest, DerivedStats, PruneReport,
 };
 pub use residency::{
@@ -260,6 +261,7 @@ pub use token::{HasTypeToken, TypeToken};
 pub use component_ref::{ComponentHandle, ComponentRef};
 pub use mut_guard::{Mut, MutDyn};
 pub use world::{InsertDynError, World};
+pub use shared_slice::{MappedFile, SharedSlice};
 pub use shared::{
     BatchTooLarge, ExclusiveGuard, SharedCell, SharedComponent, SharedGuard, SharedMiss, SharedPlain, SharedSlot,
     SharedView, SharedWorld, MAX_BATCH,

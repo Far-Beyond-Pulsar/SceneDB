@@ -48,6 +48,7 @@ use crate::gpu::dynamic_buffer::DynamicGpuBuffer;
 use crate::gpu::freelist::RangeList;
 use crate::gpu::shared_pool::SharedPool;
 use crate::gpu::shared_pool::SharedRange;
+use crate::gpu::interned_pool::source_of;
 use crate::handle_ledger::HandleId;
 use crate::gpu::tier::ByteRange;
 use crate::gpu::tier::TierAuditKey;
@@ -232,10 +233,11 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         let content = (id, fingerprint, data.len() as u32);
         if let Some(entry) = interns.get_mut(&content) {
             entry.holders += 1;
+            entry.source = source_of(data);
             return Ok(entry.range);
         }
         let range = self.write_range(queue, VarLenHandle::default(), data)?;
-        interns.insert(content, SharedRange { range, holders: 1 });
+        interns.insert(content, SharedRange { range, holders: 1, source: source_of(data) });
         Ok(range)
     }
 
@@ -515,6 +517,7 @@ impl<T: Pod> VarLenGpuPool<T> {
         let content = (id, fingerprint, count);
         let Some(entry) = interns.get_mut(&content) else { return };
         entry.holders = entry.holders.saturating_sub(1);
+        entry.source = (0, 0);
         if entry.holders > 0 {
             return;
         }

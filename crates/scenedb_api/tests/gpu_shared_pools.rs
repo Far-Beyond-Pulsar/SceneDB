@@ -256,6 +256,56 @@ fn one_id_with_different_bytes_in_two_scenes_is_two_ranges() {
     );
 }
 
+/// Every scene showing one mapped mesh hands over the same slice, which is
+/// hashed for the first of them only.
+#[test]
+fn a_slice_another_scene_read_is_known_by_id_and_address() {
+    use pulsar_scenedb::gpu::shared_pool::{known_fingerprint, SharedRange};
+
+    let mut interns = std::collections::BTreeMap::new();
+    let range = VarLenHandle::default();
+    for (id, fingerprint, source) in [(1, 7, (64, 3)), (1, 8, (128, 3)), (2, 9, (64, 3))] {
+        interns.insert(
+            (HandleId(id), fingerprint, 3),
+            SharedRange {
+                range,
+                holders: 1,
+                source,
+            },
+        );
+    }
+    let known = |id, source| known_fingerprint(&interns, HandleId(id), source);
+    assert_eq!(known(1, (64, 3)), Some(7));
+    assert_eq!(known(1, (128, 3)), Some(8));
+    assert_eq!(known(2, (64, 3)), Some(9));
+    assert_eq!(known(2, (128, 3)), None);
+    assert_eq!(known(3, (64, 3)), None);
+}
+
+/// A freed slice's address is soon another's: other bytes there are not taken
+/// for the ones hashed before.
+#[test]
+fn other_bytes_at_a_known_address_are_their_own_range() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    let a = place(&mut world_a, 1, &[10, 11, 12]);
+    let slice: Arc<Vec<u32>> = Arc::new(vec![10, 11, 12]);
+    let b = world_b.spawn();
+    world_b.insert(b, mesh(1, &slice));
+    // B lets go and comes back with other bytes, wherever they land.
+    world_b.despawn(b);
+    let b = place(&mut world_b, 1, &[20, 21, 22]);
+    assert_eq!(
+        read(&gpu, &store_b, vertex_key(), range(&store_b, b)),
+        [20, 21, 22]
+    );
+    assert_eq!(
+        read(&gpu, &store_a, vertex_key(), range(&store_a, a)),
+        [10, 11, 12]
+    );
+}
+
 #[test]
 fn growth_by_one_scene_rebinds_the_other() {
     let gpu = test_device();

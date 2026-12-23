@@ -342,6 +342,7 @@ pub enum VarLenShape {
 /// interned field reads its elements only to upload them the first time the
 /// content id appears, so rows showing the same content can hold one
 /// allocation between them (an `Arc` clone each) instead of a `Vec` copy each.
+/// `SharedSlice<T>` is that with the allocation possibly a mapped file.
 /// Everything the codegen does with the field (`len`, `&data.field` as a
 /// `&[T]`) is the slice's, so no other site distinguishes the two.
 pub(crate) fn as_vec_elem_type(ty: &Type) -> Option<Type> {
@@ -359,7 +360,7 @@ pub(crate) fn as_vec_elem_type(ty: &Type) -> Option<Type> {
         return None;
     };
     match last.ident.to_string().as_str() {
-        "Vec" => Some(arg.clone()),
+        "Vec" | "SharedSlice" => Some(arg.clone()),
         "Arc" => match arg {
             Type::Slice(slice) => Some((*slice.elem).clone()),
             _ => None,
