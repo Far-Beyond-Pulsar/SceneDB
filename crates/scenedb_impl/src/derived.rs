@@ -57,7 +57,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// Where derived files go; `None` (the default) turns the cache off and makes
 /// [`derive_cached`] always run `build`.
 pub fn set_derived_cache_dir(dir: Option<PathBuf>) {
-    state().dir = dir;
+    let mut state = state();
+    state.dir = dir;
+    state.on_disk = None;
 }
 
 pub fn derived_cache_dir() -> Option<PathBuf> {
@@ -169,6 +171,16 @@ fn read_cached_ranges(path: &Path, key: u128, version: u32, ranges: &[(u64, usiz
     Some(out)
 }
 
+/// What the cache leaves free on its disk, for the system and the person's own
+/// files.
+const KEEP_FREE: u64 = 2 << 30;
+
+/// Whether `free` bytes (`None`: unknown) hold `size` more and leave
+/// [`KEEP_FREE`].
+fn leaves_space(free: Option<u64>, size: u64) -> bool {
+    free.is_none_or(|free| free.saturating_sub(size) >= KEEP_FREE)
+}
+
 fn write_cached(
     path: &Path,
     key: u128,
@@ -178,6 +190,19 @@ fn write_cached(
 ) -> std::io::Result<()> {
     let dir = path.parent().expect("cache files have a folder");
     std::fs::create_dir_all(dir)?;
+    let size = payload.len() as u64;
+    if !leaves_space(pulsar_scenedb::shared_slice::free_space(dir), size) {
+        let mut state = state();
+        if !std::mem::replace(&mut state.told_short_of_space, true) {
+            tracing::warn!(
+                "the disk of '{}' is nearly full: derived data ({} MiB here) is made again at \
+                 every start and held in memory instead of cached",
+                dir.display(),
+                size >> 20
+            );
+        }
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
     let mut bytes = Vec::with_capacity(HEADER_LEN);
     bytes.extend_from_slice(&MAGIC);
     bytes.extend_from_slice(&version.to_le_bytes());
@@ -241,7 +266,43 @@ pub fn prune_derived_cache(max_bytes: u64) -> std::io::Result<PruneReport> {
         }
     }
     report.kept_bytes = total;
+    state().on_disk = Some(total);
     Ok(report)
+}
+
+/// `bytes` were written to the cache: prunes it past its limit.
+pub fn wrote(bytes: u64) {
+    let target = {
+        let mut state = state();
+        state.on_disk = state.on_disk.map(|total| total + bytes);
+        let Some(limit) = state.limit else {
+            return;
+        };
+        let within = state
+            .on_disk
+            .is_some_and(|total| total <= state.prune_past.max(limit));
+        if within || state.pruning {
+            return;
+        }
+        state.pruning = true;
+        limit - limit / 16
+    };
+    let pruned = prune_derived_cache(target);
+    let mut state = state();
+    state.pruning = false;
+    if let (Ok(report), Some(limit)) = (pruned, state.limit) {
+        // Files in use may not go: then look again only after another
+        // sixteenth, not at every write.
+        state.prune_past = report.kept_bytes + limit / 16;
+        if report.removed_files > 0 {
+            tracing::info!(
+                "derived-data cache pruned while in use: removed {} files ({} MiB), {} MiB kept",
+                report.removed_files,
+                report.removed_bytes >> 20,
+                report.kept_bytes >> 20
+            );
+        }
+    }
 }
 
 /// Delete the cached result for `request`, if there is one. For a caller that
@@ -270,5 +331,24 @@ pub(crate) const API_DERIVED_FREE: pulsar_scenedb::derived::DerivedFreeFns = pul
     read_cached_ranges,
     write_cached,
     prune_derived_cache,
+    wrote,
     forget_derived,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_leaves_space_on_its_disk() {
+        assert!(leaves_space(None, u64::MAX), "unknown: write as before");
+        assert!(leaves_space(Some(KEEP_FREE + 10), 10));
+        assert!(!leaves_space(Some(KEEP_FREE + 10), 11));
+        assert!(!leaves_space(Some(5), 10));
+        let here = pulsar_scenedb::shared_slice::free_space(&std::env::temp_dir());
+        assert!(here.is_none_or(|free| free > 0));
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            assert!(here.is_some(), "known on a desktop");
+        }
+    }
+}

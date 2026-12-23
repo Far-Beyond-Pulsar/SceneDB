@@ -51,6 +51,17 @@ use crate::shared_slice::SharedSlice;
     #[doc(hidden)] pub errors: u64,
     /// Makes temporary file names unique within the process.
     #[doc(hidden)] pub temp: u64,
+    /// The most the files may take ([`set_derived_cache_limit`]).
+    #[doc(hidden)] pub limit: Option<u64>,
+    /// What the files took when last counted and what was written since;
+    /// `None` until they are counted.
+    #[doc(hidden)] pub on_disk: Option<u64>,
+    /// Prune when `on_disk` passes this.
+    #[doc(hidden)] pub prune_past: u64,
+    /// A thread is pruning.
+    #[doc(hidden)] pub pruning: bool,
+    /// The disk ran short once, and it was said.
+    #[doc(hidden)] pub told_short_of_space: bool,
 }
 
 /// Counters since the process started, for diagnostics.
@@ -65,6 +76,16 @@ pub struct DerivedStats {
     /// Cache files that could not be read or written (the request still
     /// succeeded by building).
     pub errors: u64,
+}
+
+/// Keeps the cache within `bytes` while it is written to: the write that takes
+/// it past them deletes the least recently used files, on the thread that
+/// wrote, down to a sixteenth below. `None` (the default) prunes only in
+/// [`prune_derived_cache`].
+pub fn set_derived_cache_limit(bytes: Option<u64>) {
+    let mut state = state();
+    state.limit = bytes;
+    state.on_disk = None;
 }
 
 /// What to derive: the kind, the source, and everything else the result
@@ -158,6 +179,9 @@ fn derive_with<P: std::ops::Deref<Target = [u8]>>(
             Err(_) => state.errors += 1,
         }
     }
+    if written.is_ok() {
+        wrote(payload.len() as u64);
+    }
     Ok(keep(payload, written.is_ok().then_some((path.as_path(), key))))
 }
 
@@ -217,6 +241,9 @@ pulsar_boundary::boundary! {
         /// `max_bytes`. Recency is the file's modification time, which [`derive_cached`]
         /// refreshes on every hit.
         pub fn prune_derived_cache(max_bytes: u64) -> std::io::Result<PruneReport>;
+        /// `bytes` were written to the cache: prunes it past its limit.
+        #[doc(hidden)]
+        pub fn wrote(bytes: u64);
         /// Delete the cached result for `request`, if there is one. For a caller that
         /// finds a payload it cannot use (a format the cache's own checks cannot
         /// judge): the next [`derive_cached`] builds a fresh one.

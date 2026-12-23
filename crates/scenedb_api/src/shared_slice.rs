@@ -87,6 +87,55 @@ impl MappedFile {
     }
 }
 
+/// The bytes this process may still write to the disk that holds the folder
+/// `dir`; `None` where that is not known.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: `name` ends in a zero, `available` is writable, and the others may
+    // be null.
+    let known = unsafe {
+        GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (known != 0).then_some(available)
+}
+
+#[doc(hidden)]
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // The fields' types differ between systems.
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: plain data, for which zeros are valid.
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` ends in a zero and `info` is writable.
+    let known = unsafe { libc::statvfs(name.as_ptr(), &mut info) } == 0;
+    known.then(|| (info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
+}
+
+#[doc(hidden)]
+#[cfg(not(any(windows, unix)))]
+pub fn free_space(_: &std::path::Path) -> Option<u64> {
+    None
+}
+
 /// Whether `file` is on a disk of this machine.
 #[cfg(windows)]
 fn holds_still(file: &std::fs::File) -> bool {

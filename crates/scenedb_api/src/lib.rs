@@ -176,7 +176,7 @@ pub use assets::{
 };
 pub use bundle::Bundle;
 pub use derived::{
-    derive_cached, derive_mapped, derived_ranges, derived_cache_dir, forget_derived, derived_stats, prune_derived_cache, set_derived_cache_dir,
+    derive_cached, derive_mapped, derived_ranges, derived_cache_dir, set_derived_cache_limit, forget_derived, derived_stats, prune_derived_cache, set_derived_cache_dir,
     DerivedRequest, DerivedStats, PruneReport,
 };
 pub use residency::{
