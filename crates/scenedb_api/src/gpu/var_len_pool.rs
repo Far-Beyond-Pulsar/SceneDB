@@ -46,6 +46,9 @@ use crate::gpu::dynamic_buffer::elem_align;
 use crate::gpu::dynamic_buffer::CapacityError;
 use crate::gpu::dynamic_buffer::DynamicGpuBuffer;
 use crate::gpu::freelist::RangeList;
+use crate::gpu::shared_pool::SharedPool;
+use crate::gpu::shared_pool::SharedRange;
+use crate::handle_ledger::HandleId;
 use crate::gpu::tier::ByteRange;
 use crate::gpu::tier::TierAuditKey;
 use crate::gpu::tier::TierAuditRecord;
@@ -57,6 +60,8 @@ use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::RwLock;
 
 /// A `Pod`, per-entity-row handle into a [`VarLenGpuPool`] — what actually
@@ -136,12 +141,20 @@ unsafe impl Pod for VarLenHandle {}
 /// identical here).
 pub struct VarLenGpuPool<T: Pod> {
     #[doc(hidden)] pub device: Arc<wgpu::Device>,
-    #[doc(hidden)] pub inner: RwLock<Inner<T>>,
+    #[doc(hidden)] pub inner: Arc<RwLock<Inner<T>>>,
+    /// `Some` when this is one store's view of a device-shared pool
+    /// ([`super::shared_pool`]); `inner` is then every such view's.
+    #[doc(hidden)] pub shared: Option<Arc<SharedPool<T>>>,
+    /// A view's own allocations (offset to element count), returned when it
+    /// drops. Empty for an unshared pool, whose buffer goes with it.
+    #[doc(hidden)] pub owned: Mutex<HashMap<u32, u32>>,
 }
 
-impl<T: Pod + Send + Sync + 'static> super::vram::VramUser for VarLenGpuPool<T> {
+// On the buffer's owner, not on a pool: a device-shared pool is reported once,
+// however many stores view it.
+impl<T: Pod + Send + Sync + 'static> super::vram::VramUser for RwLock<Inner<T>> {
     fn vram_use(&self) -> super::vram::VramUse {
-        let guard = self.inner.read().expect("VarLenGpuPool lock poisoned");
+        let guard = self.read().expect("VarLenGpuPool lock poisoned");
         let element = std::mem::size_of::<T>() as u64;
         let capacity = u64::from(guard.buf.capacity());
         let free = guard.free.free_total().min(capacity);
@@ -174,8 +187,60 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
     ) -> Self {
         let buf = DynamicGpuBuffer::new_with_usage(&device, label, initial_capacity, usage);
         let free = RangeList::new(initial_capacity as u64);
-        Self { device, inner: RwLock::new(Inner { buf, free, tier: PoolTierState::Off }) }
+        Self {
+            device,
+            inner: Arc::new(RwLock::new(Inner { buf, free, tier: PoolTierState::Off })),
+            shared: None,
+            owned: Mutex::new(HashMap::new()),
+        }
     }
+
+    /// One store's view of a device-shared pool.
+    #[doc(hidden)] pub fn view(shared: Arc<SharedPool<T>>) -> Self {
+        Self {
+            device: Arc::clone(&shared.device),
+            inner: Arc::clone(&shared.inner),
+            shared: Some(shared),
+            owned: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `handle`, if it is this view's to free: a shared view frees only what
+    /// it allocated, never another store's range.
+    fn disown(&self, handle: VarLenHandle) -> VarLenHandle {
+        if self.shared.is_none() || handle.count == 0 {
+            return handle;
+        }
+        let mut owned = self.owned.lock().expect("VarLenGpuPool owned lock poisoned");
+        match owned.remove(&handle.offset) {
+            Some(_) => handle,
+            None => VarLenHandle::default(),
+        }
+    }
+
+    /// Takes a shared reference on `data` under `id`: the range another store
+    /// already wrote, or a new one.
+    #[doc(hidden)] pub fn acquire_interned(
+        &self,
+        shared: &SharedPool<T>,
+        queue: &wgpu::Queue,
+        id: HandleId,
+        fingerprint: u64,
+        data: &[T],
+    ) -> Result<VarLenHandle, CapacityError> {
+        let mut interns = shared.interns.lock().expect("shared var-len pool lock poisoned");
+        let content = (id, fingerprint, data.len() as u32);
+        if let Some(entry) = interns.get_mut(&content) {
+            entry.holders += 1;
+            return Ok(entry.range);
+        }
+        let range = self.write_range(queue, VarLenHandle::default(), data)?;
+        interns.insert(content, SharedRange { range, holders: 1 });
+        Ok(range)
+    }
+
+    /// Frees `prev` and writes `data` into a new range, without regard to
+    /// which view owns either.
 
     /// Attaches the tier engine to this pool (the store's plain-pool
     /// registration path calls this; interned underlays deliberately do not
@@ -284,6 +349,21 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         prev: VarLenHandle,
         data: &[T],
     ) -> Result<VarLenHandle, CapacityError> {
+        let prev = self.disown(prev);
+        let handle = self.write_range(queue, prev, data)?;
+        if self.shared.is_some() && handle.count > 0 {
+            let mut owned = self.owned.lock().expect("VarLenGpuPool owned lock poisoned");
+            owned.insert(handle.offset, handle.count);
+        }
+        Ok(handle)
+    }
+
+    fn write_range(
+        &self,
+        queue: &wgpu::Queue,
+        prev: VarLenHandle,
+        data: &[T],
+    ) -> Result<VarLenHandle, CapacityError> {
         let align = elem_align::<T>();
         let mut guard = self.inner.write().expect("VarLenGpuPool lock poisoned");
         if prev.count > 0 {
@@ -317,6 +397,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
                 let old_total = guard.buf.capacity() as u64;
                 let min_capacity = old_total.saturating_add(alloc_len).min(u32::MAX as u64) as u32;
                 guard.buf.ensure_capacity(&self.device, queue, min_capacity)?;
+                self.publish(&guard);
                 let new_total = guard.buf.capacity() as u64;
                 guard.free.extend_total(old_total, new_total);
                 guard
@@ -350,6 +431,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
     /// tier sidecar record together with its staging bytes, so a freed
     /// range never leaves orphaned residency behind (#61 test-4 contract).
     pub fn free_handle(&self, handle: VarLenHandle) {
+        let handle = self.disown(handle);
         if handle.count == 0 {
             return;
         }
@@ -412,6 +494,56 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         Self: 'static,
     {
         self
+    }
+}
+
+impl<T: Pod> VarLenGpuPool<T> {
+    /// Gives the registries of every store sharing this pool its current
+    /// buffer. Called with the pool locked, right after it grew.
+    fn publish(&self, inner: &Inner<T>) {
+        let Some(shared) = &self.shared else { return };
+        let mut target = shared.target.write().expect("shared var-len pool lock poisoned");
+        target.buffer = inner.buf.buffer().clone();
+        target.epoch = inner.buf.epoch();
+    }
+
+    /// Drops one store's reference on shared content, freeing the range with
+    /// the last. A shared pool has no tier records to drop with it.
+    #[doc(hidden)] pub fn release_interned(&self, id: HandleId, fingerprint: u64, count: u32) {
+        let Some(shared) = &self.shared else { return };
+        let mut interns = shared.interns.lock().unwrap_or_else(PoisonError::into_inner);
+        let content = (id, fingerprint, count);
+        let Some(entry) = interns.get_mut(&content) else { return };
+        entry.holders = entry.holders.saturating_sub(1);
+        if entry.holders > 0 {
+            return;
+        }
+        let range = entry.range;
+        interns.remove(&content);
+        if range.count > 0 {
+            let align = elem_align::<T>();
+            let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+            guard.free.free(range.offset as u64, padded_alloc_len(range.count, align));
+        }
+    }
+}
+
+/// A dropped view (its scene closed) returns what it allocated to the shared
+/// pool.
+impl<T: Pod> Drop for VarLenGpuPool<T> {
+    fn drop(&mut self) {
+        if self.shared.is_none() {
+            return;
+        }
+        let owned = self.owned.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if owned.is_empty() {
+            return;
+        }
+        let align = elem_align::<T>();
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        for (offset, count) in owned.drain() {
+            guard.free.free(offset as u64, padded_alloc_len(count, align));
+        }
     }
 }
 
@@ -517,6 +649,7 @@ impl<T: Pod + Send + Sync + 'static> TieredPoolHooks for VarLenGpuPool<T> {
                     .buf
                     .ensure_capacity(&self.device, queue, min_capacity)
                     .expect("tier promotion growth cannot fail (pools have no capacity ceiling)");
+                self.publish(&guard);
                 let new_total = guard.buf.capacity() as u64;
                 guard.free.extend_total(old_total, new_total);
                 guard

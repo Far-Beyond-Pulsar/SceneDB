@@ -1156,6 +1156,77 @@ impl SceneGpuStore {
                     )
                 });
         }
+        let pool = Arc::new(Self::new_var_len_pool::<T>(key, initial_capacity, device));
+        let contents = Arc::downgrade(&pool.inner);
+        crate::gpu::vram::track(contents);
+        // Variable-length pools are first-class SceneDB GPU resources. Keep
+        // them in the same keyed registry as fixed columns so renderers and
+        // inspector projections receive the payload buffer, not only the
+        // per-row VarLenHandle table.
+        let mut resource_buffer = None;
+        pool.with_buffer(&mut |buffer| resource_buffer = Some(buffer.clone()));
+        let resource_buffer = resource_buffer.expect("var-len pool buffer was not exposed");
+        self.registry
+            .register_resource(key, resource_buffer.size() as usize, resource_buffer, BufferAccess::ReadOnly)
+            .unwrap_or_else(|error| panic!("failed to register var-len GPU pool {key:?}: {error}"));
+        if tier_participation {
+            pool.set_tier_participation(Arc::clone(&self.tier_engine), key);
+            self.tier_pools
+                .write()
+                .expect("SceneGpuStore tier_pools lock poisoned")
+                .insert(key, Arc::clone(&pool) as Arc<dyn super::tier::TieredPoolHooks>);
+        }
+        pools.insert(key, Arc::clone(&pool) as Arc<dyn std::any::Any + Send + Sync>);
+        pool
+    }
+
+    /// This store's view of the device's shared pool under `key`, or the
+    /// store's own pool if one was registered under `key` first.
+    fn register_shared_var_len_view<T: Pod + Send + Sync + HasTypeToken + 'static>(
+        &self,
+        key: BufferKey,
+        initial_capacity: u32,
+        device: &Arc<wgpu::Device>,
+    ) -> Arc<crate::gpu::VarLenGpuPool<T>> {
+        let mut pools = self.var_len_pools.write().expect("SceneGpuStore var_len_pools lock poisoned");
+        if let Some(existing) = pools.get(&key) {
+            return Arc::clone(existing)
+                .downcast::<crate::gpu::VarLenGpuPool<T>>()
+                .unwrap_or_else(|_| {
+                    panic!("var-len GPU pool key {key:?} already registered with a different element type")
+                });
+        }
+        let shared = crate::gpu::shared_pool::adopt_or_create::<T>(device, key, || {
+            let pool = Self::new_var_len_pool::<T>(key, initial_capacity, device);
+            let contents = Arc::downgrade(&pool.inner);
+            crate::gpu::vram::track(contents);
+            let mut buffer = None;
+            pool.with_buffer(&mut |current| buffer = Some(current.clone()));
+            crate::gpu::shared_pool::SharedPool {
+                device: Arc::clone(device),
+                inner: Arc::clone(&pool.inner),
+                target: Arc::new(RwLock::new(crate::gpu::buffer_registry::BufferTarget {
+                    buffer: buffer.expect("var-len pool buffer was not exposed"),
+                    epoch: 0,
+                })),
+                interns: Default::default(),
+            }
+        });
+        let size = shared.target.read().expect("shared var-len pool lock poisoned").buffer.size();
+        self.registry
+            .register_shared_resource(key, size as usize, Arc::clone(&shared.target), BufferAccess::ReadOnly)
+            .unwrap_or_else(|error| panic!("failed to register var-len GPU pool {key:?}: {error}"));
+        let pool = Arc::new(crate::gpu::VarLenGpuPool::view(shared));
+        pools.insert(key, Arc::clone(&pool) as Arc<dyn std::any::Any + Send + Sync>);
+        pool
+    }
+
+    /// The buffer a var-len pool is made with.
+    fn new_var_len_pool<T: Pod + Send + Sync + HasTypeToken + 'static>(
+        key: BufferKey,
+        initial_capacity: u32,
+        device: &Arc<wgpu::Device>,
+    ) -> crate::gpu::VarLenGpuPool<T> {
         // `STORAGE` alone is enough for every var-len pool's ordinary
         // consumer (a shader reading it as a storage buffer), but adding
         // `VERTEX | INDEX` unconditionally costs nothing for those and is
@@ -1179,33 +1250,12 @@ impl SceneGpuStore {
         {
             usage |= wgpu::BufferUsages::BLAS_INPUT;
         }
-        let pool = Arc::new(crate::gpu::VarLenGpuPool::<T>::new_with_usage(
+        crate::gpu::VarLenGpuPool::<T>::new_with_usage(
             Arc::clone(device),
             &format!("scenedb-var-len-pool-{key:?}"),
             initial_capacity,
             usage,
-        ));
-        let weak_pool = Arc::downgrade(&pool);
-        crate::gpu::vram::track(weak_pool);
-        // Variable-length pools are first-class SceneDB GPU resources. Keep
-        // them in the same keyed registry as fixed columns so renderers and
-        // inspector projections receive the payload buffer, not only the
-        // per-row VarLenHandle table.
-        let mut resource_buffer = None;
-        pool.with_buffer(&mut |buffer| resource_buffer = Some(buffer.clone()));
-        let resource_buffer = resource_buffer.expect("var-len pool buffer was not exposed");
-        self.registry
-            .register_resource(key, resource_buffer.size() as usize, resource_buffer, BufferAccess::ReadOnly)
-            .unwrap_or_else(|error| panic!("failed to register var-len GPU pool {key:?}: {error}"));
-        if tier_participation {
-            pool.set_tier_participation(Arc::clone(&self.tier_engine), key);
-            self.tier_pools
-                .write()
-                .expect("SceneGpuStore tier_pools lock poisoned")
-                .insert(key, Arc::clone(&pool) as Arc<dyn super::tier::TieredPoolHooks>);
-        }
-        pools.insert(key, Arc::clone(&pool) as Arc<dyn std::any::Any + Send + Sync>);
-        pool
+        )
     }
 
     /// Refresh the registry snapshot for a variable-length payload pool after
@@ -1216,13 +1266,17 @@ impl SceneGpuStore {
         key: BufferKey,
         pool: &crate::gpu::VarLenGpuPool<T>,
     ) {
-        let mut buffer = None;
-        pool.with_buffer(&mut |current| buffer = Some(current.clone()));
-        self.registry.sync(
-            key,
-            buffer.expect("var-len pool buffer was not exposed"),
-            pool.epoch(),
-        );
+        // A shared pool publishes its own growth: a snapshot taken here could
+        // be older than one another store has grown past since.
+        if pool.shared.is_none() {
+            let mut buffer = None;
+            pool.with_buffer(&mut |current| buffer = Some(current.clone()));
+            self.registry.sync(
+                key,
+                buffer.expect("var-len pool buffer was not exposed"),
+                pool.epoch(),
+            );
+        }
         // Every caller syncs right after writing into the pool.
         self.registry.note_content_write(key);
     }
@@ -1256,6 +1310,31 @@ impl SceneGpuStore {
         initial_capacity: u32,
         device: &Arc<wgpu::Device>,
     ) -> Arc<crate::gpu::InternedVarLenPool<T>> {
+        self.register_interned_over::<T>(key, || {
+            self.register_var_len_gpu_pool_inner::<T>(key, initial_capacity, device, false)
+        })
+    }
+
+    /// [`Self::register_interned_var_len_gpu_pool`] over the device's shared
+    /// pool ([`crate::gpu::shared_pool`]): stores on one device hold one copy
+    /// of each content. For content that means the same in every scene (asset
+    /// data), never for values that name a store's own slots or rows.
+    pub fn register_shared_interned_var_len_gpu_pool<T: Pod + Send + Sync + HasTypeToken + 'static>(
+        &self,
+        key: BufferKey,
+        initial_capacity: u32,
+        device: &Arc<wgpu::Device>,
+    ) -> Arc<crate::gpu::InternedVarLenPool<T>> {
+        self.register_interned_over::<T>(key, || {
+            self.register_shared_var_len_view::<T>(key, initial_capacity, device)
+        })
+    }
+
+    fn register_interned_over<T: Pod + Send + Sync + HasTypeToken + 'static>(
+        &self,
+        key: BufferKey,
+        underlying: impl FnOnce() -> Arc<crate::gpu::VarLenGpuPool<T>>,
+    ) -> Arc<crate::gpu::InternedVarLenPool<T>> {
         let mut pools = self
             .interned_var_len_pools
             .write()
@@ -1268,8 +1347,7 @@ impl SceneGpuStore {
                 )
             });
         }
-        let underlying = self.register_var_len_gpu_pool_inner::<T>(key, initial_capacity, device, false);
-        let pool = Arc::new(crate::gpu::InternedVarLenPool::new(underlying));
+        let pool = Arc::new(crate::gpu::InternedVarLenPool::new(underlying()));
         pool.set_tier_participation(Arc::clone(&self.tier_engine), key);
         self.tier_interned
             .write()

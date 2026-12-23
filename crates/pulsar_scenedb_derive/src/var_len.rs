@@ -227,8 +227,13 @@ pub fn generate_var_len_bearing_type(
                 let pool_register = match f.var_len_shape {
                     crate::scene_store::VarLenShape::Plain => {
                         if f.content_id_field.is_some() {
+                            let register = if f.shared {
+                                quote! { register_shared_interned_var_len_gpu_pool }
+                            } else {
+                                quote! { register_interned_var_len_gpu_pool }
+                            };
                             quote! {
-                                store.register_interned_var_len_gpu_pool::<#elem_ty>(
+                                store.#register::<#elem_ty>(
                                     ::pulsar_scenedb::gpu::BufferKey::of(#key),
                                     initial_capacity,
                                     device,
