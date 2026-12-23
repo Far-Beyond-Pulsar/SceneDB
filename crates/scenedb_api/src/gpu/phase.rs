@@ -50,52 +50,17 @@
 //! `FrameDriver::begin`. `SimulateA`/`SimulateB` are the two mutation
 //! sub-phases (C3: A = gameplay, B = physics writeback — the distinction
 //! gains teeth once physics lands in M4; both are accepted anywhere a
-//! `SimulateWitness` is required today).
+//! `SimulateWitness` is required today). The simulate half needs no GPU and
+//! lives in [`crate::phase`]; this module continues it from `SimulateB::end`.
 
 #![allow(unused_imports)]
 use std::sync::atomic::fence;
 use std::sync::atomic::Ordering;
+pub use crate::phase::{FrameDriver, SimulateA, SimulateB, SimulateWitness};
 use crate::gpu::CellId;
 use crate::gpu::CellSlot;
 use crate::gpu::SceneGpuStore;
 use crate::gpu::SyncStats;
-
-/// Owns one frame's progression through the phase machine. `begin` is the
-/// only entry point into a fresh Simulate phase; everything downstream is a
-/// chain of consuming transitions on the witness values themselves.
-pub struct FrameDriver(#[doc(hidden)] pub ());
-
-pulsar_boundary::boundary! {
-    #[doc(hidden)]
-    pub struct FrameDriverGpuPhaseFns via (crate::boundary::api().gpu_phase_framedriver);
-    impl FrameDriver {
-        pub fn new() -> FrameDriver;
-        /// Open a new frame: gameplay mutation is now permitted.
-        pub fn begin(&mut self) -> SimulateA;
-    }
-}
-
-impl Default for FrameDriver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Gameplay simulate sub-phase (C3 A). Mutation-permitting.
-pub struct SimulateA(#[doc(hidden)] pub ());
-
-pulsar_boundary::boundary! {
-    #[doc(hidden)]
-    pub struct SimulateAGpuPhaseFns via (crate::boundary::api().gpu_phase_simulatea);
-    impl SimulateA {
-        /// Gameplay simulation is done for this frame; hand off to physics
-        /// writeback.
-        pub fn end(self) -> SimulateB;
-    }
-}
-
-/// Physics-writeback simulate sub-phase (C3 B). Mutation-permitting.
-pub struct SimulateB(#[doc(hidden)] pub ());
 
 pulsar_boundary::boundary! {
     #[doc(hidden)]
@@ -124,7 +89,26 @@ pulsar_boundary::boundary! {
 /// Harvest phase: read-only. Holding this witness grants no mutation
 /// capability — `write_transform`/`free_deferred` require a
 /// [`SimulateWitness`], and `HarvestPhase` deliberately does not implement
-/// it (see the compile_fail doc-test below).
+/// it.
+///
+/// Mutation requires a Simulate witness — a Harvest witness does not compile:
+/// ```compile_fail
+/// use pulsar_scenedb::gpu::*;
+/// fn f(store: &SceneGpuStore, id: CellId, cell: &mut pulsar_scenedb::CellStorage,
+///      h: pulsar_scenedb::Handle, harvest: &HarvestPhase) {
+///     store.write_transform(id, cell, h, &[0.0; 16], harvest); // not a SimulateWitness
+/// }
+/// ```
+///
+/// The positive counterpart — the same gated call COMPILES with a valid
+/// Simulate witness:
+/// ```
+/// use pulsar_scenedb::gpu::*;
+/// fn f(store: &SceneGpuStore, id: CellId, cell: &mut pulsar_scenedb::CellStorage,
+///      h: pulsar_scenedb::Handle, sim: &SimulateA) {
+///     store.write_transform(id, cell, h, &[0.0; 16], sim); // SimulateA is a SimulateWitness
+/// }
+/// ```
 pub struct HarvestPhase(#[doc(hidden)] pub ());
 
 pulsar_boundary::boundary! {
@@ -227,67 +211,4 @@ pulsar_boundary::boundary! {
     impl CompactedPhase {
         pub fn sync(self, store: &mut SceneGpuStore, cells: &mut [CellSlot<'_>]) -> SyncStats;
     }
-}
-
-/// Sealed: mutation APIs (`write_transform`, `free_deferred`) accept either
-/// simulate sub-phase (C3 A = gameplay, B = physics writeback — the
-/// distinction gains teeth when physics lands, M4) and nothing else. Sealed
-/// so downstream crates cannot manufacture a witness for a phase that was
-/// never granted mutation permission.
-///
-/// Mutation requires a Simulate witness — a Harvest witness does not compile:
-/// ```compile_fail
-/// use pulsar_scenedb::gpu::*;
-/// fn f(store: &SceneGpuStore, id: CellId, cell: &mut pulsar_scenedb::CellStorage,
-///      h: pulsar_scenedb::Handle, harvest: &HarvestPhase) {
-///     store.write_transform(id, cell, h, &[0.0; 16], harvest); // not a SimulateWitness
-/// }
-/// ```
-///
-/// The positive counterpart — the same gated call COMPILES with a valid
-/// Simulate witness:
-/// ```
-/// use pulsar_scenedb::gpu::*;
-/// fn f(store: &SceneGpuStore, id: CellId, cell: &mut pulsar_scenedb::CellStorage,
-///      h: pulsar_scenedb::Handle, sim: &SimulateA) {
-///     store.write_transform(id, cell, h, &[0.0; 16], sim); // SimulateA is a SimulateWitness
-/// }
-/// ```
-pub trait SimulateWitness: private::Sealed {
-    /// Run a simulate phase with change tracking, gated on holding this
-    /// witness. Returns the [`crate::replication::Delta`] captured at the
-    /// Simulate→Harvest boundary via
-    /// [`crate::replication::ChangeTracker::drain_with_world`].
-    ///
-    /// The GPU-phase-machine counterpart to
-    /// [`crate::replication::CpuSimulateWitness::run_tracked`] — same
-    /// contract, gated on `SimulateA`/`SimulateB` instead of being always
-    /// available. Sealed like the rest of this trait: only this crate's two
-    /// simulate sub-phases can call it, so replication draining is tied to
-    /// the same compile-time-ordered mutation window as `write_transform`/
-    /// `free_deferred`.
-    fn run_tracked<F>(
-        &self,
-        world: &mut crate::World,
-        tracker: &mut crate::replication::ChangeTracker,
-        systems: F,
-    ) -> crate::replication::Delta
-    where
-        F: FnOnce(&mut crate::World, &mut crate::replication::ChangeTracker),
-    {
-        systems(world, tracker);
-        let delta = tracker.drain_with_world(world);
-        tracker.end_frame();
-        delta
-    }
-}
-
-impl SimulateWitness for SimulateA {}
-
-impl SimulateWitness for SimulateB {}
-
-mod private {
-    pub trait Sealed {}
-    impl Sealed for super::SimulateA {}
-    impl Sealed for super::SimulateB {}
 }

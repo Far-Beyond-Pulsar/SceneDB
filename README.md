@@ -1174,6 +1174,8 @@ fn server_tick(
 
 Everything above is the storage/spatial/replication core. This section is for engine subsystems (a physics engine, an audio mixer, a renderer) that need to hook into SceneDB's frame — registering themselves once, running on the phase machine's schedule, and being callable both from hot-path Rust and by name from scripts/blueprints/editor tooling.
 
+The registry and `SceneDb` work without the `gpu` feature: a host with no renderer (a dedicated server) steps the same subsystems through `SceneDb::step`, and only the `harvest`/`boundary` hooks, which take GPU state, are left out. Code that registers GPU rows and has to build either way wraps them in `pulsar_scenedb::if_gpu!`, which reads SceneDB's own features instead of the calling crate's.
+
 ### `Subsystem` + `SubsystemRegistry` + `SceneDb`
 
 A subsystem implements `Subsystem` and registers an instance with a `SceneDb`. Every hook is optional (default no-op) — implement only the phases you need:
@@ -1439,7 +1441,7 @@ The frame phase machine is the synchronization backbone. Within Simulate, system
 
 **What synchronization exists between phases?**
 
-Compile-time witnesses. `SimulateWitness`, `HarvestPhase`, and `RetiredPhase` are zero-sized types that functions require as arguments. You can't call `write_transform` without a `SimulateWitness`, can't call `snapshot_liveness` without a `HarvestPhase`, and can't call `compact` or `execute_transitions` without a `RetiredPhase`. The driver in `gpu::phase` produces and consumes these in order — acquire, simulate, harvest, boundary, repeat. No runtime checks, no lock contention, no phase-order bugs.
+Compile-time witnesses. `SimulateWitness`, `HarvestPhase`, and `RetiredPhase` are zero-sized types that functions require as arguments. You can't call `write_transform` without a `SimulateWitness`, can't call `snapshot_liveness` without a `HarvestPhase`, and can't call `compact` or `execute_transitions` without a `RetiredPhase`. The driver (`phase`, continued by `gpu::phase`) produces and consumes these in order — acquire, simulate, harvest, boundary, repeat. No runtime checks, no lock contention, no phase-order bugs.
 
 **How do the replication primitives relate to the frame phase machine?**
 

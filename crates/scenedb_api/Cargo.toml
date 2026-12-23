@@ -138,7 +138,7 @@ required-features = ["gpu"]
 
 [[test]]
 name = "subsystem_reflection_test"
-required-features = ["gpu"]
+required-features = ["reflection"]
 
 [[test]]
 name = "gpu_generic_column"

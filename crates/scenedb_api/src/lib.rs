@@ -74,6 +74,37 @@ use reflection_dylib as _;
 // Derive output names `::pulsar_scenedb`, in this crate too.
 extern crate self as pulsar_scenedb;
 
+/// Items for a SceneDB that has its GPU mirror and, after `else`, the ones for
+/// a SceneDB that has none (a server's).
+///
+/// Whoever writes a GPU row or registers one says so with this, not with a
+/// `cfg`: that reads the features of the crate it stands in, and SceneDB's are
+/// what counts. `#[derive(SceneStore)]` expands to it too.
+///
+/// ```
+/// pulsar_scenedb::if_gpu! {
+///     {
+///         fn mirrored() -> bool { true }
+///     } else {
+///         fn mirrored() -> bool { false }
+///     }
+/// }
+/// assert_eq!(mirrored(), pulsar_scenedb::FEATURES & 1 != 0);
+/// ```
+#[cfg(feature = "gpu")]
+#[macro_export]
+macro_rules! if_gpu {
+    ({ $($gpu:tt)* } $(else { $($cpu:tt)* })?) => { $($gpu)* };
+}
+
+/// Items for a SceneDB that has its GPU mirror and, after `else`, the ones for
+/// a SceneDB that has none, like this one.
+#[cfg(not(feature = "gpu"))]
+#[macro_export]
+macro_rules! if_gpu {
+    ({ $($gpu:tt)* } $(else { $($cpu:tt)* })?) => { $($($cpu)*)? };
+}
+
 /// The function tables and the loading of `scenedb_impl`.
 #[doc(hidden)]
 pub mod boundary;
@@ -105,6 +136,7 @@ pub mod handle_ledger;
 pub mod lease;
 pub mod liveness;
 pub mod page;
+pub mod phase;
 pub mod query;
 pub mod registry;
 pub mod relation;
@@ -122,10 +154,10 @@ pub mod shared;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub mod subsystem;
 
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub mod scene_db;
 
 #[cfg(feature = "telemetry")]
@@ -169,10 +201,13 @@ pub use gpu::{
 // Re-exported so `#[derive(SceneStore)]`'s generated code (which lands in
 // whatever crate uses the derive, not here) can reach `inventory::submit!`
 // via `::pulsar_scenedb::pulsar_reflection::inventory` without that crate
-// needing its own direct `pulsar_reflection` dependency — same reasoning
-// `wgpu` re-exports work by for `#[gpu]` field types.
+// needing its own direct `pulsar_reflection` dependency. `wgpu` likewise, for
+// the code of `#[gpu]` fields: a crate deriving them needs no `wgpu` of its own,
+// which it could not know to ask for (`if_gpu!`).
 #[cfg(feature = "reflection")]
 pub use pulsar_reflection;
+#[cfg(feature = "gpu")]
+pub use wgpu;
 // The registration lists (the handle ledger's works without reflection).
 pub use inventory;
 // Facade re-export: any crate that already depends on `pulsar_scenedb` gets
@@ -191,9 +226,9 @@ pub use component_methods::{
     component_methods as methods_of_component, find_component_method, ComponentCallError,
     ComponentMethod, WorldMethod,
 };
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub use subsystem::{Subsystem, SubsystemRegistry};
-#[cfg(feature = "gpu")]
+#[cfg(feature = "reflection")]
 pub use scene_db::SceneDb;
 pub use handle::Handle;
 pub use handle_ledger::{ContentAddressed, HandleId, HandleLedgerRegistration};

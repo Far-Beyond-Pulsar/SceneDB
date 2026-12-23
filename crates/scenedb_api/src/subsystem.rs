@@ -1,5 +1,5 @@
 //! External subsystem registration, hooked into SceneDB's real phase
-//! machine (`gpu::phase`) instead of an invented one.
+//! machine (`phase`, continued by `gpu::phase`) instead of an invented one.
 //!
 //! This module intentionally does NOT introduce a parallel reflection
 //! layer. Dynamic (script/event) dispatch is meant to reuse
@@ -19,7 +19,7 @@
 //!   off of. CPU state is [`crate::World`]; GPU residency is
 //!   [`crate::gpu::SceneGpuStore`] (+ `CellSlot`). A subsystem that needs
 //!   both takes both, explicitly.
-//! - `SimulateWitness` is **sealed** (`gpu::phase::private::Sealed`): only
+//! - `SimulateWitness` is **sealed** (`phase::private::Sealed`): only
 //!   `SimulateA`/`SimulateB` implement it, and no downstream crate — this
 //!   one included — can add a third. That's fine for *taking* `&SimulateA`/
 //!   `&SimulateB` params (sealing blocks new impls, not consumption), but it
@@ -42,11 +42,9 @@
 use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
-use crate::gpu::HarvestPhase;
-use crate::gpu::RetiredPhase;
-use crate::gpu::SceneGpuStore;
-use crate::gpu::SimulateA;
-use crate::gpu::SimulateB;
+#[cfg(feature = "gpu")]
+use crate::gpu::{HarvestPhase, RetiredPhase, SceneGpuStore};
+use crate::phase::{SimulateA, SimulateB};
 use crate::World;
 
 /// A named engine subsystem hooked into SceneDB's phase machine.
@@ -69,11 +67,13 @@ pub trait Subsystem: Any + Send + Sync {
 
     /// Runs during the harvest phase. Read-only by construction — neither
     /// `HarvestPhase` nor `&SceneGpuStore` grants a mutation path.
+    #[cfg(feature = "gpu")]
     fn harvest(&mut self, _store: &SceneGpuStore, _phase: &HarvestPhase) {}
 
     /// Runs at the retire/compact pause point inside the frame boundary
     /// (see module docs on why this is `RetiredPhase` and not "the whole
     /// boundary").
+    #[cfg(feature = "gpu")]
     fn boundary(&mut self, _phase: &RetiredPhase) {}
 
     fn as_any(&self) -> &dyn Any;
@@ -146,7 +146,9 @@ pulsar_boundary::boundary! {
         /// closure-based systems.
         pub fn simulate_a(&mut self, world: &mut World, witness: &SimulateA);
         pub fn simulate_b(&mut self, world: &mut World, witness: &SimulateB);
+        #[cfg(feature = "gpu")]
         pub fn harvest(&mut self, store: &SceneGpuStore, phase: &HarvestPhase);
+        #[cfg(feature = "gpu")]
         pub fn boundary(&mut self, phase: &RetiredPhase);
     }
 }

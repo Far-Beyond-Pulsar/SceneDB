@@ -1,5 +1,5 @@
 //! External subsystem registration, hooked into SceneDB's real phase
-//! machine (`gpu::phase`) instead of an invented one.
+//! machine (`phase`, continued by `gpu::phase`) instead of an invented one.
 //!
 //! This module intentionally does NOT introduce a parallel reflection
 //! layer. Dynamic (script/event) dispatch is meant to reuse
@@ -19,7 +19,7 @@
 //!   off of. CPU state is [`crate::World`]; GPU residency is
 //!   [`crate::gpu::SceneGpuStore`] (+ `CellSlot`). A subsystem that needs
 //!   both takes both, explicitly.
-//! - `SimulateWitness` is **sealed** (`gpu::phase::private::Sealed`): only
+//! - `SimulateWitness` is **sealed** (`phase::private::Sealed`): only
 //!   `SimulateA`/`SimulateB` implement it, and no downstream crate — this
 //!   one included — can add a third. That's fine for *taking* `&SimulateA`/
 //!   `&SimulateB` params (sealing blocks new impls, not consumption), but it
@@ -45,7 +45,9 @@ use crate::imps::*;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 
-use crate::gpu::{HarvestPhase, RetiredPhase, SceneGpuStore, SimulateA, SimulateB};
+#[cfg(feature = "gpu")]
+use crate::gpu::{HarvestPhase, RetiredPhase, SceneGpuStore};
+use crate::phase::{SimulateA, SimulateB};
 use crate::World;
 
 
@@ -63,8 +65,10 @@ pub(crate) trait SubsystemRegistrySubsystemImpl: Sized {
     fn imp_simulate_a(&mut self, world: &mut World, witness: &SimulateA);
     #[allow(dead_code, clippy::all)]
     fn imp_simulate_b(&mut self, world: &mut World, witness: &SimulateB);
+    #[cfg(feature = "gpu")]
     #[allow(dead_code, clippy::all)]
     fn imp_harvest(&mut self, store: &SceneGpuStore, phase: &HarvestPhase);
+    #[cfg(feature = "gpu")]
     #[allow(dead_code, clippy::all)]
     fn imp_boundary(&mut self, phase: &RetiredPhase);
 }
@@ -120,12 +124,14 @@ impl SubsystemRegistrySubsystemImpl for SubsystemRegistry {
         }
     }
 
+    #[cfg(feature = "gpu")]
      fn imp_harvest(&mut self, store: &SceneGpuStore, phase: &HarvestPhase) {
         for subsystem in self.instances.values_mut() {
             subsystem.harvest(store, phase);
         }
     }
 
+    #[cfg(feature = "gpu")]
      fn imp_boundary(&mut self, phase: &RetiredPhase) {
         for subsystem in self.instances.values_mut() {
             subsystem.boundary(phase);
@@ -140,7 +146,9 @@ pub(crate) const API_SUBSYSTEM_SUBSYSTEMREGISTRY: pulsar_scenedb::subsystem::Sub
     dispatch: <SubsystemRegistry as SubsystemRegistrySubsystemImpl>::imp_dispatch,
     simulate_a: <SubsystemRegistry as SubsystemRegistrySubsystemImpl>::imp_simulate_a,
     simulate_b: <SubsystemRegistry as SubsystemRegistrySubsystemImpl>::imp_simulate_b,
+    #[cfg(feature = "gpu")]
     harvest: <SubsystemRegistry as SubsystemRegistrySubsystemImpl>::imp_harvest,
+    #[cfg(feature = "gpu")]
     boundary: <SubsystemRegistry as SubsystemRegistrySubsystemImpl>::imp_boundary,
 };
 
@@ -169,7 +177,7 @@ pub(crate) const API_SUBSYSTEM_SUBSYSTEMDISPATCHERROR_DISPLAY: pulsar_scenedb::s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::FrameDriver;
+    use crate::phase::FrameDriver;
 
     struct Counter {
         simulate_a_calls: u32,
@@ -185,6 +193,7 @@ mod tests {
             self.simulate_a_calls += 1;
         }
 
+        #[cfg(feature = "gpu")]
         fn boundary(&mut self, _phase: &RetiredPhase) {
             self.boundary_calls += 1;
         }

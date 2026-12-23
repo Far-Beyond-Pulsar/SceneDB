@@ -831,7 +831,10 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             // output -- see `generate_handle_registration`'s doc for why
             // this is unconditional (not gpu-gated) like the collector's
             // runtime it targets.
-            quote! { #tokens #handle_registration }
+            quote! {
+                ::pulsar_scenedb::if_gpu! { { #tokens } }
+                #handle_registration
+            }
         });
     }
 
@@ -867,12 +870,11 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         &field_types,
     );
 
-    // A `SceneStore` derive expands in its *consumer* crate, so it cannot
-    // inspect SceneDB's dependency features with `cfg(feature = "gpu")`:
-    // that predicate checks the consumer's feature set. A type with `#[gpu]`
-    // fields must always generate its wrappers, packed view, and mirror
-    // registration together. Types without GPU fields retain the lean
-    // CPU-only column-set implementation.
+    // A type with `#[gpu]` fields generates its wrappers, packed view, and
+    // mirror registration together, when SceneDB is built with its mirror.
+    // Whether it is, `if_gpu!` decides: a derive expands in its consumer,
+    // whose features say nothing about SceneDB's. Other types, and this one
+    // without a mirror, get the lean CPU-only column-set implementation.
     let scene_column_set_gpu = generate_scene_column_set(
         name,
         &impl_generics,
@@ -928,18 +930,19 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     // `pulsar_scenedb::token` covers `T: Pod + 'static`, which our Pod impl
     // satisfies.  An explicit impl would conflict.
 
-    let scene_column_set = if gpu_fields.is_empty() {
+    let columns = if gpu_fields.is_empty() {
         scene_column_set_no_gpu
     } else {
-        scene_column_set_gpu
-    };
-
-    let gpu_expansion = if gpu_fields.is_empty() {
-        quote! {}
-    } else {
         quote! {
-            #(#gpu_wrapper_defs)*
-            #gpu_column_set
+            ::pulsar_scenedb::if_gpu! {
+                {
+                    #scene_column_set_gpu
+                    #(#gpu_wrapper_defs)*
+                    #gpu_column_set
+                } else {
+                    #scene_column_set_no_gpu
+                }
+            }
         }
     };
 
@@ -948,9 +951,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
         #handle_registration
 
-        #scene_column_set
-
-        #gpu_expansion
+        #columns
 
         #reflection
     })
