@@ -1,0 +1,359 @@
+//! Device-shared var-len pools (`#[gpu(content_id = "...", shared)]`,
+//! SceneDB#90): two scenes on one device hold one copy of each content, and
+//! neither can change or free what the other reads.
+//!
+//! "Scene" here is a `World` with its own `SceneGpuStore`; both stores are on
+//! the same `wgpu::Device` unless a test says otherwise. Each test makes its
+//! own device, so tests running in parallel never share a pool.
+
+#![cfg(feature = "gpu")]
+
+extern crate scenedb_api as pulsar_scenedb;
+
+use pulsar_scenedb::gpu::{
+    BufferKey, EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore, VarLenHandle,
+};
+use pulsar_scenedb::handle_ledger::{ContentAddressed, HandleId};
+use pulsar_scenedb::{Entity, SceneStore, World};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AssetKey(HandleId);
+
+impl ContentAddressed for AssetKey {
+    fn content_id(&self) -> HandleId {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, SceneStore)]
+struct SharedMesh {
+    asset: AssetKey,
+    #[gpu(buffer = "shared90_vertices", mirror = Once, content_id = "asset", shared)]
+    vertices: Vec<u32>,
+    #[gpu(buffer = "shared90_indices", mirror = Once, content_id = "asset", shared)]
+    indices: Vec<u32>,
+}
+
+type Gpu = (Arc<wgpu::Device>, Arc<wgpu::Queue>);
+
+fn test_device() -> Gpu {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .expect("no adapter — GPU tests need a local GPU");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("shared-pools-test"),
+        ..Default::default()
+    }))
+    .expect("device");
+    (Arc::new(device), Arc::new(queue))
+}
+
+fn new_store((device, queue): &Gpu) -> Arc<SceneGpuStore> {
+    let ctx = EngineGpuContext::new(device.clone(), queue.clone());
+    Arc::new(SceneGpuStore::new(
+        &ctx,
+        SceneGpuConfig {
+            classes: vec![],
+            tombstone_headroom: 8,
+            max_cells_metadata: 16,
+        },
+    ))
+}
+
+fn scene(gpu: &Gpu) -> (World, Arc<SceneGpuStore>) {
+    let store = new_store(gpu);
+    let mut world = World::new();
+    world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::clone(&store), Arc::clone(&gpu.1)));
+    (world, store)
+}
+
+fn place(world: &mut World, id: u128, vertices: &[u32]) -> Entity {
+    let entity = world.spawn();
+    world.insert(entity, mesh(id, vertices));
+    entity
+}
+
+fn mesh(id: u128, vertices: &[u32]) -> SharedMesh {
+    SharedMesh {
+        asset: AssetKey(HandleId(id)),
+        vertices: vertices.to_vec(),
+        indices: vec![0, 1, 2],
+    }
+}
+
+fn range(store: &SceneGpuStore, entity: Entity) -> VarLenHandle {
+    SharedMesh::vertices_gpu_handle(store, entity.index()).expect("row written")
+}
+
+fn vertex_key() -> BufferKey {
+    BufferKey::of("shared90_vertices")
+}
+
+/// The elements `range` names, read through the store's keyed registry the way
+/// a renderer binds them.
+fn read(gpu: &Gpu, store: &SceneGpuStore, key: BufferKey, range: VarLenHandle) -> Vec<u32> {
+    let (device, queue) = gpu;
+    let pool = store
+        .resolve_buffer_handle(key)
+        .expect("pool registered")
+        .buffer;
+    let size = u64::from(range.count) * 4;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shared-pools-readback"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&pool, u64::from(range.offset) * 4, &staging, 0, size);
+    queue.submit([encoder.finish()]);
+    let slice = staging.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    let bytes = slice.get_mapped_range().expect("mapped range").to_vec();
+    staging.unmap();
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn two_scenes_on_one_device_hold_one_copy() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    let a = place(&mut world_a, 1, &[10, 11, 12]);
+    let b = place(&mut world_b, 1, &[10, 11, 12]);
+
+    assert_eq!(
+        range(&store_a, a),
+        range(&store_b, b),
+        "one range for one content"
+    );
+    let buffer_a = store_a.resolve_buffer_handle(vertex_key()).unwrap().buffer;
+    let buffer_b = store_b.resolve_buffer_handle(vertex_key()).unwrap().buffer;
+    assert_eq!(buffer_a, buffer_b, "both scenes bind the same buffer");
+
+    // Each scene counts its own references.
+    for store in [&store_a, &store_b] {
+        let pool = store.interned_var_len_pool::<u32>(vertex_key()).unwrap();
+        assert_eq!(pool.audit(), vec![(HandleId(1), 1, 12)]);
+    }
+
+    // The next content lands right after the first: B's copy of the first
+    // took no space of its own.
+    let next = place(&mut world_b, 2, &[20]);
+    assert_eq!(range(&store_b, next).offset, range(&store_a, a).offset + 3);
+}
+
+#[test]
+fn a_range_is_freed_with_its_last_use_across_scenes() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    let a = place(&mut world_a, 1, &[10, 11, 12]);
+    let b = place(&mut world_b, 1, &[10, 11, 12]);
+    let shared = range(&store_a, a);
+
+    world_a.despawn(a);
+    assert_eq!(
+        read(&gpu, &store_b, vertex_key(), range(&store_b, b)),
+        vec![10, 11, 12]
+    );
+    let other = place(&mut world_a, 2, &[7, 7, 7]);
+    assert_ne!(
+        range(&store_a, other),
+        shared,
+        "still held by the other scene"
+    );
+
+    world_b.despawn(b);
+    let after = place(&mut world_a, 3, &[8, 8, 8]);
+    assert_eq!(
+        range(&store_a, after).offset,
+        shared.offset,
+        "freed by the last use, and reused"
+    );
+}
+
+#[test]
+fn closing_a_scene_returns_what_only_it_held() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    let only_a = place(&mut world_a, 1, &[1, 1, 1]);
+    let both_a = place(&mut world_a, 2, &[2, 2, 2]);
+    // A row with no content id has a private range in the same pool.
+    let private_a = place(&mut world_a, 0, &[3, 3, 3]);
+    let both_b = place(&mut world_b, 2, &[2, 2, 2]);
+    let (only, both, private) = (
+        range(&store_a, only_a),
+        range(&store_a, both_a),
+        range(&store_a, private_a),
+    );
+
+    // Closing without despawning anything.
+    drop(world_a);
+    drop(store_a);
+
+    assert_eq!(range(&store_b, both_b), both);
+    assert_eq!(read(&gpu, &store_b, vertex_key(), both), vec![2, 2, 2]);
+    let x = place(&mut world_b, 4, &[4, 4, 4]);
+    let y = place(&mut world_b, 5, &[5, 5, 5]);
+    assert_eq!(
+        [range(&store_b, x).offset, range(&store_b, y).offset],
+        [only.offset, private.offset],
+        "the closed scene's own ranges are free again, the shared one is not"
+    );
+}
+
+#[test]
+fn an_edit_in_one_scene_leaves_the_other_as_it_was() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    let a = place(&mut world_a, 1, &[10, 11, 12]);
+    let b = place(&mut world_b, 1, &[10, 11, 12]);
+
+    // An edit that gives the content a new id.
+    world_a.insert(a, mesh(2, &[90, 91, 92]));
+    assert_eq!(
+        read(&gpu, &store_a, vertex_key(), range(&store_a, a)),
+        vec![90, 91, 92]
+    );
+    assert_eq!(
+        read(&gpu, &store_b, vertex_key(), range(&store_b, b)),
+        vec![10, 11, 12]
+    );
+}
+
+#[test]
+fn one_id_with_different_bytes_in_two_scenes_is_two_ranges() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    // One scene loaded the asset before it changed, the other after, under one id.
+    let a = place(&mut world_a, 1, &[10, 11, 12]);
+    let b = place(&mut world_b, 1, &[50, 51, 52]);
+
+    assert_ne!(range(&store_a, a), range(&store_b, b));
+    assert_eq!(
+        read(&gpu, &store_a, vertex_key(), range(&store_a, a)),
+        vec![10, 11, 12]
+    );
+    assert_eq!(
+        read(&gpu, &store_b, vertex_key(), range(&store_b, b)),
+        vec![50, 51, 52]
+    );
+}
+
+#[test]
+fn growth_by_one_scene_rebinds_the_other() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    let b = place(&mut world_b, 1, &[10, 11, 12]);
+    place(&mut world_a, 1, &[10, 11, 12]);
+    let before = store_b.resolve_buffer_handle(vertex_key()).unwrap();
+
+    // Far past any initial capacity: the buffer is replaced.
+    let large: Vec<u32> = (0..100_000).collect();
+    let big = place(&mut world_a, 2, &large);
+
+    // B wrote nothing, and still sees the new buffer at a higher epoch.
+    let after = store_b.resolve_buffer_handle(vertex_key()).unwrap();
+    assert!(
+        after.epoch > before.epoch,
+        "the other scene is told to rebind"
+    );
+    assert_ne!(after.buffer, before.buffer);
+    assert_eq!(
+        after.buffer,
+        store_a.resolve_buffer_handle(vertex_key()).unwrap().buffer
+    );
+    assert_eq!(
+        after.content_generation, before.content_generation,
+        "nothing B reads was rewritten"
+    );
+    assert_eq!(
+        read(&gpu, &store_b, vertex_key(), range(&store_b, b)),
+        vec![10, 11, 12]
+    );
+    assert_eq!(
+        read(&gpu, &store_a, vertex_key(), range(&store_a, big)),
+        large
+    );
+}
+
+#[test]
+fn a_new_device_gets_its_own_pool() {
+    // What a lost device's replacement looks like: the old scene is still
+    // alive, on a device that is not this one.
+    let old = test_device();
+    let new = test_device();
+    let (mut world_old, store_old) = scene(&old);
+    let (mut world_new, store_new) = scene(&new);
+    place(&mut world_old, 1, &[10, 11, 12]);
+    let b = place(&mut world_new, 1, &[10, 11, 12]);
+
+    assert_ne!(
+        store_old
+            .resolve_buffer_handle(vertex_key())
+            .unwrap()
+            .buffer,
+        store_new
+            .resolve_buffer_handle(vertex_key())
+            .unwrap()
+            .buffer
+    );
+    assert_eq!(
+        read(&new, &store_new, vertex_key(), range(&store_new, b)),
+        vec![10, 11, 12]
+    );
+    drop(world_old);
+    drop(store_old);
+    assert_eq!(
+        read(&new, &store_new, vertex_key(), range(&store_new, b)),
+        vec![10, 11, 12]
+    );
+}
+
+#[test]
+fn a_shared_pool_is_counted_once_and_goes_with_its_last_store() {
+    let gpu = test_device();
+    let key = BufferKey::of("shared90_counted");
+    let pools = || {
+        pulsar_scenedb::gpu::vram_use()
+            .into_iter()
+            .filter(|pool| pool.label.contains("shared90_counted"))
+            .count()
+    };
+    let store_a = new_store(&gpu);
+    let store_b = new_store(&gpu);
+    let a = store_a.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &gpu.0);
+    let b = store_b.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &gpu.0);
+    assert_eq!(
+        pools(),
+        1,
+        "two stores, one allocation in the memory report"
+    );
+
+    // A lease (a view cache's reference) shares like a row does.
+    let held_a = a.acquire_shared(&gpu.1, HandleId(1), &[1, 2, 3]).unwrap();
+    let held_b = b.acquire_shared(&gpu.1, HandleId(1), &[1, 2, 3]).unwrap();
+    assert_eq!(held_a.range(), held_b.range());
+
+    drop((held_a, a, store_a));
+    assert_eq!(pools(), 1, "the other store still holds it");
+    drop((held_b, b, store_b));
+    assert_eq!(pools(), 0, "freed with the last store");
+}

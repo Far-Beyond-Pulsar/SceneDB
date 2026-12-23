@@ -258,9 +258,16 @@ impl std::error::Error for BufferRegistrationError {}
 }
 
 #[doc(hidden)] pub struct EntryInner {
+    /// The buffer and its epoch. A device-shared pool's entries all hold the
+    /// pool's own target, so its growth reaches every store's registry.
+    #[doc(hidden)] pub target: std::sync::Arc<RwLock<BufferTarget>>,
+    #[doc(hidden)] pub content_generation: u64,
+}
+
+/// The buffer behind an entry: replaced, with a higher epoch, on growth.
+#[doc(hidden)] pub struct BufferTarget {
     #[doc(hidden)] pub buffer: wgpu::Buffer,
     #[doc(hidden)] pub epoch: u64,
-    #[doc(hidden)] pub content_generation: u64,
 }
 
 /// Bundles [`GpuBufferRegistry::insert`]'s parameters — a private helper
@@ -340,6 +347,11 @@ pulsar_boundary::boundary! {
         /// key. For a texture array specifically (no single `wgpu::Buffer` to
         /// register here), use [`Self::register_texture_array`] instead.
         pub fn register_resource(&self, key: BufferKey, size: usize, buffer: wgpu::Buffer, access: BufferAccess) -> Result<(), BufferRegistrationError>;
+        /// [`Self::register_resource`] for a resource whose buffer its owner
+        /// replaces in `target` (a device-shared var-len pool). The key must
+        /// be new.
+        #[doc(hidden)]
+        pub fn register_shared_resource(&self, key: BufferKey, size: usize, target: std::sync::Arc<RwLock<BufferTarget>>, access: BufferAccess) -> Result<(), BufferRegistrationError>;
         /// Register a *texture array* slot table under `key` — e.g.
         /// `TextureStore` (`"builtin_texture"`). Unlike [`Self::register_row`]/
         /// [`Self::register_resource`], this reserves the key's namespace

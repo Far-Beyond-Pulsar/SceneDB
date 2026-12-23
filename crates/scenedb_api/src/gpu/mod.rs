@@ -198,6 +198,8 @@ pub use crate::spatial::InstanceInfo;
 
 #[doc(hidden)] pub mod scene_store;
 
+#[doc(hidden)] pub mod shared_pool;
+
 pub mod shared_textures;
 
 #[doc(hidden)] pub mod slot_allocator;
