@@ -191,6 +191,20 @@ pub struct HandleLedgerRegistration {
 
 inventory::collect!(HandleLedgerRegistration);
 
+/// A component value that names a handle: its entity and its type.
+#[doc(hidden)] pub type Holder = (crate::entity::Entity, ComponentId);
+
+/// The values that started naming one declared asset id since
+/// [`World::pump_assets`](crate::World::pump_assets) last asked.
+#[derive(Debug, Default)]
+#[doc(hidden)] pub struct NewHolders {
+    /// May name a value that has gone since.
+    #[doc(hidden)] pub holders: Vec<Holder>,
+    /// There were too many to list next to the references alive: a world that
+    /// is never pumped keeps no more than it has values.
+    #[doc(hidden)] pub any: bool,
+}
+
 /// The always-present per-`World` multiset of live handle references, keyed
 /// by content identity. Owned directly by `World` (`world.rs`'s
 /// `handle_counts` field) — no lock, because every `World` mutator already
@@ -218,8 +232,9 @@ inventory::collect!(HandleLedgerRegistration);
     #[doc(hidden)] pub warned_underflow: std::collections::HashSet<HandleId>,
     /// Declared asset ids ([`crate::assets::AssetId`]) that gained a
     /// reference since [`World::pump_assets`](crate::World::pump_assets)
-    /// last took them: the ids it must load or bind.
-    #[doc(hidden)] pub touched_assets: std::collections::HashSet<HandleId>,
+    /// last took them, with who took it: the ids it must load, or bind to
+    /// those values.
+    #[doc(hidden)] pub touched_assets: HashMap<HandleId, NewHolders>,
     /// The declared asset ids whose last reference went since the last
     /// [`Self::take_unused_assets`].
     #[doc(hidden)] pub unused_assets: std::collections::HashSet<HandleId>,
@@ -248,14 +263,14 @@ pulsar_boundary::boundary! {
         /// rehydrate-replace — which IS an in-place insert — and `get_mut` mutation)
         /// cannot drift apart.
         #[doc(hidden)]
-        pub fn report_value_swap(counts: &mut HandleCounts, collect: CollectHandlesFn, old: *const (), new: *const ());
+        pub fn report_value_swap(counts: &mut HandleCounts, collect: CollectHandlesFn, old: *const (), new: *const (), holder: Holder);
         /// First-insert path: acquire every nonzero handle `collect` finds. No
         /// comparison, no release — there is nothing to release (the entity did not
         /// have this component before; migration of OTHER components moves values
         /// verbatim and touches no counts, which is exactly why handles are keyed by
         /// CONTENT and not by row position).
         #[doc(hidden)]
-        pub fn report_value_acquire(counts: &mut HandleCounts, collect: CollectHandlesFn, value: *const ());
+        pub fn report_value_acquire(counts: &mut HandleCounts, collect: CollectHandlesFn, value: *const (), holder: Holder);
         /// Whole-value replace path, after [`report_value_swap`]: marks every
         /// declared asset id `value` references as touched even when the replaced
         /// value referenced it too. The new value's asset-derived data may not be
@@ -263,7 +278,7 @@ pulsar_boundary::boundary! {
         /// binds it again. `get_mut` writes, bindings' own included, do not come
         /// through here.
         #[doc(hidden)]
-        pub fn report_value_replaced(counts: &mut HandleCounts, collect: CollectHandlesFn, value: *const ());
+        pub fn report_value_replaced(counts: &mut HandleCounts, collect: CollectHandlesFn, value: *const (), holder: Holder);
         /// Removal path: release every nonzero handle `collect` finds — the exact
         /// inverse of [`report_value_acquire`], called with the value being taken
         /// OUT of the world.

@@ -427,6 +427,8 @@ pub struct SceneGpuStore {
     /// why an earlier, more "obviously cheap" alternative measured worse in
     /// practice.
     #[doc(hidden)] pub dirty_tracked_gpu_buffers: RwLock<HashMap<ComponentId, Arc<dyn DirtyTrackedGpuBufferDispatch>>>,
+    /// Writes the rows a flush of those columns scatters.
+    #[doc(hidden)] pub scatter: crate::gpu::scatter_write::ScatterWritePipeline,
     /// Shared pools backing `Vec<T>`-typed `#[gpu]` fields
     /// ([`crate::gpu::VarLenGpuPool`]), keyed by [`BufferKey`] directly
     /// (not `ComponentId`) — the pool itself is the thing multiple fields

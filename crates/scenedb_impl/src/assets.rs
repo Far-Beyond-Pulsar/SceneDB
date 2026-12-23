@@ -460,6 +460,10 @@ pub(crate) trait WorldAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn resume_partial_binds(&mut self, deadline: Option<Instant>) -> usize;
     #[allow(dead_code, clippy::all)]
+    fn names_asset(&self, entity: Entity, component: ComponentId, id: AssetId) -> bool;
+    #[allow(dead_code, clippy::all)]
+    fn queue_new_holders(&mut self, id: AssetId, holders: &[crate::handle_ledger::Holder]);
+    #[allow(dead_code, clippy::all)]
     fn entities_referencing(&self, component: ComponentId, wanted: &HashSet<HandleId>) -> HashMap<HandleId, Vec<Entity>>;
 }
 
@@ -589,13 +593,15 @@ impl WorldAssetsImpl for World {
 
         drop(completions_scope);
         let touched_scope = profiling::ProfileScope::new_static("Assets::collect_touched");
-        // Assets that components started referencing since the last pump.
+        // Assets that components started referencing since the last pump. One
+        // that is here is bound to those components alone: the others have it,
+        // and binding them again would send all their data to the GPU again.
         let touched = self
             .handle_counts
             .lock()
             .expect("World handle_counts: mutex poisoned")
             .take_touched_assets();
-        for handle in touched {
+        for (handle, new) in touched {
             let id = AssetId(handle.0);
             // Referenced and released again before this pump: nothing to do.
             if self.imp_asset_ref_count(id) == 0 {
@@ -606,8 +612,11 @@ impl WorldAssetsImpl for World {
                     self.assets.requested.insert(id);
                 }
                 Some(AssetState::Loading) => {}
-                Some(AssetState::Ready | AssetState::Failed(_)) => {
+                Some(AssetState::Ready | AssetState::Failed(_)) if new.any => {
                     self.assets.bind_queue.push(id);
+                }
+                Some(AssetState::Ready | AssetState::Failed(_)) => {
+                    self.queue_new_holders(id, &new.holders);
                 }
             }
         }
@@ -615,7 +624,8 @@ impl WorldAssetsImpl for World {
         drop(touched_scope);
         self.start_pending_loads(&mut report);
 
-        // What an earlier pump left of one asset's dependents comes first.
+        // New holders of loaded assets, and what an earlier pump left of one
+        // asset's dependents, come first.
         let deadline = budget.time.map(|limit| began + limit);
         if !self.assets.partial_binds.is_empty() {
             report.bound += self.resume_partial_binds(deadline);
@@ -1596,7 +1606,7 @@ impl WorldAssetsImpl for World {
                             self.assets.partial_binds.push_back(PartialBind {
                                 id,
                                 kind,
-                                apply: binding.apply.clone(),
+                                binding: binding.clone(),
                                 entities: entities[at..].iter().rev().copied().collect(),
                             });
                             break;
@@ -1610,8 +1620,33 @@ impl WorldAssetsImpl for World {
         bound
     }
 
-    /// Bind the dependents an earlier pump left (see [`Self::bind_dependents`]),
-    /// oldest first, until `deadline`. At least one entity is bound, so a pump
+    /// Have [`Self::resume_partial_binds`] bind the loaded asset `id` to `holders`.
+    fn queue_new_holders(&mut self, id: AssetId, holders: &[crate::handle_ledger::Holder]) {
+        let Some(kind) = self.assets.entries.get(&id).map(|entry| entry.kind) else {
+            return;
+        };
+        let bindings = bindings().read().expect("asset bindings poisoned");
+        for binding in bindings.get(kind).into_iter().flatten() {
+            let component = (binding.component)();
+            let entities: Vec<Entity> = holders
+                .iter()
+                .rev()
+                .filter(|(_, held_by)| *held_by == component)
+                .map(|(entity, _)| *entity)
+                .collect();
+            if !entities.is_empty() {
+                self.assets.partial_binds.push_back(PartialBind {
+                    id,
+                    kind,
+                    binding: binding.clone(),
+                    entities,
+                });
+            }
+        }
+    }
+
+    /// Bind the new holders of loaded assets and the dependents an earlier
+    /// pump left (see [`Self::bind_dependents`]), oldest first, until `deadline`. At least one entity is bound, so a pump
     /// always makes progress.
     fn resume_partial_binds(&mut self, deadline: Option<Instant>) -> usize {
         profiling::profile_scope!("Assets::resume_partial_binds");
@@ -1620,6 +1655,10 @@ impl WorldAssetsImpl for World {
             let Some(entry) = self.assets.entries.get(&partial.id) else {
                 continue;
             };
+            // Loading again: when it is done every dependent is bound.
+            if !matches!(entry.state, AssetState::Ready | AssetState::Failed(_)) {
+                continue;
+            }
             let source = entry.source.clone();
             let state = entry.state.clone();
             let payload = entry.payload.clone();
@@ -1633,8 +1672,12 @@ impl WorldAssetsImpl for World {
                 complete: entry.complete,
                 payload: payload.as_ref(),
             };
+            let component = (partial.binding.component)();
             while let Some(entity) = partial.entities.pop() {
-                (partial.apply)(self, entity, &view);
+                if !self.names_asset(entity, component, partial.id) {
+                    continue;
+                }
+                (partial.binding.apply)(self, entity, &view);
                 bound += 1;
                 if deadline.is_some_and(|limit| Instant::now() >= limit) {
                     break;
@@ -1646,6 +1689,28 @@ impl WorldAssetsImpl for World {
             }
         }
         bound
+    }
+
+    /// Whether `entity`'s `component` has a counted field naming `id`.
+    fn names_asset(&self, entity: Entity, component: ComponentId, id: AssetId) -> bool {
+        let Some(collect) = crate::handle_ledger::collect_fn_for(component) else {
+            return false;
+        };
+        if !self.imp_is_alive(entity) {
+            return false;
+        }
+        let slot = &self.entity_slots[entity.index() as usize];
+        let archetype = &self.archetypes[slot.archetype.0 as usize];
+        let Some(Some(column)) = archetype.columns.get(component.0 as usize) else {
+            return false;
+        };
+        // SAFETY: a live entity's row is in `[0, column.len())` of every column
+        // of its archetype.
+        let value = unsafe { column.get_raw(slot.row as usize) };
+        crate::handle_ledger::with_scratch(|named| {
+            (collect)(value, named);
+            named.contains(&id.imp_handle())
+        })
     }
 
     /// The entities whose `component` holds each of `wanted` in a counted

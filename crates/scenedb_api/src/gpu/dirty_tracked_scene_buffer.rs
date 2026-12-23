@@ -78,7 +78,7 @@
 //! deliberately not committed to speculatively here.
 #![allow(unused_imports)]
 use crate::gpu::dynamic_buffer::CapacityError;
-use crate::gpu::scatter_write::ScatterWritePipeline;
+use crate::gpu::scatter_write::ScatterBatch;
 use crate::gpu::DirtyMask;
 use crate::gpu::DynamicGpuBuffer;
 use crate::gpu::SyncStats;
@@ -124,11 +124,6 @@ impl<T: Copy> ShadowRow<T> {
     #[doc(hidden)] pub buf: DynamicGpuBuffer<T>,
     #[doc(hidden)] pub shadow: Vec<ShadowRow<T>>,
     #[doc(hidden)] pub dirty: DirtyMask,
-    /// Scratch buffers for [`super::scatter_write`]'s GPU-side scatter path
-    /// — sized to whatever the largest flush so far needed, not to `buf`'s
-    /// capacity; grown lazily inside `flush` itself, same as `buf`.
-    #[doc(hidden)] pub scatter_indices: DynamicGpuBuffer<u32>,
-    #[doc(hidden)] pub scatter_values: DynamicGpuBuffer<u32>,
     /// The rows the last non-empty flush wrote, as `[count, row0, row1, ..]`
     /// (see [`FlushedRows`]); kept so GPU consumers can visit only those rows.
     #[doc(hidden)] pub flushed: DynamicGpuBuffer<u32>,
@@ -227,60 +222,6 @@ pub struct FlushedRows {
     stats
 }
 
-/// Uploads `dirty_rows` via [`super::scatter_write::ScatterWritePipeline`]:
-/// two flat, contiguous host-side arrays (row indices + their values,
-/// packed in the same order) uploaded in exactly two `queue.write_buffer`
-/// calls, then one compute dispatch scatters each value to its destination
-/// row on the GPU. Constant GPU-call count regardless of how many rows are
-/// dirty or how scattered they are — the strategy for many runs (see
-/// [`DirtyTrackedSceneBuffer::SCATTER_RUN_THRESHOLD`]'s doc).
-#[doc(hidden)] pub fn flush_via_scatter<T: Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    scatter: &ScatterWritePipeline,
-    buf: &mut DynamicGpuBuffer<T>,
-    shadow: &[ShadowRow<T>],
-    scatter_indices: &mut DynamicGpuBuffer<u32>,
-    scatter_values: &mut DynamicGpuBuffer<u32>,
-    dirty_rows: &[u32],
-) -> SyncStats {
-    let words_per_element = (std::mem::size_of::<T>() / 4) as u32;
-    let dirty_count = dirty_rows.len() as u32;
-
-    scatter_indices
-        .ensure_capacity(device, queue, dirty_count)
-        .expect("scatter-write scratch buffer has no max_capacity -- growth cannot fail");
-    scatter_values
-        .ensure_capacity(device, queue, dirty_count * words_per_element)
-        .expect("scatter-write scratch buffer has no max_capacity -- growth cannot fail");
-
-    // Packed in the SAME order as dirty_rows: index i's value lives at
-    // words [i*words_per_element, (i+1)*words_per_element) below.
-    let values: Vec<T> = dirty_rows.iter().map(|&row| shadow[row as usize].get()).collect();
-    scatter_indices.write(queue, 0, dirty_rows);
-    // SAFETY: reinterpreting `&[T]` as `&[u32]` of `values.len() *
-    // words_per_element` elements -- valid because `T: Pod` (no padding/
-    // niche issues) and `DirtyTrackedSceneBuffer::new` asserts
-    // `size_of::<T>() % 4 == 0`, so `words_per_element` exactly accounts
-    // for every byte of every `T`.
-    let values_as_u32: &[u32] = unsafe {
-        std::slice::from_raw_parts(values.as_ptr() as *const u32, values.len() * words_per_element as usize)
-    };
-    scatter_values.write(queue, 0, values_as_u32);
-
-    scatter.dispatch(
-        device,
-        queue,
-        scatter_indices.buffer(),
-        scatter_values.buffer(),
-        buf.buffer(),
-        words_per_element,
-        dirty_count,
-    );
-
-    SyncStats { ranges: 1, bytes: dirty_count as u64 * std::mem::size_of::<T>() as u64 }
-}
-
 /// Type-erased counterpart, mirroring [`super::GrowableGpuBufferDispatch`]'s
 /// own reasoning (the buffer lives behind a lock, so `&wgpu::Buffer` can't be
 /// returned directly — [`Self::with_buffer`] is the lock-safe replacement).
@@ -297,7 +238,10 @@ pub trait DirtyTrackedGpuBufferDispatch: Send + Sync {
     /// only point this type's growth can (in principle) fail, and it can't
     /// in practice, since these buffers are never registered with a
     /// `max_capacity` ceiling (see `SceneGpuStore::register_dirty_tracked_gpu_buffer`).
-    fn flush(&self, queue: &wgpu::Queue) -> SyncStats;
+    ///
+    /// Rows in many separate runs go to `batch` instead, and are on the GPU
+    /// once the caller has submitted it.
+    fn flush(&self, queue: &wgpu::Queue, batch: &mut ScatterBatch) -> SyncStats;
 
     /// Grows the shadow and GPU buffer to `capacity` right now. See
     /// [`DirtyTrackedSceneBuffer::reserve`].
@@ -327,10 +271,6 @@ pub trait DirtyTrackedGpuBufferDispatch: Send + Sync {
 
 pub struct DirtyTrackedSceneBuffer<T: Pod> {
     #[doc(hidden)] pub device: Arc<wgpu::Device>,
-    /// Stateless after construction (see [`ScatterWritePipeline`]'s doc) --
-    /// lives outside the lock deliberately, so using it never needs to wait
-    /// on `state`.
-    #[doc(hidden)] pub scatter: Arc<ScatterWritePipeline>,
     #[doc(hidden)] pub state: RwLock<DirtyTrackedState<T>>,
 }
 
@@ -352,20 +292,14 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
         // itself relies on for freshly-allocated, not-yet-written rows.
         let shadow = (0..initial_capacity).map(|_| ShadowRow::new(unsafe { std::mem::zeroed::<T>() })).collect();
         let dirty = DirtyMask::new(initial_capacity);
-        // Capacity 1, not 0 -- a zero-sized wgpu buffer is invalid (`size`
-        // must be > 0). Grows to whatever a flush actually needs, same as
-        // every other lazily-grown buffer in this crate.
-        let scatter_indices = DynamicGpuBuffer::new(&device, &format!("{label}-scatter-indices"), 1);
-        let scatter_values = DynamicGpuBuffer::new(&device, &format!("{label}-scatter-values"), 1);
-        let scatter = Arc::new(ScatterWritePipeline::new(&device));
         Self {
-            scatter,
             state: RwLock::new(DirtyTrackedState {
                 buf,
                 shadow,
                 dirty,
-                scatter_indices,
-                scatter_values,
+                // Capacity 1, not 0 -- a zero-sized wgpu buffer is invalid (`size`
+                // must be > 0). Grows to whatever a flush actually needs, same as
+                // every other lazily-grown buffer in this crate.
                 flushed: DynamicGpuBuffer::new(&device, &format!("{label}-flushed-rows"), 1),
                 flushed_count: 0,
                 flush_sequence: 0,
@@ -459,7 +393,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
     /// Above this many contiguous runs, [`Self::flush`] switches from direct
     /// `queue.write_buffer`-per-run uploads to [`super::scatter_write`]'s
     /// GPU-side scatter pass. Below it, direct writes win (scatter's fixed
-    /// cost -- two buffer uploads plus a compute dispatch -- isn't paid back
+    /// cost -- a bind group and a compute dispatch -- isn't paid back
     /// by avoiding just a couple of `write_buffer` calls). Above it, scatter
     /// wins decisively, because its cost is constant in run count while
     /// direct writes' is linear -- see `gpu::scatter_write`'s module doc for
@@ -468,7 +402,8 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
     /// are ~all runs of length 1, i.e. thousands of runs).
     #[doc(hidden)] pub const SCATTER_RUN_THRESHOLD: u32 = 4;
 
-    pub fn flush(&self, queue: &wgpu::Queue) -> SyncStats {
+    /// See [`DirtyTrackedGpuBufferDispatch::flush`].
+    pub fn flush(&self, queue: &wgpu::Queue, batch: &mut ScatterBatch) -> SyncStats {
         {
             let state = self.state.read().expect("DirtyTrackedSceneBuffer lock poisoned");
             // A mark racing this is picked up by the next flush.
@@ -507,23 +442,23 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
             return SyncStats { ranges: 0, bytes: 0 };
         }
 
-        let stats = if run_count <= Self::SCATTER_RUN_THRESHOLD {
-            let DirtyTrackedState { buf, shadow, .. } = &mut *state;
-            flush_via_direct_writes(buf, shadow, &dirty_rows, queue)
-        } else {
-            let DirtyTrackedState { buf, shadow, scatter_indices, scatter_values, .. } = &mut *state;
-            flush_via_scatter(&self.device, queue, &self.scatter, buf, shadow, scatter_indices, scatter_values, &dirty_rows)
-        };
-        // Expose which rows this flush wrote: one O(dirty) upload.
+        // Which rows this flush wrote is exposed too: `[count, rows..]`.
         let count = dirty_rows.len() as u32;
-        let mut list = Vec::with_capacity(dirty_rows.len() + 1);
-        list.push(count);
-        list.extend_from_slice(&dirty_rows);
         state
             .flushed
             .ensure_capacity(&self.device, queue, count + 1)
             .expect("flushed-row list has no max_capacity -- growth cannot fail");
-        state.flushed.write(queue, 0, &list);
+        let DirtyTrackedState { buf, shadow, flushed, .. } = &mut *state;
+        let stats = if run_count <= Self::SCATTER_RUN_THRESHOLD {
+            let mut list = Vec::with_capacity(dirty_rows.len() + 1);
+            list.push(count);
+            list.extend_from_slice(&dirty_rows);
+            flushed.write(queue, 0, &list);
+            flush_via_direct_writes(buf, shadow, &dirty_rows, queue)
+        } else {
+            batch.push(&dirty_rows, |row| shadow[row as usize].get(), buf.buffer(), flushed.buffer());
+            SyncStats { ranges: 1, bytes: u64::from(count) * std::mem::size_of::<T>() as u64 }
+        };
         state.flushed_count = count;
         state.flush_sequence += 1;
         state.dirty.clear_all();
@@ -583,8 +518,8 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedGpuBufferDispatch for DirtyTrac
         self.mark_dirty(row, value);
     }
 
-    fn flush(&self, queue: &wgpu::Queue) -> SyncStats {
-        DirtyTrackedSceneBuffer::flush(self, queue)
+    fn flush(&self, queue: &wgpu::Queue, batch: &mut ScatterBatch) -> SyncStats {
+        DirtyTrackedSceneBuffer::flush(self, queue, batch)
     }
 
     fn flushed_rows(&self) -> Option<FlushedRows> {

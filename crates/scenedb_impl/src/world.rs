@@ -619,8 +619,9 @@ impl WorldWorldImpl for World {
         profiling::profile_scope_loc!("World::flush_gpu_mirror");
         self.drain_shared_mirror();
         let stats = self.gpu_mirror.as_ref().map(|m| {
-            m.generations().flush(queue);
-            m.store().imp_flush_gpu_mirror(queue)
+            let mut batch = crate::gpu::scatter_write::ScatterBatch::default();
+            m.generations().flush(queue, &mut batch);
+            m.store().flush_batch(queue, batch)
         });
         stats
     }
