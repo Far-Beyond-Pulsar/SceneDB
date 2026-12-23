@@ -164,6 +164,8 @@ pub(crate) trait GpuBufferRegistryGpuBufferRegistryImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_register_texture_array(&self, key: BufferKey, slot_capacity: u32, access: BufferAccess) -> Result<(), BufferRegistrationError>;
     #[allow(dead_code, clippy::all)]
+    fn imp_register_shared_resource(&self, key: BufferKey, size: usize, target: std::sync::Arc<RwLock<BufferTarget>>, access: BufferAccess) -> Result<(), BufferRegistrationError>;
+    #[allow(dead_code, clippy::all)]
     fn imp_is_texture_array(&self, key: BufferKey) -> bool;
     #[allow(dead_code, clippy::all)]
     fn imp_texture_array_slot_capacity(&self, key: BufferKey) -> Option<u32>;
@@ -231,6 +233,36 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
             row_inspector: None,
             row_type_name: None,
         })
+    }
+
+    /// [`Self::register_resource`] for a resource whose buffer its owner
+    /// replaces in `target`.
+     fn imp_register_shared_resource(
+        &self,
+        key: BufferKey,
+        size: usize,
+        target: std::sync::Arc<RwLock<BufferTarget>>,
+        access: BufferAccess,
+    ) -> Result<(), BufferRegistrationError> {
+        let mut entries = self.entries.write().expect("GpuBufferRegistry lock poisoned");
+        if entries.contains_key(&key) {
+            return Err(BufferRegistrationError::RowResourceCollision { key });
+        }
+        entries.insert(
+            key,
+            RegistryEntry {
+                key,
+                kind: EntryKind::Resource,
+                element_type_id: None,
+                element_size: size,
+                access,
+                mirror_mode: None,
+                inner: Some(RwLock::new(EntryInner { target, content_generation: 0 })),
+                row_inspector: None,
+                row_type_name: None,
+            },
+        );
+        Ok(())
     }
 
     /// Register a *texture array* slot table under `key` — e.g.
@@ -348,14 +380,15 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
             // bumping the epoch so consumers re-resolve and rebind. This is
             // how a growable buffer's owner keeps the registry in sync with
             // a reallocation.
-            let mut inner = existing
+            let inner = existing
                 .inner
                 .as_ref()
                 .expect("Row/Resource entries always carry a buffer")
-                .write()
+                .read()
                 .expect("GpuBufferRegistry lock poisoned");
-            inner.epoch = inner.epoch.wrapping_add(1);
-            inner.buffer = buffer;
+            let mut target = inner.target.write().expect("GpuBufferRegistry lock poisoned");
+            target.epoch = target.epoch.wrapping_add(1);
+            target.buffer = buffer;
             return Ok(());
         }
         entries.insert(
@@ -367,7 +400,10 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
                 element_size,
                 access,
                 mirror_mode,
-                inner: Some(RwLock::new(EntryInner { buffer, epoch: 0, content_generation: 0 })),
+                inner: Some(RwLock::new(EntryInner {
+                    target: std::sync::Arc::new(RwLock::new(BufferTarget { buffer, epoch: 0 })),
+                    content_generation: 0,
+                })),
                 row_inspector,
                 row_type_name,
             },
@@ -395,10 +431,11 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
         let entries = self.entries.read().expect("GpuBufferRegistry lock poisoned");
         let Some(entry) = entries.get(&key) else { return };
         let Some(inner) = entry.inner.as_ref() else { return };
-        let mut inner = inner.write().expect("GpuBufferRegistry lock poisoned");
-        if epoch != inner.epoch {
-            inner.epoch = epoch;
-            inner.buffer = buffer;
+        let inner = inner.read().expect("GpuBufferRegistry lock poisoned");
+        let mut target = inner.target.write().expect("GpuBufferRegistry lock poisoned");
+        if epoch != target.epoch {
+            target.epoch = epoch;
+            target.buffer = buffer;
         }
     }
 
@@ -428,9 +465,10 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
         let entries = self.entries.read().expect("GpuBufferRegistry lock poisoned");
         let entry = entries.get(&key)?;
         let inner = entry.inner.as_ref()?.read().expect("GpuBufferRegistry lock poisoned");
+        let target = inner.target.read().expect("GpuBufferRegistry lock poisoned");
         Some(BufferHandle {
-            buffer: inner.buffer.clone(),
-            epoch: inner.epoch,
+            buffer: target.buffer.clone(),
+            epoch: target.epoch,
             content_generation: inner.content_generation,
             row_bytes: if entry.kind == EntryKind::Row {
                 entry.element_size as u64
@@ -449,7 +487,8 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
      fn imp_epoch(&self, key: BufferKey) -> Option<u64> {
         let entries = self.entries.read().expect("GpuBufferRegistry lock poisoned");
         let entry = entries.get(&key)?;
-        let epoch = entry.inner.as_ref()?.read().expect("GpuBufferRegistry lock poisoned").epoch;
+        let inner = entry.inner.as_ref()?.read().expect("GpuBufferRegistry lock poisoned");
+        let epoch = inner.target.read().expect("GpuBufferRegistry lock poisoned").epoch;
         Some(epoch)
     }
 
@@ -476,7 +515,8 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
             let (capacity_bytes, epoch) = entry.inner.as_ref()
                 .map(|inner| {
                     let inner = inner.read().expect("GpuBufferRegistry lock poisoned");
-                    (Some(inner.buffer.size()), Some(inner.epoch))
+                    let target = inner.target.read().expect("GpuBufferRegistry lock poisoned");
+                    (Some(target.buffer.size()), Some(target.epoch))
                 })
                 .unwrap_or((None, None));
             (entry.key, kind, entry.element_size, entry.access, entry.mirror_mode, capacity_bytes, epoch)
@@ -495,9 +535,10 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
         let Some(entry) = entries.get(&key) else { return Vec::new() };
         let Some(inner) = entry.inner.as_ref() else { return Vec::new() };
         let inner = inner.read().expect("GpuBufferRegistry lock poisoned");
-        let bytes_to_read = inner.buffer.size().min(max_bytes);
+        let buffer = inner.target.read().expect("GpuBufferRegistry lock poisoned").buffer.clone();
+        let bytes_to_read = buffer.size().min(max_bytes);
         if bytes_to_read == 0 { return Vec::new(); }
-        let bytes = super::readback_bytes(device, queue, &inner.buffer, 0..bytes_to_read);
+        let bytes = super::readback_bytes(device, queue, &buffer, 0..bytes_to_read);
         bytes.chunks(16).enumerate().map(|(i, chunk)| {
             (i as u64 * 16, chunk.iter().map(|byte| format!("{byte:02x}")).collect())
         }).collect()
@@ -524,9 +565,10 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
         let entries = self.entries.read().expect("GpuBufferRegistry lock poisoned");
         let entry = entries.get(&key)?;
         let inner = entry.inner.as_ref()?.read().expect("GpuBufferRegistry lock poisoned");
+        let buffer = inner.target.read().expect("GpuBufferRegistry lock poisoned").buffer.clone();
         let end = offset.checked_add(len)?;
-        if len == 0 || end > inner.buffer.size() { return None; }
-        Some(super::readback_bytes(device, queue, &inner.buffer, offset..end))
+        if len == 0 || end > buffer.size() { return None; }
+        Some(super::readback_bytes(device, queue, &buffer, offset..end))
     }
 
     /// Read back a bounded set of row cells for diagnostic inspection.
@@ -545,14 +587,15 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
             return None;
         }
         let inner = entry.inner.as_ref()?.read().expect("GpuBufferRegistry lock poisoned");
-        let bytes_available = inner.buffer.size();
+        let buffer = inner.target.read().expect("GpuBufferRegistry lock poisoned").buffer.clone();
+        let bytes_available = buffer.size();
         let bytes_to_read = bytes_available.min(max_bytes);
         let cell_size = entry.element_size as u64;
         let cell_count = (bytes_to_read / cell_size) as usize;
         if cell_count == 0 {
             return Some((None, Vec::new(), bytes_available > bytes_to_read));
         }
-        let bytes = super::readback_bytes(device, queue, &inner.buffer, 0..(cell_count as u64 * cell_size));
+        let bytes = super::readback_bytes(device, queue, &buffer, 0..(cell_count as u64 * cell_size));
         let type_name = entry.row_type_name;
         let cells = (0..cell_count)
             .map(|index| {
@@ -589,6 +632,7 @@ impl GpuBufferRegistryGpuBufferRegistryImpl for GpuBufferRegistry {
 pub(crate) const API_GPU_BUFFER_REGISTRY_GPUBUFFERREGISTRY: pulsar_scenedb::gpu::buffer_registry::GpuBufferRegistryGpuBufferRegistryFns = pulsar_scenedb::gpu::buffer_registry::GpuBufferRegistryGpuBufferRegistryFns {
     new: <GpuBufferRegistry as GpuBufferRegistryGpuBufferRegistryImpl>::imp_new,
     register_resource: <GpuBufferRegistry as GpuBufferRegistryGpuBufferRegistryImpl>::imp_register_resource,
+    register_shared_resource: <GpuBufferRegistry as GpuBufferRegistryGpuBufferRegistryImpl>::imp_register_shared_resource,
     register_texture_array: <GpuBufferRegistry as GpuBufferRegistryGpuBufferRegistryImpl>::imp_register_texture_array,
     is_texture_array: <GpuBufferRegistry as GpuBufferRegistryGpuBufferRegistryImpl>::imp_is_texture_array,
     texture_array_slot_capacity: <GpuBufferRegistry as GpuBufferRegistryGpuBufferRegistryImpl>::imp_texture_array_slot_capacity,
