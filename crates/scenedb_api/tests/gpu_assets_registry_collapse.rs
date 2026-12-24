@@ -160,6 +160,7 @@ fn texture_store_re_registering_after_growth_updates_the_recorded_slot_capacity(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     let pixels = [0u8; 16];
     textures.register(ctx.device(), ctx.queue(), &desc, &pixels).expect("register texture");

@@ -866,6 +866,7 @@ fn rgba_desc<'a>(width: u32, height: u32) -> wgpu::TextureDescriptor<'a> {
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }
 }
 

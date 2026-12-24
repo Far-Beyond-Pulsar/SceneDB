@@ -37,7 +37,7 @@ profiling         = { package = "profiling_api", git = "https://github.com/Far-B
 # No library of its own is named for wgpu: where a library below already holds it (the editor, where
 # reflection_dylib's `gpui` brings the UI framework's) it is taken from there, and in a game it is linked
 # into this one. The features are the ones `wgpui_dylib` asks for, so both builds have the same wgpu.
-wgpu              = { version = "30", features = ["vulkan", "vulkan-portability", "metal", "dx12", "static-dxc", "gles", "webgpu", "wgsl"], optional = true }
+wgpu              = { version = "31", features = ["vulkan", "vulkan-portability", "metal", "dx12", "static-dxc", "gles", "webgpu", "wgsl"], optional = true }
 # Real (non-dev) dependency so `pub use pulsar_scenedb_derive::SceneStore`
 # below can re-export it -- downstream crates that already depend on
 # `pulsar_scenedb` (which is every real consumer) get `#[derive(SceneStore)]`
@@ -57,7 +57,7 @@ rand = "0.8"
 criterion = { version = "=0.8.2" }
 pollster = "1.0"
 loom = "0.7"
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 ratatui = "0.29"
 crossterm = "0.28"
 bevy_ecs = { version = "0.19.1", default-features = false, features = ["std", "multi_threaded"] }
