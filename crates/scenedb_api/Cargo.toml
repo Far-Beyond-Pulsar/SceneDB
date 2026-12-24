@@ -272,6 +272,10 @@ required-features = ["gpu"]
 name = "existing_paths"
 harness = false
 
+[[bench]]
+name = "cells"
+harness = false
+
 
 [[test]]
 name = "shared_gpu_mirror"

@@ -186,7 +186,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [delta_from_bytes, handshake_from_bytes, replicable_decode, delta_apply]
+        target: [delta_from_bytes, handshake_from_bytes, replicable_decode, delta_apply, cells_read]
     steps:
     - uses: actions/checkout@v4
     - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev

@@ -11,7 +11,7 @@ struct TestComp {
     #[replicate(encoding = Pod, condition = Always)]
     pos: [f32; 3],
 
-    #[replicate(encoding = DeltaCompressed, condition = SimulatedOnly)]
+    #[replicate(encoding = Quantized, step = 0.5, condition = SimulatedOnly)]
     health: f32,
 
     #[replicate(encoding = Event, condition = Multicast)]
@@ -27,7 +27,7 @@ fn replicate_derive_registers_schema() {
     let schema = registry.schema(cid).unwrap();
     assert_eq!(schema.fields.len(), 3);
     assert!(matches!(schema.fields[0].encoding, ReplicationEncoding::Pod));
-    assert!(matches!(schema.fields[1].encoding, ReplicationEncoding::DeltaCompressed));
+    assert!(matches!(schema.fields[1].encoding, ReplicationEncoding::Quantized(number) if number.step == 0.5));
     assert!(matches!(schema.fields[2].encoding, ReplicationEncoding::Event));
     assert_eq!(schema.fields[2].event_channel, Some(EventChannel::ReliableOrdered));
 }
@@ -152,4 +152,32 @@ fn string_replicate_decode_rejects_invalid_utf8_without_panicking() {
     let bad = vec![0xFFu8, 0xFE, 0xFD];
     let result = String::replicate_decode(&bad);
     assert!(result.is_err(), "invalid UTF-8 must be rejected, not panic or produce garbage");
+}
+
+/// A write says which component changed, never to what. That holds for an insert over an existing value too, whose
+/// bytes were once taken for the first field.
+#[test]
+fn a_delta_reads_the_values_of_what_changed_from_the_world() {
+    use pulsar_scenedb::SharedChangeTracker;
+    let mut registry = ReplicationRegistry::new();
+    TestComp::register_replication(&mut registry);
+    let tracker = SharedChangeTracker::new();
+    let (mut server, mut client) = (World::new(), World::new());
+    server.attach_change_tracker(tracker.clone());
+    let entity = server.spawn();
+    server.insert(entity, TestComp { pos: [1.0, 2.0, 3.0], health: 50.0, on_damage: 0 });
+
+    let mut pass = |server: &World| {
+        let mut delta = tracker.drain_with_world(server);
+        delta.read_values(server, &registry);
+        let delta = Delta::from_bytes(&delta.to_bytes()).unwrap();
+        assert_eq!(delta.apply(&mut client, &registry), Ok(()));
+        let there = client.get::<TestComp>(entity).unwrap();
+        (there.pos, there.health)
+    };
+    assert_eq!(pass(&server), ([1.0, 2.0, 3.0], 50.0));
+    server.insert(entity, TestComp { pos: [4.0, 5.0, 6.0], health: 40.0, on_damage: 0 });
+    assert_eq!(pass(&server), ([4.0, 5.0, 6.0], 40.0));
+    server.get_mut::<TestComp>(entity).unwrap().health = 30.0;
+    assert_eq!(pass(&server), ([4.0, 5.0, 6.0], 30.0));
 }

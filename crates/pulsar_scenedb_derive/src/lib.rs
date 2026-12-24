@@ -51,7 +51,7 @@ pub fn derive_scene_store(input: TokenStream) -> TokenStream {
 /// ```ignore
 /// #[derive(Replicate, Default)]
 /// struct Health {
-///     #[replicate(encoding = DeltaCompressed, condition = SimulatedOnly)]
+///     #[replicate(encoding = Quantized, step = 0.1, condition = SimulatedOnly)]
 ///     value: f32,
 /// }
 ///
