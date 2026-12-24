@@ -459,7 +459,7 @@ fn every_player_ends_with_what_is_in_range() {
     for _ in 0..20 {
         world.step(None);
     }
-    assert_eq!(said, world.players.iter().map(|p| p.datagrams).sum());
+    assert_eq!(said, world.players.iter().map(|p| p.datagrams).sum::<usize>());
 
     // One object moves after a long rest: a few bytes, not whole segments.
     let bytes: usize = world.players.iter().map(|p| p.bytes).sum();
