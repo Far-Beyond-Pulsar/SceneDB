@@ -50,6 +50,8 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+pub mod world;
+
 /// Versions of a block that a diff can be made against: about a second at 30 Hz.
 pub const HISTORY: u32 = 32;
 /// Most segments in a world.

@@ -41,7 +41,8 @@
 //! | `Pod` | `sizeof(T)` bytes, direct memcpy | Simple value types — transforms, stats, enums. Default for anything implementing `Pod`. Schema negotiated once at handshake. |
 //! | `Serialized` | Variable | Reflection-based via `EngineClass`. For blueprint/visual-scripting components. |
 //! | `GpuHandle` | `sizeof(Handle)` = 8 B | Mesh references, texture handles, buffer bindings. Only the registry index travels; the GPU resource is loaded independently by the asset system. |
-//! | `DeltaCompressed` | Small, variable | Slowly-changing values (health, cooldown, ammo). XOR-diff from the last acknowledged value, then LEB128 encoded — the stateful [`DeltaCompressor`] implements this; the standalone [`encode_field_value`]/[`decode_field_value`] helpers only do the stateless LEB128-of-the-absolute-value half (no cache to diff against). |
+//! | `Quantized` | The bytes that changed | Numbers that are fine rounded to a step: health, cooldowns, angles, speeds. Each is a whole number of steps in the object's record, see [`crate::cells`]. |
+//! | `Position` | The bytes that changed | Where the object is: three numbers. It decides which players hear of the object, see [`crate::cells::world`]. |
 //! | `Event` | 0 in state deltas | One-shot RPC-style delivery. Never appears in frame snapshots or reconciliation state. Delivered on a separate channel. |
 //! | `Opaque` | Custom | Escape hatch. The component provides `encode`/`decode` fn pointers at registration time. |
 //!
@@ -93,7 +94,7 @@
 //! registry.register::<MeshRenderer>()
 //!     .field("mesh",            |c| &c.mesh,            |c| &mut c.mesh,            ReplicationEncoding::GpuHandle,   ReplicationCondition::Always)
 //!     .field("local_transform", |c| &c.local_transform, |c| &mut c.local_transform, ReplicationEncoding::Pod,         ReplicationCondition::ServerAuthority)
-//!     .field("health",          |c| &c.health,          |c| &mut c.health,          ReplicationEncoding::DeltaCompressed, ReplicationCondition::SimulatedOnly)
+//!     .field("health",          |c| &c.health,          |c| &mut c.health,          ReplicationEncoding::Quantized(Number::steps(0.1)), ReplicationCondition::SimulatedOnly)
 //!     .event("on_hit",          ReplicationCondition::Multicast,  EventChannel::Unreliable);
 //! ```
 //!
@@ -225,11 +226,13 @@
 
 #![allow(unused_imports)]
 use crate::archetype::ArchetypeKey;
+use crate::cells::Number;
 use crate::component::ComponentId;
 use crate::entity::Entity;
 use crate::snapshot::LivenessSnapshot;
 use crate::spatial::Aabb;
 use crate::spatial::SpatialCell;
+use std::any::Any;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem;
@@ -264,11 +267,13 @@ pub enum ReplicationEncoding {
     Serialized,
     /// Only the registry handle/index (8 bytes). Asset payload is out-of-band.
     GpuHandle,
-    /// XOR-diff from last acknowledged value, LEB128 compressed — the
-    /// diffing itself needs a per-connection cache (see [`DeltaCompressor`]);
-    /// [`encode_field_value`]/[`decode_field_value`]'s handling of this
-    /// variant is a stateless fallback (absolute value only, no diffing).
-    DeltaCompressed,
+    /// Rounded to whole steps, for a field of [`Numbers`]. Replicated by cells ([`crate::cells::world`]) only
+    /// the bytes that changed travel; a [`Delta`] has the whole value.
+    Quantized(Number),
+    /// The same, and it is where the object is: one field of three numbers in all components together.
+    Position {
+        step: f64,
+    },
     /// One-shot RPC. Never included in state deltas.
     Event,
     /// Custom encode/decode closures provided at registration.
@@ -367,6 +372,9 @@ pub enum Ownership {
 /// bar is "safely constructible from bytes you produced yourself", which is
 /// a much smaller ask than "safe to reinterpret from arbitrary bytes".
 pub trait Replicable: Sized {
+    /// The bytes of every value of this type, if all have as many.
+    const SIZE: Option<usize> = None;
+
     /// A placeholder value used to grow a column by one row when an entity
     /// is spawned before its real field values arrive (see
     /// [`crate::World`]'s replication-support methods). Called once per
@@ -390,6 +398,8 @@ pub trait Replicable: Sized {
 /// valid value) is exactly what makes this sound — this reuses that
 /// existing, audited marker rather than introducing a new unsafe contract.
 impl<T: crate::page::Pod> Replicable for T {
+    const SIZE: Option<usize> = Some(std::mem::size_of::<T>());
+
     fn replicate_default() -> Self {
         // SAFETY: `Pod` guarantees all-zero bytes are a valid `T`.
         unsafe { std::mem::zeroed() }
@@ -492,6 +502,63 @@ impl<T: Replicable> Replicable for Option<T> {
     }
 }
 
+/// A field that is one or more numbers, for [`ReplicationEncoding::Quantized`] and
+/// [`ReplicationEncoding::Position`].
+pub trait Numbers {
+    const COUNT: usize;
+    /// Write them to `out`, which has room for [`COUNT`](Self::COUNT).
+    fn put(&self, out: &mut [f64]);
+    /// Take them from `numbers`, which are as many.
+    fn take(&mut self, numbers: &[f64]);
+}
+
+macro_rules! numbers {
+    ($($t:ty),*) => {$(
+        impl Numbers for $t {
+            const COUNT: usize = 1;
+            fn put(&self, out: &mut [f64]) {
+                out[0] = f64::from(*self);
+            }
+            fn take(&mut self, numbers: &[f64]) {
+                *self = numbers[0] as $t;
+            }
+        }
+    )*};
+}
+// A cast from `f64` stays within the type.
+numbers!(f32, f64, i8, i16, i32, u8, u16, u32);
+
+impl<T: Numbers, const N: usize> Numbers for [T; N] {
+    const COUNT: usize = N * T::COUNT;
+    fn put(&self, out: &mut [f64]) {
+        self.iter().zip(out.chunks_exact_mut(T::COUNT)).for_each(|(value, out)| value.put(out));
+    }
+    fn take(&mut self, numbers: &[f64]) {
+        self.iter_mut().zip(numbers.chunks_exact(T::COUNT)).for_each(|(value, numbers)| value.take(numbers));
+    }
+}
+
+/// A field of a component as a value, without its type: what replication by cells reads and writes through
+/// [`crate::World::get_dyn`] and [`crate::World::get_dyn_mut`].
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct ValueOps {
+    /// [`Replicable::SIZE`].
+    pub size: Option<usize>,
+    /// [`Numbers::COUNT`], 0 for a field that was not declared as numbers.
+    pub numbers: usize,
+    pub encode: Arc<dyn Fn(&dyn Any, &mut Vec<u8>) + Send + Sync>,
+    pub decode: Arc<dyn Fn(&mut dyn Any, &[u8]) -> Result<(), ErrorCode> + Send + Sync>,
+    pub put: Arc<dyn Fn(&dyn Any, &mut [f64]) + Send + Sync>,
+    pub take: Arc<dyn Fn(&mut dyn Any, &[f64]) + Send + Sync>,
+}
+
+impl std::fmt::Debug for ValueOps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ValueOps(..)")
+    }
+}
+
 /// Local-only safe encode/decode dispatch for one field, captured
 /// generically at [`SchemaBuilder::field`]/[`SchemaBuilder::whole_field`]
 /// time (the field's own type `F: Replicable` and the component's type `T`
@@ -523,6 +590,8 @@ impl std::fmt::Debug for FieldOps {
 #[doc(hidden)] pub struct RowOps {
     pub new_column: fn() -> Box<dyn crate::component::ErasedColumn>,
     pub push_default: fn(&mut dyn crate::component::ErasedColumn),
+    /// `T::default()`, for [`crate::World::insert_dyn`].
+    pub new_value: fn() -> Box<dyn Any + Send + Sync>,
 }
 
 /// Describes one replicated field on a component type.
@@ -533,6 +602,7 @@ pub struct FieldDescriptor {
     pub condition: ReplicationCondition,
     pub event_channel: Option<EventChannel>,
     #[doc(hidden)] pub ops: Option<FieldOps>,
+    #[doc(hidden)] pub value: Option<ValueOps>,
 }
 
 /// Per-component-type replication schema.
@@ -599,8 +669,51 @@ impl<T: crate::Component> SchemaBuilder<T> {
             condition,
             event_channel: None,
             ops: Some(FieldOps { encode, decode_into }),
+            value: Some(ValueOps {
+                size: F::SIZE,
+                numbers: 0,
+                encode: Arc::new(move |of, buf| {
+                    if let Some(of) = of.downcast_ref::<T>() {
+                        get(of).replicate_encode(buf);
+                    }
+                }),
+                decode: Arc::new(move |of, bytes| {
+                    let of = of.downcast_mut::<T>().ok_or(ErrorCode::InvalidData)?;
+                    *get_mut(of) = F::replicate_decode(bytes)?;
+                    Ok(())
+                }),
+                put: Arc::new(|_, _| {}),
+                take: Arc::new(|_, _| {}),
+            }),
         });
         self
+    }
+
+    /// Declare a replicated field of numbers, with [`ReplicationEncoding::Quantized`] or
+    /// [`ReplicationEncoding::Position`] as its encoding. Otherwise the same as [`Self::field`].
+    pub fn numbers<F: Numbers + Replicable + 'static>(
+        self,
+        name: &str,
+        get: fn(&T) -> &F,
+        get_mut: fn(&mut T) -> &mut F,
+        encoding: ReplicationEncoding,
+        condition: ReplicationCondition,
+    ) -> Self {
+        let mut this = self.field(name, get, get_mut, encoding, condition);
+        if let Some(value) = this.fields.last_mut().and_then(|field| field.value.as_mut()) {
+            value.numbers = F::COUNT;
+            value.put = Arc::new(move |of, out| {
+                if let Some(of) = of.downcast_ref::<T>() {
+                    get(of).put(out);
+                }
+            });
+            value.take = Arc::new(move |of, numbers| {
+                if let Some(of) = of.downcast_mut::<T>() {
+                    get_mut(of).take(numbers);
+                }
+            });
+        }
+        this
     }
 
     /// Convenience for the common case where the WHOLE component `T` is
@@ -622,6 +735,7 @@ impl<T: crate::Component> SchemaBuilder<T> {
             condition,
             event_channel: Some(channel),
             ops: None,
+            value: None,
         });
         self
     }
@@ -653,7 +767,8 @@ impl ReplicationRegistry {
     /// field values arrive — see [`RowOps`].
     pub fn register<T: crate::Component + Default>(&mut self) -> SchemaBuilder<T> {
         SchemaBuilder {
-            component_type: crate::component::component_id::<T>(),
+            // Registered, so that it can be inserted without its type.
+            component_type: crate::component::register_component::<T>(),
             fields: Vec::new(),
             row_ops: RowOps {
                 new_column: || Box::new(crate::component::Column::<T>::new()),
@@ -664,6 +779,7 @@ impl ReplicationRegistry {
                         .expect("push_default: column type mismatch — RowOps is generated per-T at register::<T>() time");
                     col.data.push(T::default());
                 },
+                new_value: || Box::new(T::default()),
             },
             _phantom: PhantomData,
         }
@@ -691,7 +807,7 @@ pulsar_boundary::boundary! {
         ///     `field_count: u32`
         ///     for each field:
         ///       `field_index: u32`
-        ///       `encoding: u8`    — 0=Pod,1=Serialized,2=GpuHandle,3=DeltaCompressed,4=Event,5=Opaque
+        ///       `encoding: u8`    — 0=Pod,1=Serialized,2=GpuHandle,3=Quantized,4=Event,5=Opaque,6=Position
         ///       `condition: u8`   — 0=Always,1=OwnerOnly,2=SkipOwner,3=SimulatedOnly,4=AutonomousOnly,
         ///                           5=InitialOnly,6=ServerAuthority,7=ClientAuthority,8=ServerToClient,
         ///                           9=ClientToServer,10=Multicast
@@ -704,75 +820,6 @@ pulsar_boundary::boundary! {
 }
 
 impl Default for ReplicationRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The actual "XOR-diff from the last acknowledged value" behavior this
-/// module's doc describes for [`ReplicationEncoding::DeltaCompressed`].
-///
-/// [`encode_field_value`]/[`decode_field_value`]'s `DeltaCompressed` arm is
-/// stateless — a plain function has nowhere to keep "what did this
-/// connection last see for this field", so it can only LEB128-compact the
-/// *absolute* value. `DeltaCompressor` is the missing piece: one instance
-/// per connection, caching the last value seen per `(Entity, ComponentId,
-/// field_index)` slot, so a value that hasn't changed much since last time
-/// XORs down to mostly zero bytes before LEB128 encoding — which is what
-/// actually makes "slowly-changing values (health, cooldown, ammo)" cheap
-/// to replicate every frame, the scenario this encoding mode exists for.
-///
-/// # Symmetry requirement
-///
-/// The sender's and receiver's caches must stay in lock-step: every value
-/// the sender encoded (in order) must be decoded by the receiver in the
-/// same order for the XOR history to line up — a dropped/reordered
-/// `DeltaCompressed` update will desync the two caches and corrupt every
-/// subsequent value for that slot until [`Self::acknowledge`] or
-/// [`Self::forget`] re-synchronizes them (e.g. after applying a full
-/// [`Snapshot`] resync). This is exactly why the module doc frames the
-/// encoding as diffing against the last *acknowledged* value, not simply
-/// the last value sent — a real transport should only let `encode` advance
-/// the cache once the peer has actually confirmed receipt, and call
-/// [`Self::acknowledge`] explicitly rather than relying on `encode`'s
-/// (loss-unaware) default of advancing on every call. `Delta`/`Reconciler`
-/// intentionally don't do this bookkeeping for you — see the module's
-/// "SceneDB does NOT own transport" tenet.
-pub struct DeltaCompressor {
-    #[doc(hidden)] pub last: HashMap<(Entity, ComponentId, u32), Vec<u8>>,
-}
-
-pulsar_boundary::boundary! {
-    #[doc(hidden)]
-    pub struct DeltaCompressorReplicationFns via (crate::boundary::api().replication_deltacompressor);
-    impl DeltaCompressor {
-        pub fn new() -> DeltaCompressor;
-        /// Encode `value_bytes` as an XOR-diff against the cached value for
-        /// `key` (an implicit all-zero baseline if `key` has never been seen),
-        /// then advances the cache to `value_bytes` — see the type-level doc's
-        /// "Symmetry requirement" for why that auto-advance is only correct
-        /// against a reliable, in-order channel.
-        pub fn encode(&mut self, key: (Entity, ComponentId, u32), value_bytes: &[u8], buf: &mut Vec<u8>);
-        /// Decode a value `encode` produced, XOR-ing the transmitted diff back
-        /// against this cache's last value for `key`, then advancing the cache
-        /// to the result — the mirror image of `encode`, so a sender/receiver
-        /// pair that call these in the same order for the same key reconstruct
-        /// the same sequence of absolute values.
-        pub fn decode(&mut self, key: (Entity, ComponentId, u32), data: &[u8], value_bytes: &mut [u8]) -> ErrorCode;
-        /// Explicitly set the cached "last acknowledged" value for `key`
-        /// without going through `encode`/`decode` — e.g. once a full
-        /// [`Snapshot`] resync establishes a fresh baseline both peers now
-        /// agree on, or once a real transport's ack for a specific `encode`
-        /// call actually arrives (see the type-level doc's symmetry caveat).
-        pub fn acknowledge(&mut self, key: (Entity, ComponentId, u32), value_bytes: &[u8]);
-        /// Forget the cached value for `key` (e.g. the entity despawned, or the
-        /// slot is known to have desynced) — the next `encode`/`decode` for a
-        /// reused key starts fresh against an implicit all-zero baseline.
-        pub fn forget(&mut self, key: (Entity, ComponentId, u32));
-    }
-}
-
-impl Default for DeltaCompressor {
     fn default() -> Self {
         Self::new()
     }
@@ -1465,7 +1512,6 @@ impl Default for CpuSimulateWitness {
     assert_send_sync::<RelevanceSet>();
     assert_send_sync::<Reconciler>();
     assert_send_sync::<EntityCellMap>();
-    assert_send_sync::<DeltaCompressor>();
 };
 
 pulsar_boundary::boundary! {

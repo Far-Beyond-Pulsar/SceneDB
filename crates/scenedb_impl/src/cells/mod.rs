@@ -13,6 +13,7 @@ mod publisher;
 mod values;
 mod viewer;
 mod wire;
+pub mod world;
 
 /// In a datagram, the diff of a segment's block goes by the segment's number, and its values by that plus this.
 const VALUES: u32 = MAX_SEGMENTS as u32;

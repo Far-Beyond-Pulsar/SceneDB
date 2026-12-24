@@ -2,12 +2,12 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{
     parse::{Parse, ParseStream},
-    DeriveInput, Ident, Token,
+    DeriveInput, Ident, Lit, Token,
 };
 
 /// Known `ReplicationEncoding` variant names the derive can emit directly.
 /// `Opaque` is deliberately excluded — see [`ReplicateAttr::parse`]'s check.
-const VALID_ENCODINGS: &[&str] = &["Pod", "Serialized", "GpuHandle", "DeltaCompressed", "Event"];
+const VALID_ENCODINGS: &[&str] = &["Pod", "Serialized", "GpuHandle", "Quantized", "Position", "Event"];
 
 /// Known `ReplicationCondition` variant names.
 const VALID_CONDITIONS: &[&str] = &[
@@ -37,6 +37,10 @@ struct ReplicateAttr {
     /// only accepted) alongside `encoding = Event`; overrides the default
     /// `ReliableOrdered`.
     event_channel: Option<Ident>,
+    /// `step = 0.01`: what a value of `Quantized` or `Position` is rounded to.
+    step: Option<Lit>,
+    /// `wrap = 360.0`: where an angle of `Quantized` starts over.
+    wrap: Option<Lit>,
 }
 
 impl Parse for ReplicateAttr {
@@ -44,10 +48,22 @@ impl Parse for ReplicateAttr {
         let mut encoding: Option<Ident> = None;
         let mut condition: Option<Ident> = None;
         let mut event_channel: Option<Ident> = None;
+        let (mut step, mut wrap) = (None, None);
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             let _: Token![=] = input.parse()?;
+            if key == "step" || key == "wrap" {
+                let value: Lit = input.parse()?;
+                if !matches!(value, Lit::Float(_) | Lit::Int(_)) {
+                    return Err(syn::Error::new(value.span(), format!("`{key}` is a number")));
+                }
+                *(if key == "step" { &mut step } else { &mut wrap }) = Some(value);
+                if !input.is_empty() {
+                    let _: Token![,] = input.parse()?;
+                }
+                continue;
+            }
             let value: Ident = input.parse()?;
             let val_str = value.to_string();
 
@@ -85,7 +101,7 @@ impl Parse for ReplicateAttr {
                         key.span(),
                         format!(
                             "unknown `#[replicate(...)]` key `{other}` — expected `encoding`, \
-                             `condition`, or `event_channel`",
+                             `condition`, `event_channel`, `step`, or `wrap`",
                         ),
                     ));
                 }
@@ -109,16 +125,24 @@ impl Parse for ReplicateAttr {
             }
         }
 
-        Ok(ReplicateAttr { encoding, condition, is_event, event_channel })
+        let rounded = encoding == "Quantized" || encoding == "Position";
+        if rounded && step.is_none() {
+            return Err(syn::Error::new(encoding.span(), format!("`encoding = {encoding}` needs a `step`, such as `step = 0.01`")));
+        }
+        if let Some(step) = step.as_ref().filter(|_| !rounded) {
+            return Err(syn::Error::new(step.span(), "`step` is only valid alongside `encoding = Quantized` or `Position`"));
+        }
+        if let Some(wrap) = wrap.as_ref().filter(|_| encoding != "Quantized") {
+            return Err(syn::Error::new(wrap.span(), "`wrap` is only valid alongside `encoding = Quantized`"));
+        }
+
+        Ok(ReplicateAttr { encoding, condition, is_event, event_channel, step, wrap })
     }
 }
 
 struct FieldInfo {
     ident: Ident,
-    encoding: Ident,
-    condition: Ident,
-    is_event: bool,
-    event_channel: Option<Ident>,
+    attr: ReplicateAttr,
 }
 
 pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
@@ -152,13 +176,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         }
         let Some(parsed) = parsed else { continue };
 
-        field_infos.push(FieldInfo {
-            ident,
-            encoding: parsed.encoding,
-            condition: parsed.condition,
-            is_event: parsed.is_event,
-            event_channel: parsed.event_channel,
-        });
+        field_infos.push(FieldInfo { ident, attr: parsed });
     }
 
     if field_infos.is_empty() {
@@ -169,11 +187,12 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         .iter()
         .map(|f| {
             let field_name = f.ident.to_string();
-            let encoding_ident = &f.encoding;
-            let condition_ident = &f.condition;
+            let encoding_ident = &f.attr.encoding;
+            let condition_ident = &f.attr.condition;
 
-            if f.is_event {
+            if f.attr.is_event {
                 let channel_ident = f
+                    .attr
                     .event_channel
                     .clone()
                     .unwrap_or_else(|| Ident::new("ReliableOrdered", f.ident.span()));
@@ -191,12 +210,26 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 // `Option<T>` out of the box; anything else needs a manual
                 // `impl Replicable` (see that trait's doc).
                 let field_ident = &f.ident;
+                let (method, encoding) = match (&f.attr.step, &f.attr.wrap) {
+                    (Some(step), _) if encoding_ident == "Position" => {
+                        (quote!(numbers), quote!(::pulsar_scenedb::ReplicationEncoding::Position { step: #step as f64 }))
+                    }
+                    (Some(step), wrap) => {
+                        let wrap = match wrap {
+                            Some(wrap) => quote!(::core::option::Option::Some(#wrap as f64)),
+                            None => quote!(::core::option::Option::None),
+                        };
+                        let number = quote!(::pulsar_scenedb::cells::Number { step: #step as f64, wrap: #wrap });
+                        (quote!(numbers), quote!(::pulsar_scenedb::ReplicationEncoding::Quantized(#number)))
+                    }
+                    (None, _) => (quote!(field), quote!(::pulsar_scenedb::ReplicationEncoding::#encoding_ident)),
+                };
                 quote! {
-                    .field(
+                    .#method(
                         #field_name,
                         |c: &Self| &c.#field_ident,
                         |c: &mut Self| &mut c.#field_ident,
-                        ::pulsar_scenedb::ReplicationEncoding::#encoding_ident,
+                        #encoding,
                         ::pulsar_scenedb::ReplicationCondition::#condition_ident,
                     )
                 }

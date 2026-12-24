@@ -11,7 +11,7 @@ struct TestComp {
     #[replicate(encoding = Pod, condition = Always)]
     pos: [f32; 3],
 
-    #[replicate(encoding = DeltaCompressed, condition = SimulatedOnly)]
+    #[replicate(encoding = Quantized, step = 0.5, condition = SimulatedOnly)]
     health: f32,
 
     #[replicate(encoding = Event, condition = Multicast)]
@@ -27,7 +27,7 @@ fn replicate_derive_registers_schema() {
     let schema = registry.schema(cid).unwrap();
     assert_eq!(schema.fields.len(), 3);
     assert!(matches!(schema.fields[0].encoding, ReplicationEncoding::Pod));
-    assert!(matches!(schema.fields[1].encoding, ReplicationEncoding::DeltaCompressed));
+    assert!(matches!(schema.fields[1].encoding, ReplicationEncoding::Quantized(number) if number.step == 0.5));
     assert!(matches!(schema.fields[2].encoding, ReplicationEncoding::Event));
     assert_eq!(schema.fields[2].event_channel, Some(EventChannel::ReliableOrdered));
 }
