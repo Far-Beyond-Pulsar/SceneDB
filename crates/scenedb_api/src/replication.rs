@@ -902,9 +902,20 @@ pub struct ChangeTracker {
     /// only wants "has the world changed since I last looked?" -- an idle-frame
     /// check, a panel refresh -- compares two values instead of draining.
     #[doc(hidden)] pub revision: u64,
+    /// Whether what happened is kept until it is drained. Without it only
+    /// [`Self::revision`] counts; see [`Self::counting`].
+    #[doc(hidden)] pub history: bool,
 }
 
 impl ChangeTracker {
+    /// A tracker that counts mutations and keeps none of them, so there is
+    /// nothing to drain: for a world whose readers ask only whether it changed
+    /// ([`Self::revision`]). A world written thousands of times a frame pays a
+    /// list entry and a lookup for each write otherwise.
+    pub fn counting() -> Self {
+        Self { history: false, ..Self::new() }
+    }
+
     /// Monotonic mutation counter; see the `revision` field.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -972,6 +983,11 @@ pub struct SharedChangeTracker(
 );
 
 impl SharedChangeTracker {
+    /// Wraps a [`ChangeTracker::counting`].
+    pub fn counting() -> Self {
+        Self::from_tracker(ChangeTracker::counting())
+    }
+
     /// Record a shared write without the tracker's lock: mark it, and let the
     /// next [`Self::lock`] (every drain and `revision` takes it) fold the marks
     /// in. The caller has issued a `SeqCst` fence after storing the value.
