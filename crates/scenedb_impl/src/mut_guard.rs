@@ -71,6 +71,7 @@ impl MutHooksMutGuardImpl for MutHooks {
                 counts: std::sync::Arc::clone(sources.handle_counts),
                 captured,
                 collect,
+                holder: (entity, component_id),
             }
         });
         Self {
@@ -180,6 +181,7 @@ impl HandleHookMutGuardImpl for HandleHook {
             self.collect,
             &self.captured,
             current_value,
+            self.holder,
         );
     }
 

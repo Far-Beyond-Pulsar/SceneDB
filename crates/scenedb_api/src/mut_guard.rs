@@ -114,6 +114,7 @@ unsafe impl Sync for ValuePtr {}
     /// Old values, field-declaration order (the collector's contract).
     #[doc(hidden)] pub captured: Vec<crate::handle_ledger::HandleId>,
     #[doc(hidden)] pub collect: crate::handle_ledger::CollectHandlesFn,
+    #[doc(hidden)] pub holder: crate::handle_ledger::Holder,
 }
 
 pulsar_boundary::boundary! {
