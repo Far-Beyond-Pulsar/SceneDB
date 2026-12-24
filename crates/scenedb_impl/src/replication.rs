@@ -993,17 +993,22 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
             events: Vec::new(),
             frame: 0,
             revision: 0,
+            history: true,
         }
     }
 
      fn imp_record_spawn(&mut self, entity: Entity) {
         self.revision = self.revision.wrapping_add(1);
-        self.spawned.push(entity);
+        if self.history {
+            self.spawned.push(entity);
+        }
     }
 
      fn imp_record_despawn(&mut self, entity: Entity) {
         self.revision = self.revision.wrapping_add(1);
-        self.despawned.push(entity);
+        if self.history {
+            self.despawned.push(entity);
+        }
     }
 
     /// Records that `component_type` stopped existing on `entity` --
@@ -1011,7 +1016,9 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
     /// unambiguous list rather than folded into [`Self::record_component_change`].
      fn imp_record_component_removal(&mut self, entity: Entity, component_type: ComponentId) {
         self.revision = self.revision.wrapping_add(1);
-        self.component_removals.push((entity, component_type));
+        if self.history {
+            self.component_removals.push((entity, component_type));
+        }
     }
 
     /// Drains every `(entity, component_type)` removal recorded since the
@@ -1032,6 +1039,9 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
         field_bytes: Vec<u8>,
     ) {
         self.revision = self.revision.wrapping_add(1);
+        if !self.history {
+            return;
+        }
         // Find existing ComponentDelta for this entity+component, or create one.
         let next = self.component_changes.len();
         let at = *self.change_index.entry((entity, component_type)).or_insert(next);
@@ -1059,7 +1069,9 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
 
      fn imp_record_event(&mut self, event: ReplicatedEvent) {
         self.revision = self.revision.wrapping_add(1);
-        self.events.push(event);
+        if self.history {
+            self.events.push(event);
+        }
     }
 
      fn imp_drain(

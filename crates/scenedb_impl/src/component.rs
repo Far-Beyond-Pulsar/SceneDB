@@ -4,6 +4,8 @@ pub use pulsar_scenedb::component::*;
 use crate::imps::*;
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::runtime::runtime;
 
@@ -14,10 +16,31 @@ use crate::runtime::runtime;
 // layout, so every statically linked copy of this crate agrees on them.
 
 thread_local! {
-    /// Per-thread cache: maps TypeId â†’ ComponentId.  Rebuilt lazily on
-    /// first access per type per thread.  Uses a plain Vec and linear scan
-    /// because the number of component types is tiny (typically < 32).
-    static CID_CACHE: RefCell<Vec<(TypeId, ComponentId)>> = const { RefCell::new(Vec::new()) };
+    /// Per-thread cache of the ids, filled on the first access to a type from
+    /// the thread. Every typed read and write asks it, in a process with
+    /// hundreds of component types.
+    static CID_CACHE: RefCell<HashMap<TypeId, ComponentId, BuildHasherDefault<TypeIdHasher>>> =
+        RefCell::default();
+}
+
+/// A [`TypeId`] is a hash already: its own bits are the key.
+#[derive(Default)]
+struct TypeIdHasher(u64);
+
+impl Hasher for TypeIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, bits: u64) {
+        self.0 = bits;
+    }
 }
 
 
@@ -34,18 +57,12 @@ pub fn component_id<T: 'static>() -> ComponentId {
 
 fn component_id_of(tid: TypeId, name: &'static str, size: usize, align: usize) -> ComponentId {
     // Fast path: thread-local, no synchronization.
-    if let Some(cid) = CID_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|&&(t, _)| t == tid)
-            .map(|&(_, c)| c)
-    }) {
+    if let Some(cid) = CID_CACHE.with(|cache| cache.borrow().get(&tid).copied()) {
         return cid;
     }
     // Slow path: register with the process's runtime, then cache locally.
     let cid = (runtime().component_id)(tid, name, size, align);
-    CID_CACHE.with(|cache| cache.borrow_mut().push((tid, cid)));
+    CID_CACHE.with(|cache| cache.borrow_mut().insert(tid, cid));
     cid
 }
 

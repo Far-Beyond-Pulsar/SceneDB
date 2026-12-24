@@ -239,3 +239,30 @@ fn tracked_methods_record_into_the_attached_tracker_not_their_own_external_one_w
     assert_eq!(delta_attached.spawned.len(), 1);
     assert_eq!(delta_attached.component_deltas.len(), 1);
 }
+
+#[test]
+fn a_counting_tracker_counts_every_write_and_keeps_none() {
+    let mut world = World::new();
+    let tracker = SharedChangeTracker::counting();
+    world.attach_change_tracker(tracker.clone());
+
+    let mut last = tracker.lock().revision();
+    let mut counted = |what: &str| {
+        let now = tracker.lock().revision();
+        assert!(now > last, "{what} counts");
+        last = now;
+    };
+    let e = world.spawn();
+    counted("a spawn");
+    world.insert(e, Health(100));
+    counted("an insert");
+    world.get_mut::<Health>(e).expect("alive").0 = 50;
+    counted("a write");
+    world.remove::<Health>(e);
+    counted("a removal");
+    world.despawn(e);
+    counted("a despawn");
+
+    let delta = tracker.drain_with_world(&world);
+    assert!(delta.spawned.is_empty() && delta.component_deltas.is_empty(), "nothing is kept");
+}
