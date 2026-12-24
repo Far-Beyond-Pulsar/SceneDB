@@ -17,6 +17,7 @@
 //! Implemented for tuples `(A,)` through `(A, B, C, D, E, F, G, H)`.
 //!
 //! ```
+//! # scenedb_impl::install_static();
 //! use pulsar_scenedb::World;
 //! # struct Pos(f32, f32, f32);
 //! # struct Vel(f32, f32, f32);
