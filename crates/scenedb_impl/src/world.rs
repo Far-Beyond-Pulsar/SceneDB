@@ -1718,9 +1718,6 @@ impl InsertSource for ErasedInsert {
     fn value_ptr(&self) -> *const () {
         &*self.value as *const (dyn Any + Send + Sync) as *const ()
     }
-    fn value_size(&self) -> usize {
-        std::mem::size_of_val(&*self.value)
-    }
     fn new_column(&self) -> Box<dyn ErasedColumn> {
         (self.info.new_column)()
     }
