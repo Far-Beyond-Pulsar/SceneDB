@@ -39,6 +39,7 @@ pub mod residency;
 pub mod bundle;
 pub mod cell;
 pub mod cell_type;
+pub mod cells;
 pub mod change_journal;
 pub mod object_subscriptions;
 #[cfg(feature = "reflection")]

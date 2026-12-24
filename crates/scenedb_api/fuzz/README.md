@@ -13,6 +13,7 @@ fixed seed would ever generate, guided by code coverage.
 | `handshake_from_bytes` | `ReplicationRegistry::from_handshake` — the once-per-connection schema exchange |
 | `replicable_decode` | Every built-in `Replicable::replicate_decode` impl (`String`, `Vec<T>`, `Option<T>`, `[f32; N]`, Pod scalars) |
 | `delta_apply` | The full pipeline: decode a `Delta`, then `apply` it to a real `World` — catches bugs `Delta::from_bytes` alone can't (adversarial-but-well-formed content reaching the archetype/column machinery) |
+| `cells_read` | `cells::Mirror::read`: the datagrams of a small world, changed, cut off or replaced on their way to the client |
 
 ## Running
 
@@ -45,4 +46,4 @@ cargo +nightly fuzz run delta_apply -- -max_total_time=300
 cargo +nightly fuzz add my_target_name
 ```
 then edit `fuzz_targets/my_target_name.rs` and wire it into `Cargo.toml`'s
-`[[bin]]` list the same way the existing four are.
+`[[bin]]` list the same way the existing ones are.

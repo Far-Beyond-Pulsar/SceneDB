@@ -16,6 +16,7 @@ pub(crate) static API: pulsar_scenedb::boundary::Api = pulsar_scenedb::boundary:
     cell_type_celltype: crate::cell_type::API_CELL_TYPE_CELLTYPE,
     cell_type_registeredcelltype_debug: crate::cell_type::API_CELL_TYPE_REGISTEREDCELLTYPE_DEBUG,
     cell_type_registeredcelltype: crate::cell_type::API_CELL_TYPE_REGISTEREDCELLTYPE,
+    cells_free: crate::cells::API_CELLS_FREE,
     change_journal_componentchangekind: crate::change_journal::API_CHANGE_JOURNAL_COMPONENTCHANGEKIND,
     change_journal_changejournals_default: crate::change_journal::API_CHANGE_JOURNAL_CHANGEJOURNALS_DEFAULT,
     change_journal_free: crate::change_journal::API_CHANGE_JOURNAL_FREE,

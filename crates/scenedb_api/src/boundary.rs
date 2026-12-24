@@ -19,6 +19,7 @@ pulsar_boundary::load! {
         pub cell_type_celltype: crate::cell_type::CellTypeCellTypeFns,
         pub cell_type_registeredcelltype_debug: crate::cell_type::RegisteredCellTypeDebugFns,
         pub cell_type_registeredcelltype: crate::cell_type::RegisteredCellTypeCellTypeFns,
+        pub cells_free: crate::cells::CellsFreeFns,
         pub change_journal_componentchangekind: crate::change_journal::ComponentChangeKindChangeJournalFns,
         pub change_journal_changejournals_default: crate::change_journal::ChangeJournalsDefaultFns,
         pub change_journal_free: crate::change_journal::ChangeJournalFreeFns,
