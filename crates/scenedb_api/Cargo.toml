@@ -31,6 +31,8 @@ serde_json        = { workspace = true, optional = true }
 inventory         = "0.3"
 serde             = { workspace = true, optional = true }
 ahash             = "0.8"
+# Derived files and native assets read where they lie (`shared_slice`).
+memmap2           = "0.9"
 profiling         = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
 # No library of its own is named for wgpu: where a library below already holds it (the editor, where
 # reflection_dylib's `gpui` brings the UI framework's) it is taken from there, and in a game it is linked
@@ -45,6 +47,10 @@ wgpu              = { version = "31", features = ["vulkan", "vulkan-portability"
 # used it directly, pre-re-export); still exercised by those, so this is a
 # promotion, not a new relationship.
 pulsar_scenedb_derive = { path = "../pulsar_scenedb_derive", default-features = false }
+
+# Whether a file is on a local disk, before it is mapped.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rand = "0.8"

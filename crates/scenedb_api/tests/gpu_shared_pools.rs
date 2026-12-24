@@ -264,6 +264,56 @@ fn one_id_with_different_bytes_in_two_scenes_is_two_ranges() {
     );
 }
 
+/// Every scene showing one mapped mesh hands over the same slice, which is
+/// hashed for the first of them only.
+#[test]
+fn a_slice_another_scene_read_is_known_by_id_and_address() {
+    use pulsar_scenedb::gpu::shared_pool::{known_fingerprint, SharedRange};
+
+    let mut interns = std::collections::BTreeMap::new();
+    let range = VarLenHandle::default();
+    for (id, fingerprint, source) in [(1, 7, (64, 3)), (1, 8, (128, 3)), (2, 9, (64, 3))] {
+        interns.insert(
+            (HandleId(id), fingerprint, 3),
+            SharedRange {
+                range,
+                holders: 1,
+                source,
+            },
+        );
+    }
+    let known = |id, source| known_fingerprint(&interns, HandleId(id), source);
+    assert_eq!(known(1, (64, 3)), Some(7));
+    assert_eq!(known(1, (128, 3)), Some(8));
+    assert_eq!(known(2, (64, 3)), Some(9));
+    assert_eq!(known(2, (128, 3)), None);
+    assert_eq!(known(3, (64, 3)), None);
+}
+
+/// A freed slice's address is soon another's: other bytes there are not taken
+/// for the ones hashed before.
+#[test]
+fn other_bytes_at_a_known_address_are_their_own_range() {
+    let gpu = test_device();
+    let (mut world_a, store_a) = scene(&gpu);
+    let (mut world_b, store_b) = scene(&gpu);
+    let a = place(&mut world_a, 1, &[10, 11, 12]);
+    let slice: Arc<Vec<u32>> = Arc::new(vec![10, 11, 12]);
+    let b = world_b.spawn();
+    world_b.insert(b, mesh(1, &slice));
+    // B lets go and comes back with other bytes, wherever they land.
+    world_b.despawn(b);
+    let b = place(&mut world_b, 1, &[20, 21, 22]);
+    assert_eq!(
+        read(&gpu, &store_b, vertex_key(), range(&store_b, b)),
+        [20, 21, 22]
+    );
+    assert_eq!(
+        read(&gpu, &store_a, vertex_key(), range(&store_a, a)),
+        [10, 11, 12]
+    );
+}
+
 #[test]
 fn growth_by_one_scene_rebinds_the_other() {
     let gpu = test_device();
@@ -367,4 +417,88 @@ fn a_shared_pool_is_counted_once_and_goes_with_its_last_store() {
     assert_eq!(pools(), 1, "the other store still holds it");
     drop((held_b, b, store_b));
     assert_eq!(pools(), 0, "freed with the last store");
+}
+
+/// A bind group kept by something that draws nothing for a while.
+static KEPT: std::sync::Mutex<Option<(wgpu::Buffer, wgpu::BindGroup)>> =
+    std::sync::Mutex::new(None);
+
+/// Growth tells who keeps bind groups, and the old buffers go: none of them is
+/// left once the holder let go, though it never drew again.
+#[test]
+fn a_grown_pool_leaves_one_buffer_when_its_holders_are_told() {
+    let gpu = test_device();
+    let store = new_store(&gpu);
+    let key = BufferKey::of("shared90_replaced");
+    let pool = store.register_shared_interned_var_len_gpu_pool::<u32>(key, 1 << 16, &gpu.0);
+    pulsar_scenedb::gpu::on_buffer_replaced(|old| {
+        let mut kept = KEPT.lock().unwrap();
+        if kept.as_ref().is_some_and(|(buffer, _)| buffer == old) {
+            *kept = None;
+        }
+    });
+    let layout = gpu.0.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let mut leases = Vec::new();
+    let first = store.resolve_buffer_handle(key).unwrap().epoch;
+    for step in 0..4u128 {
+        let buffer = store.resolve_buffer_handle(key).unwrap().buffer;
+        let group = gpu.0.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        *KEPT.lock().unwrap() = Some((buffer, group));
+        let data = vec![step as u32; 1 << (16 + step)];
+        leases.push(pool.acquire_shared(&gpu.1, HandleId(1 + step), &data).unwrap());
+    }
+    assert!(store.resolve_buffer_handle(key).unwrap().epoch >= first + 3, "it grew");
+    gpu.0.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let Some(report) = gpu.0.generate_allocator_report() else {
+        return;
+    };
+    let live = report
+        .allocations
+        .iter()
+        .filter(|allocation| allocation.name.contains("shared90_replaced"))
+        .count();
+    assert_eq!(live, 1);
+}
+
+/// A pool told what is coming makes room for it in one growth, and grows by its
+/// steps again once that is written.
+#[test]
+fn a_pool_grows_once_to_what_was_announced() {
+    let gpu = test_device();
+    let store = new_store(&gpu);
+    let key = BufferKey::of("shared90_expected");
+    let pool = store.register_shared_interned_var_len_gpu_pool::<u32>(key, 16, &gpu.0);
+    let epoch = || store.resolve_buffer_handle(key).unwrap().epoch;
+    let before = epoch();
+    pool.underlying().expect(100 * 1000);
+    assert_eq!(epoch(), before, "nothing is allocated for an announcement");
+    let data: Vec<Vec<u32>> = (0..100u32).map(|at| vec![at; 1000]).collect();
+    let mut leases = Vec::new();
+    for (at, data) in data.iter().enumerate() {
+        leases.push(pool.acquire_shared(&gpu.1, HandleId(1 + at as u128), data).unwrap());
+    }
+    assert_eq!(epoch(), before + 1, "one growth for the hundred");
+    assert_eq!(pool.underlying().capacity(), 100 * 1000);
+    pool.underlying().expect(0);
+    leases.push(pool.acquire_shared(&gpu.1, HandleId(500), &[1; 8]).unwrap());
+    assert!(pool.underlying().capacity() > 100 * 1000 + 8);
 }

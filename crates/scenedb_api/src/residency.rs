@@ -334,6 +334,21 @@ impl<T: Send + Sync + 'static> Residency<T> {
         self.resident_value().is_some()
     }
 
+    /// Lets go of the value now, for data that will not be needed soon or that
+    /// is cheap to have again (a mapped file): the next [`Self::get`] rebuilds
+    /// it. Not counted as an eviction.
+    pub fn release(&self) {
+        let value = self
+            .inner
+            .value
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        lock().remove(self.inner.id);
+        // Dropped with no lock held.
+        drop(value);
+    }
+
     #[doc(hidden)] pub fn resident_value(&self) -> Option<Arc<T>> {
         self.inner
             .value

@@ -74,6 +74,23 @@ fn a_value_in_use_survives_its_own_eviction() {
 }
 
 #[test]
+fn a_released_value_is_given_back_at_once_and_rebuilt_when_asked_for() {
+    let _turn = SERIAL.lock().unwrap();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let a = blob(300, &builds);
+    a.release();
+    a.get().unwrap();
+    let before = residency_stats();
+    a.release();
+    let after = residency_stats();
+    assert!(!a.is_resident());
+    assert_eq!(after.resident_bytes, before.resident_bytes - 300);
+    assert_eq!(after.evictions, before.evictions);
+    a.get().unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn one_value_over_the_whole_budget_is_still_kept() {
     let _turn = SERIAL.lock().unwrap();
     set_residency_budget(100);

@@ -198,6 +198,9 @@ pub use crate::spatial::InstanceInfo;
 
 #[doc(hidden)] pub mod scene_store;
 
+mod replaced_buffers;
+pub use replaced_buffers::{on_buffer_replaced, ReplacedHook};
+
 #[doc(hidden)] pub mod shared_pool;
 
 pub mod shared_textures;

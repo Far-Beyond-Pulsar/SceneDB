@@ -37,6 +37,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use crate::shared_slice::SharedSlice;
+
 /// Process-wide cache settings and counters, reached through the asset
 /// registries so every statically linked copy of this crate shares them.
 #[derive(Default)]
@@ -49,6 +51,17 @@ use std::time::SystemTime;
     #[doc(hidden)] pub errors: u64,
     /// Makes temporary file names unique within the process.
     #[doc(hidden)] pub temp: u64,
+    /// The most the files may take ([`set_derived_cache_limit`]).
+    #[doc(hidden)] pub limit: Option<u64>,
+    /// What the files took when last counted and what was written since;
+    /// `None` until they are counted.
+    #[doc(hidden)] pub on_disk: Option<u64>,
+    /// Prune when `on_disk` passes this.
+    #[doc(hidden)] pub prune_past: u64,
+    /// A thread is pruning.
+    #[doc(hidden)] pub pruning: bool,
+    /// The disk ran short once, and it was said.
+    #[doc(hidden)] pub told_short_of_space: bool,
 }
 
 /// Counters since the process started, for diagnostics.
@@ -63,6 +76,16 @@ pub struct DerivedStats {
     /// Cache files that could not be read or written (the request still
     /// succeeded by building).
     pub errors: u64,
+}
+
+/// Keeps the cache within `bytes` while it is written to: the write that takes
+/// it past them deletes the least recently used files, on the thread that
+/// wrote, down to a sixteenth below. `None` (the default) prunes only in
+/// [`prune_derived_cache`].
+pub fn set_derived_cache_limit(bytes: Option<u64>) {
+    let mut state = state();
+    state.limit = bytes;
+    state.on_disk = None;
 }
 
 /// What to derive: the kind, the source, and everything else the result
@@ -88,14 +111,49 @@ pub fn derive_cached(
     request: &DerivedRequest,
     build: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
+    derive_with(request, build, read_cached, |payload, _| payload)
+}
+
+/// [`derive_cached`], with the payload left in its cache file and mapped
+/// rather than read into memory: only what is read of it is loaded, and it
+/// takes no memory of the process ([`crate::shared_slice`]). It starts at an offset
+/// aligned to 32 bytes. On the heap where files are not mapped, or when no
+/// cache directory is set.
+pub fn derive_mapped(
+    request: &DerivedRequest,
+    build: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<SharedSlice<u8>, String> {
+    derive_with(
+        request,
+        build,
+        |path, key, version| {
+            map_cached(path, key, version)
+                .or_else(|| read_cached(path, key, version).map(SharedSlice::from))
+        },
+        |payload, written| {
+            written
+                .and_then(|(path, key)| map_cached(path, key, request.version))
+                .unwrap_or_else(|| payload.into())
+        },
+    )
+}
+
+/// The cached payload as `read` takes it from its file, or the built one as
+/// `keep` holds it, given the file it was written to (`None` when it was not).
+fn derive_with<P: std::ops::Deref<Target = [u8]>>(
+    request: &DerivedRequest,
+    build: impl FnOnce() -> Result<Vec<u8>, String>,
+    read: impl FnOnce(&Path, u128, u32) -> Option<P>,
+    keep: impl FnOnce(Vec<u8>, Option<(&Path, u128)>) -> P,
+) -> Result<P, String> {
     let Some(dir) = derived_cache_dir() else {
-        return build();
+        return Ok(keep(build()?, None));
     };
     let (length, modified) = source_stamp(request.source)?;
     let key = key_of(request, length, modified);
     let path = file_of(&dir, request.kind, key);
 
-    if let Some(payload) = read_cached(&path, key, request.version) {
+    if let Some(payload) = read(&path, key, request.version) {
         // Recently used files are the last to be pruned.
         if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
             let _ = file.set_modified(SystemTime::now());
@@ -113,13 +171,18 @@ pub fn derive_cached(
         state.temp
     };
     let written = write_cached(&path, key, request.version, &payload, unique);
-    let mut state = state();
-    state.misses += 1;
-    match written {
-        Ok(()) => state.bytes_written += payload.len() as u64,
-        Err(_) => state.errors += 1,
+    {
+        let mut state = state();
+        state.misses += 1;
+        match &written {
+            Ok(()) => state.bytes_written += payload.len() as u64,
+            Err(_) => state.errors += 1,
+        }
     }
-    Ok(payload)
+    if written.is_ok() {
+        wrote(payload.len() as u64);
+    }
+    Ok(keep(payload, written.is_ok().then_some((path.as_path(), key))))
 }
 
 /// Byte ranges `(offset, length)` of the derived payload of `request`, read from its cache file
@@ -166,6 +229,8 @@ pulsar_boundary::boundary! {
         pub fn file_of(dir: &Path, kind: &str, key: u128) -> PathBuf;
         #[doc(hidden)]
         pub fn read_cached(path: &Path, key: u128, version: u32) -> Option<Vec<u8>>;
+        #[doc(hidden)]
+        pub fn map_cached(path: &Path, key: u128, version: u32) -> Option<SharedSlice<u8>>;
         /// Ranges `(offset, length)` of a cache file's payload, read without the rest of it
         /// ([`derived_ranges`] is the call for a request).
         #[doc(hidden)]
@@ -176,6 +241,9 @@ pulsar_boundary::boundary! {
         /// `max_bytes`. Recency is the file's modification time, which [`derive_cached`]
         /// refreshes on every hit.
         pub fn prune_derived_cache(max_bytes: u64) -> std::io::Result<PruneReport>;
+        /// `bytes` were written to the cache: prunes it past its limit.
+        #[doc(hidden)]
+        pub fn wrote(bytes: u64);
         /// Delete the cached result for `request`, if there is one. For a caller that
         /// finds a payload it cannot use (a format the cache's own checks cannot
         /// judge): the next [`derive_cached`] builds a fresh one.
