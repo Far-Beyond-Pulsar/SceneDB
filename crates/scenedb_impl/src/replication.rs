@@ -41,7 +41,8 @@
 //! | `Pod` | `sizeof(T)` bytes, direct memcpy | Simple value types — transforms, stats, enums. Default for anything implementing `Pod`. Schema negotiated once at handshake. |
 //! | `Serialized` | Variable | Reflection-based via `EngineClass`. For blueprint/visual-scripting components. |
 //! | `GpuHandle` | `sizeof(Handle)` = 8 B | Mesh references, texture handles, buffer bindings. Only the registry index travels; the GPU resource is loaded independently by the asset system. |
-//! | `DeltaCompressed` | Small, variable | Slowly-changing values (health, cooldown, ammo). XOR-diff from the last acknowledged value, then LEB128 encoded — the stateful [`DeltaCompressor`] implements this; the standalone [`encode_field_value`]/[`decode_field_value`] helpers only do the stateless LEB128-of-the-absolute-value half (no cache to diff against). |
+//! | `Quantized` | The bytes that changed | Numbers that are fine rounded to a step: health, cooldowns, angles, speeds. Each is a whole number of steps in the object's record, see [`crate::cells`]. |
+//! | `Position` | The bytes that changed | Where the object is: three numbers. It decides which players hear of the object, see [`crate::cells::world`]. |
 //! | `Event` | 0 in state deltas | One-shot RPC-style delivery. Never appears in frame snapshots or reconciliation state. Delivered on a separate channel. |
 //! | `Opaque` | Custom | Escape hatch. The component provides `encode`/`decode` fn pointers at registration time. |
 //!
@@ -93,7 +94,7 @@
 //! registry.register::<MeshRenderer>()
 //!     .field("mesh",            |c| &c.mesh,            |c| &mut c.mesh,            ReplicationEncoding::GpuHandle,   ReplicationCondition::Always)
 //!     .field("local_transform", |c| &c.local_transform, |c| &mut c.local_transform, ReplicationEncoding::Pod,         ReplicationCondition::ServerAuthority)
-//!     .field("health",          |c| &c.health,          |c| &mut c.health,          ReplicationEncoding::DeltaCompressed, ReplicationCondition::SimulatedOnly)
+//!     .field("health",          |c| &c.health,          |c| &mut c.health,          ReplicationEncoding::Quantized(Number::steps(0.1)), ReplicationCondition::SimulatedOnly)
 //!     .event("on_hit",          ReplicationCondition::Multicast,  EventChannel::Unreliable);
 //! ```
 //!
@@ -227,6 +228,7 @@
 pub use pulsar_scenedb::replication::*;
 #[allow(unused_imports)]
 use crate::imps::*;
+use crate::cells::Number;
 use crate::archetype::ArchetypeKey;
 use crate::component::ComponentId;
 use crate::entity::Entity;
@@ -356,7 +358,7 @@ impl ReplicationRegistryReplicationImpl for ReplicationRegistry {
     ///     `field_count: u32`
     ///     for each field:
     ///       `field_index: u32`
-    ///       `encoding: u8`    — 0=Pod,1=Serialized,2=GpuHandle,3=DeltaCompressed,4=Event,5=Opaque
+    ///       `encoding: u8`    — 0=Pod,1=Serialized,2=GpuHandle,3=Quantized,4=Event,5=Opaque,6=Position
     ///       `condition: u8`   — 0=Always,1=OwnerOnly,2=SkipOwner,3=SimulatedOnly,4=AutonomousOnly,
     ///                           5=InitialOnly,6=ServerAuthority,7=ClientAuthority,8=ServerToClient,
     ///                           9=ClientToServer,10=Multicast
@@ -433,6 +435,7 @@ impl ReplicationRegistryReplicationImpl for ReplicationRegistry {
                     // Wire bytes never carry Rust types/closures — see
                     // `FieldOps`'s doc.
                     ops: None,
+                    value: None,
                 });
             }
             schemas.insert(
@@ -471,9 +474,10 @@ fn encoding_to_u8(enc: &ReplicationEncoding) -> u8 {
         ReplicationEncoding::Pod => 0,
         ReplicationEncoding::Serialized => 1,
         ReplicationEncoding::GpuHandle => 2,
-        ReplicationEncoding::DeltaCompressed => 3,
+        ReplicationEncoding::Quantized(_) => 3,
         ReplicationEncoding::Event => 4,
         ReplicationEncoding::Opaque { .. } => 5,
+        ReplicationEncoding::Position { .. } => 6,
     }
 }
 
@@ -482,7 +486,10 @@ fn u8_from_encoding(v: u8) -> Result<ReplicationEncoding, ErrorCode> {
         0 => Ok(ReplicationEncoding::Pod),
         1 => Ok(ReplicationEncoding::Serialized),
         2 => Ok(ReplicationEncoding::GpuHandle),
-        3 => Ok(ReplicationEncoding::DeltaCompressed),
+        // The step stays local, like the closures below: `WorldSchema::fingerprint` tells whether both peers
+        // have the same.
+        3 => Ok(ReplicationEncoding::Quantized(Number::steps(f64::NAN))),
+        6 => Ok(ReplicationEncoding::Position { step: f64::NAN }),
         4 => Ok(ReplicationEncoding::Event),
         // Opaque fn pointers cannot be serialized over the wire.
         // The handshake only communicates *that* a field is Opaque;
@@ -550,21 +557,12 @@ fn u8_from_event_channel(v: u8) -> Result<Option<EventChannel>, ErrorCode> {
 /// Encode a field value according to its encoding mode into `buf`.
 pub fn encode_field_value(encoding: &ReplicationEncoding, value_bytes: &[u8], buf: &mut Vec<u8>) -> ErrorCode {
     match encoding {
-        ReplicationEncoding::Pod | ReplicationEncoding::Serialized | ReplicationEncoding::GpuHandle => {
+        ReplicationEncoding::Pod
+        | ReplicationEncoding::Serialized
+        | ReplicationEncoding::GpuHandle
+        | ReplicationEncoding::Quantized(_)
+        | ReplicationEncoding::Position { .. } => {
             buf.extend_from_slice(value_bytes);
-            ErrorCode::Ok
-        }
-        ReplicationEncoding::DeltaCompressed => {
-            // Stateless path: a compact LEB128 encode of the ABSOLUTE
-            // value, no reference to any previous value. This is NOT the
-            // "XOR-diff from the last acknowledged value" this crate's
-            // module doc describes for `DeltaCompressed` — that requires a
-            // per-connection cache of what the peer last acknowledged,
-            // which a pure `encoding, bytes, buf -> ErrorCode` function has
-            // nowhere to keep. See [`DeltaCompressor`] for the actual
-            // stateful implementation; this stays as the simple, cache-free
-            // fallback for callers that don't need the bandwidth win.
-            leb128_encode(bytes_to_u64_lossy(value_bytes), buf);
             ErrorCode::Ok
         }
         ReplicationEncoding::Event => ErrorCode::Ok,
@@ -598,21 +596,15 @@ pub unsafe fn encode_pod_raw(value_bytes: &[u8], buf: &mut [u8]) -> usize {
 /// Decode a field value from `data` according to its encoding mode into `value_bytes`.
 pub fn decode_field_value(encoding: &ReplicationEncoding, data: &[u8], value_bytes: &mut [u8]) -> ErrorCode {
     match encoding {
-        ReplicationEncoding::Pod | ReplicationEncoding::Serialized | ReplicationEncoding::GpuHandle => {
+        ReplicationEncoding::Pod
+        | ReplicationEncoding::Serialized
+        | ReplicationEncoding::GpuHandle
+        | ReplicationEncoding::Quantized(_)
+        | ReplicationEncoding::Position { .. } => {
             if data.len() < value_bytes.len() {
                 return ErrorCode::BufferTooSmall { needed: value_bytes.len() };
             }
             value_bytes.copy_from_slice(&data[..value_bytes.len()]);
-            ErrorCode::Ok
-        }
-        ReplicationEncoding::DeltaCompressed => {
-            let (val, _) = match leb128_decode(data) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let bytes = val.to_le_bytes();
-            let copy_len = value_bytes.len().min(8);
-            value_bytes[..copy_len].copy_from_slice(&bytes[..copy_len]);
             ErrorCode::Ok
         }
         ReplicationEncoding::Event => ErrorCode::Ok,
@@ -622,144 +614,6 @@ pub fn decode_field_value(encoding: &ReplicationEncoding, data: &[u8], value_byt
         }
     }
 }
-
-fn leb128_encode(mut value: u64, buf: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value == 0 {
-            buf.push(byte);
-            break;
-        }
-        buf.push(byte | 0x80);
-    }
-}
-
-fn leb128_decode(data: &[u8]) -> Result<(u64, usize), ErrorCode> {
-    let mut result = 0u64;
-    let mut shift = 0;
-    let mut i = 0;
-    while i < data.len() {
-        let byte = data[i];
-        result |= ((byte & 0x7F) as u64) << shift;
-        if byte & 0x80 == 0 {
-            return Ok((result, i + 1));
-        }
-        shift += 7;
-        i += 1;
-    }
-    Err(ErrorCode::InvalidData)
-}
-
-/// Reinterprets up to the first 8 bytes of `bytes` as a little-endian `u64`,
-/// zero-padding a shorter input and silently truncating a longer one — the
-/// scalar width `DeltaCompressed`'s LEB128 framing actually carries (see its
-/// doc: "Slowly-changing values (health, cooldown, ammo)", i.e. scalars, not
-/// arbitrary-width structs).
-fn bytes_to_u64_lossy(bytes: &[u8]) -> u64 {
-    if bytes.len() >= 8 {
-        u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ])
-    } else {
-        let mut tmp = [0u8; 8];
-        tmp[..bytes.len()].copy_from_slice(bytes);
-        u64::from_le_bytes(tmp)
-    }
-}
-
-/// XOR two byte slices up to their combined length, treating a missing byte
-/// on the shorter side as zero (XOR's identity element) — so diffing a
-/// wider "before" against a narrower "after" (or vice versa) degrades
-/// gracefully instead of panicking or silently dropping the tail.
-fn xor_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
-    let len = a.len().max(b.len());
-    (0..len)
-        .map(|i| a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0))
-        .collect()
-}
-
-// ── Stateful delta compression ──────────────────────────────────────────────
-
-
-
-pub(crate) trait DeltaCompressorReplicationImpl: Sized {
-    #[allow(dead_code, clippy::all)]
-    fn imp_new() -> Self;
-    #[allow(dead_code, clippy::all)]
-    fn imp_encode(&mut self, key: (Entity, ComponentId, u32), value_bytes: &[u8], buf: &mut Vec<u8>);
-    #[allow(dead_code, clippy::all)]
-    fn imp_decode(&mut self, key: (Entity, ComponentId, u32), data: &[u8], value_bytes: &mut [u8]) -> ErrorCode;
-    #[allow(dead_code, clippy::all)]
-    fn imp_acknowledge(&mut self, key: (Entity, ComponentId, u32), value_bytes: &[u8]);
-    #[allow(dead_code, clippy::all)]
-    fn imp_forget(&mut self, key: (Entity, ComponentId, u32));
-}
-
-impl DeltaCompressorReplicationImpl for DeltaCompressor {
-     fn imp_new() -> Self {
-        Self { last: HashMap::new() }
-    }
-
-    /// Encode `value_bytes` as an XOR-diff against the cached value for
-    /// `key` (an implicit all-zero baseline if `key` has never been seen),
-    /// then advances the cache to `value_bytes` — see the type-level doc's
-    /// "Symmetry requirement" for why that auto-advance is only correct
-    /// against a reliable, in-order channel.
-     fn imp_encode(&mut self, key: (Entity, ComponentId, u32), value_bytes: &[u8], buf: &mut Vec<u8>) {
-        let prev = self.last.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-        let diff = xor_bytes(value_bytes, prev);
-        leb128_encode(bytes_to_u64_lossy(&diff), buf);
-        self.last.insert(key, value_bytes.to_vec());
-    }
-
-    /// Decode a value `encode` produced, XOR-ing the transmitted diff back
-    /// against this cache's last value for `key`, then advancing the cache
-    /// to the result — the mirror image of `encode`, so a sender/receiver
-    /// pair that call these in the same order for the same key reconstruct
-    /// the same sequence of absolute values.
-     fn imp_decode(&mut self, key: (Entity, ComponentId, u32), data: &[u8], value_bytes: &mut [u8]) -> ErrorCode {
-        let (diff_val, _) = match leb128_decode(data) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let diff_bytes = diff_val.to_le_bytes();
-        let prev = self.last.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-        let result = xor_bytes(&diff_bytes[..value_bytes.len().min(8)], prev);
-        let copy_len = value_bytes.len().min(result.len());
-        value_bytes[..copy_len].copy_from_slice(&result[..copy_len]);
-        self.last.insert(key, value_bytes.to_vec());
-        ErrorCode::Ok
-    }
-
-    /// Explicitly set the cached "last acknowledged" value for `key`
-    /// without going through `encode`/`decode` — e.g. once a full
-    /// [`Snapshot`] resync establishes a fresh baseline both peers now
-    /// agree on, or once a real transport's ack for a specific `encode`
-    /// call actually arrives (see the type-level doc's symmetry caveat).
-     fn imp_acknowledge(&mut self, key: (Entity, ComponentId, u32), value_bytes: &[u8]) {
-        self.last.insert(key, value_bytes.to_vec());
-    }
-
-    /// Forget the cached value for `key` (e.g. the entity despawned, or the
-    /// slot is known to have desynced) — the next `encode`/`decode` for a
-    /// reused key starts fresh against an implicit all-zero baseline.
-     fn imp_forget(&mut self, key: (Entity, ComponentId, u32)) {
-        self.last.remove(&key);
-    }
-
-}
-
-pub(crate) const API_REPLICATION_DELTACOMPRESSOR: pulsar_scenedb::replication::DeltaCompressorReplicationFns = pulsar_scenedb::replication::DeltaCompressorReplicationFns {
-    new: <DeltaCompressor as DeltaCompressorReplicationImpl>::imp_new,
-    encode: <DeltaCompressor as DeltaCompressorReplicationImpl>::imp_encode,
-    decode: <DeltaCompressor as DeltaCompressorReplicationImpl>::imp_decode,
-    acknowledge: <DeltaCompressor as DeltaCompressorReplicationImpl>::imp_acknowledge,
-    forget: <DeltaCompressor as DeltaCompressorReplicationImpl>::imp_forget,
-};
-
-
-
 
 /// Serialize a set of component ids as an archetype-key blob (wire format:
 /// `count: u32` then `count` × `component_id: u32`, little-endian). Used to
@@ -803,6 +657,7 @@ pub fn decode_archetype_key(bytes: &[u8]) -> Option<Vec<ComponentId>> {
 
 
 pub(crate) trait DeltaReplicationImpl: Sized {
+    fn imp_read_values(&mut self, world: &crate::World, schema: &ReplicationRegistry);
     #[allow(dead_code, clippy::all)]
     fn imp_to_bytes(&self) -> Vec<u8>;
     #[allow(dead_code, clippy::all)]
@@ -814,6 +669,20 @@ pub(crate) trait DeltaReplicationImpl: Sized {
 }
 
 impl DeltaReplicationImpl for Delta {
+    fn imp_read_values(&mut self, world: &crate::World, schema: &ReplicationRegistry) {
+        for delta in &mut self.component_deltas {
+            let Some(schema) = schema.imp_schema(delta.component_type) else { continue };
+            let Some(value) = world.get_dyn(delta.entity, delta.component_type) else { continue };
+            delta.field_data.resize(schema.fields.len(), Vec::new());
+            for (field, bytes) in schema.fields.iter().zip(&mut delta.field_data) {
+                bytes.clear();
+                if let Some(ops) = &field.value {
+                    (ops.encode)(value, bytes);
+                }
+            }
+        }
+    }
+
     /// Serialize this Delta into a byte buffer for network transport.
     ///
     /// Wire format (all values little-endian):
@@ -1076,6 +945,7 @@ impl DeltaReplicationImpl for Delta {
 }
 
 pub(crate) const API_REPLICATION_DELTA: pulsar_scenedb::replication::DeltaReplicationFns = pulsar_scenedb::replication::DeltaReplicationFns {
+    read_values: <Delta as DeltaReplicationImpl>::imp_read_values,
     to_bytes: <Delta as DeltaReplicationImpl>::imp_to_bytes,
     from_bytes: <Delta as DeltaReplicationImpl>::imp_from_bytes,
     apply: <Delta as DeltaReplicationImpl>::imp_apply,
@@ -2138,10 +2008,13 @@ impl SnapshotReplicationImpl for Snapshot {
                     }
                     let remaining = elem_size - offset;
                     let width = match &field.encoding {
-                        ReplicationEncoding::Pod | ReplicationEncoding::Serialized | ReplicationEncoding::GpuHandle => {
+                        ReplicationEncoding::Pod
+        | ReplicationEncoding::Serialized
+        | ReplicationEncoding::GpuHandle
+        | ReplicationEncoding::Quantized(_)
+        | ReplicationEncoding::Position { .. } => {
                             raw.len().min(remaining)
                         }
-                        ReplicationEncoding::DeltaCompressed => remaining.min(8),
                         ReplicationEncoding::Opaque { .. } => remaining,
                         ReplicationEncoding::Event => 0,
                     };
@@ -2277,6 +2150,7 @@ mod tests {
                     .data
                     .push(0.0);
             },
+            new_value: || Box::new(0.0f32),
         }
     }
 
@@ -2291,7 +2165,7 @@ mod tests {
             0 => ReplicationEncoding::Pod,
             1 => ReplicationEncoding::Serialized,
             2 => ReplicationEncoding::GpuHandle,
-            3 => ReplicationEncoding::DeltaCompressed,
+            3 => ReplicationEncoding::Quantized(Number::steps(0.1)),
             _ => ReplicationEncoding::Event,
         }
     }
@@ -2690,131 +2564,6 @@ mod tests {
         let mut decoded = vec![0u8; 8];
         assert_eq!(decode_field_value(&ReplicationEncoding::GpuHandle, &buf, &mut decoded), ErrorCode::Ok);
         assert_eq!(original, decoded);
-    }
-
-    #[test]
-    fn encode_decode_delta_compressed_round_trip() {
-        let original = 123456789u64.to_le_bytes().to_vec();
-        let mut buf = Vec::new();
-        assert_eq!(encode_field_value(&ReplicationEncoding::DeltaCompressed, &original, &mut buf), ErrorCode::Ok);
-        let mut decoded = vec![0u8; 8];
-        assert_eq!(decode_field_value(&ReplicationEncoding::DeltaCompressed, &buf, &mut decoded), ErrorCode::Ok);
-        assert_eq!(original, decoded);
-    }
-
-    // ── DeltaCompressor: real stateful XOR-diff-from-last-acked-value ──
-
-    #[test]
-    fn delta_compressor_first_encode_matches_stateless_absolute_encoding() {
-        // With no prior value cached, diffing against the implicit all-zero
-        // baseline is the identity — first-ever encode for a slot must
-        // produce exactly what the stateless path produces for the
-        // absolute value.
-        let key = (make_entity(0, 1), ComponentId(1), 0u32);
-        let value = 500u32.to_le_bytes().to_vec();
-
-        let mut compressor = DeltaCompressor::new();
-        let mut stateful_buf = Vec::new();
-        compressor.encode(key, &value, &mut stateful_buf);
-
-        let mut stateless_buf = Vec::new();
-        encode_field_value(&ReplicationEncoding::DeltaCompressed, &value, &mut stateless_buf);
-
-        assert_eq!(stateful_buf, stateless_buf);
-    }
-
-    #[test]
-    fn delta_compressor_repeated_value_compresses_to_one_byte() {
-        // A value that hasn't changed since last time XORs to all zero,
-        // regardless of magnitude — LEB128 of 0 is always exactly one byte.
-        // This is the entire point of the encoding mode: a large, unchanging
-        // health/ammo/cooldown value costs 1 byte per frame, not 4-8.
-        let key = (make_entity(0, 1), ComponentId(1), 0u32);
-        let value = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
-
-        let mut compressor = DeltaCompressor::new();
-        let mut first = Vec::new();
-        compressor.encode(key, &value, &mut first);
-        assert!(first.len() > 1, "first encode (diff from zero) is the full value, not compressed");
-
-        let mut second = Vec::new();
-        compressor.encode(key, &value, &mut second);
-        assert_eq!(second, vec![0u8], "unchanged value must compress to exactly one zero byte");
-    }
-
-    #[test]
-    fn delta_compressor_round_trips_a_sequence_across_independent_instances() {
-        // Sender and receiver each keep their OWN cache; as long as both
-        // process the same sequence of values in the same order, decode
-        // must reconstruct exactly what encode was given at each step.
-        let key = (make_entity(3, 2), ComponentId(9), 1u32);
-        let sequence: [u32; 5] = [100, 100, 95, 95, 200];
-
-        let mut sender = DeltaCompressor::new();
-        let mut receiver = DeltaCompressor::new();
-
-        for &value in &sequence {
-            let value_bytes = value.to_le_bytes();
-            let mut buf = Vec::new();
-            sender.encode(key, &value_bytes, &mut buf);
-
-            let mut decoded = [0u8; 4];
-            assert_eq!(receiver.decode(key, &buf, &mut decoded), ErrorCode::Ok);
-            assert_eq!(u32::from_le_bytes(decoded), value);
-        }
-    }
-
-    #[test]
-    fn delta_compressor_acknowledge_sets_the_diff_baseline() {
-        let key = (make_entity(0, 1), ComponentId(1), 0u32);
-        let value = 42u32.to_le_bytes().to_vec();
-
-        let mut compressor = DeltaCompressor::new();
-        compressor.acknowledge(key, &value);
-
-        // Encoding the SAME value right after acknowledging it must diff to
-        // zero, exactly as if `encode` itself had just been called with it.
-        let mut buf = Vec::new();
-        compressor.encode(key, &value, &mut buf);
-        assert_eq!(buf, vec![0u8]);
-    }
-
-    #[test]
-    fn delta_compressor_forget_resets_to_zero_baseline() {
-        let key = (make_entity(0, 1), ComponentId(1), 0u32);
-        let value = 42u32.to_le_bytes().to_vec();
-
-        let mut compressor = DeltaCompressor::new();
-        let mut first = Vec::new();
-        compressor.encode(key, &value, &mut first);
-
-        compressor.forget(key);
-
-        // After forgetting, encoding the SAME value again must reproduce
-        // the first-ever (diff-from-zero) encoding, not the one-byte
-        // "unchanged" encoding a still-cached value would produce.
-        let mut after_forget = Vec::new();
-        compressor.encode(key, &value, &mut after_forget);
-        assert_eq!(first, after_forget);
-    }
-
-    #[test]
-    fn delta_compressor_different_keys_do_not_share_a_cache() {
-        let key_a = (make_entity(0, 1), ComponentId(1), 0u32);
-        let key_b = (make_entity(1, 1), ComponentId(1), 0u32);
-        let value = 7u32.to_le_bytes().to_vec();
-
-        let mut compressor = DeltaCompressor::new();
-        compressor.acknowledge(key_a, &value);
-
-        // key_b has never been seen — encoding the same value there must
-        // still be a first-time (diff-from-zero) encode, unaffected by
-        // key_a's cached state.
-        let mut buf_b = Vec::new();
-        compressor.encode(key_b, &value, &mut buf_b);
-        let mut stateless_buf = Vec::new();
-        encode_field_value(&ReplicationEncoding::DeltaCompressed, &value, &mut stateless_buf);
-        assert_eq!(buf_b, stateless_buf);
     }
 
     #[test]
@@ -4101,7 +3850,7 @@ mod tests {
                         } else {
                             None
                         };
-                        FieldDescriptor { field_index, encoding, condition, event_channel, ops: None }
+                        FieldDescriptor { field_index, encoding, condition, event_channel, ops: None, value: None }
                     })
                     .collect();
                 let schema = ReplicationSchema { component_type, fields, row_ops: None };
@@ -4139,22 +3888,6 @@ mod tests {
                 let mut decoded = vec![0u8; original.len()];
                 assert_eq!(decode_field_value(&encoding, &buf, &mut decoded), ErrorCode::Ok);
                 assert_eq!(decoded, original, "encoding {encoding:?} round trip");
-            }
-
-            // DeltaCompressed only preserves the first 8 bytes (see
-            // `encode_field_value`'s doc) — compare against that window.
-            let mut buf = Vec::new();
-            assert_eq!(
-                encode_field_value(&ReplicationEncoding::DeltaCompressed, &original, &mut buf),
-                ErrorCode::Ok
-            );
-            let width = original.len().min(8);
-            let mut decoded = vec![0u8; width];
-            assert_eq!(decode_field_value(&ReplicationEncoding::DeltaCompressed, &buf, &mut decoded), ErrorCode::Ok);
-            if original.len() >= 8 {
-                assert_eq!(decoded, original[..8]);
-            } else {
-                assert_eq!(decoded, original);
             }
 
             // Opaque: `decode` here is a raw memcpy from `data`, so it
@@ -4209,6 +3942,7 @@ mod tests {
                     condition,
                     event_channel: None,
                     ops: None,
+                    value: None,
                 })
                 .collect();
 
@@ -4352,6 +4086,7 @@ mod tests {
                         condition: random_condition(&mut rng),
                         event_channel: None,
                         ops: None,
+                        value: None,
                     })
                     .collect();
                 reg.schemas.insert(component_type, ReplicationSchema { component_type, fields, row_ops: None });

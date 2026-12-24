@@ -48,7 +48,6 @@ pub(crate) use crate::page::PageDropImpl;
 pub(crate) use crate::registry::HandleRegistryRegistryImpl;
 pub(crate) use crate::relation::RelationIndexRelationImpl;
 pub(crate) use crate::replication::ReplicationRegistryReplicationImpl;
-pub(crate) use crate::replication::DeltaCompressorReplicationImpl;
 pub(crate) use crate::replication::DeltaReplicationImpl;
 pub(crate) use crate::replication::ChangeTrackerReplicationImpl;
 pub(crate) use crate::replication::SharedChangeTrackerReplicationImpl;

@@ -398,7 +398,7 @@ pub struct MeshInstance {
     pub base_transform: [f32; 16],
 
     /// CPU only (no GPU mirror) AND replicated to simulated proxies.
-    #[replicate(encoding = DeltaCompressed, condition = SimulatedOnly)]
+    #[replicate(encoding = Quantized, step = 0.1, condition = SimulatedOnly)]
     pub health: f32,
 }
 ```
@@ -431,8 +431,8 @@ struct PlayerState {
     #[replicate(encoding = Pod, condition = Always)]
     position: [f32; 3],
 
-    /// Health: only sent to non-owning simulated proxies, delta-compressed.
-    #[replicate(encoding = DeltaCompressed, condition = SimulatedOnly)]
+    /// Health: only for non-owning simulated proxies, rounded to a tenth.
+    #[replicate(encoding = Quantized, step = 0.1, condition = SimulatedOnly)]
     health: f32,
 
     /// Ammo: only relevant to the owning client.
@@ -484,7 +484,7 @@ struct Character {
     look_direction: [f32; 2],
 
     /// Only sent to simulated (non-owning) clients.
-    #[replicate(encoding = DeltaCompressed, condition = SimulatedOnly)]
+    #[replicate(encoding = Quantized, step = 0.1, condition = SimulatedOnly)]
     health: f32,
 
     /// Always relevant, GPU handle only.
@@ -515,7 +515,7 @@ registry.insert(
     builder
         .field("position", |c: &Character| &c.position, |c: &mut Character| &mut c.position, Pod, ServerAuthority)
         .field("look_direction", |c: &Character| &c.look_direction, |c: &mut Character| &mut c.look_direction, Pod, ClientAuthority)
-        .field("health", |c: &Character| &c.health, |c: &mut Character| &mut c.health, DeltaCompressed, SimulatedOnly)
+        .numbers("health", |c: &Character| &c.health, |c: &mut Character| &mut c.health, Quantized(Number::steps(0.1)), SimulatedOnly)
         .field("skinned_mesh", |c: &Character| &c.skinned_mesh, |c: &mut Character| &mut c.skinned_mesh, GpuHandle, Always)
         .event("on_play_animation", Multicast, EventChannel::ReliableOrdered)
 );
@@ -525,7 +525,7 @@ Registering a whole component as one value (no sub-fields) is common enough to h
 
 ```rust
 let builder = registry.register::<Health>();
-registry.insert(builder.whole_field("value", DeltaCompressed, SimulatedOnly));
+registry.insert(builder.whole_field("value", Pod, SimulatedOnly));
 ```
 
 ### Pattern library
@@ -553,7 +553,7 @@ struct Projectile {
 #[derive(SceneStore, Replicate, Default)]
 #[repr(C)]
 struct PlayerInput {
-    #[replicate(encoding = DeltaCompressed, condition = ClientAuthority)]
+    #[replicate(encoding = Quantized, step = 0.01, condition = ClientAuthority)]
     move_direction: [f32; 2],
     #[replicate(encoding = Event, condition = ClientToServer)]
     on_jump: JumpEvent,
@@ -876,7 +876,7 @@ registry.insert(
 
 let builder = registry.register::<Health>();
 registry.insert(
-    builder.whole_field("value", ReplicationEncoding::DeltaCompressed, ReplicationCondition::SimulatedOnly)
+    builder.whole_field("value", ReplicationEncoding::Pod, ReplicationCondition::SimulatedOnly)
 );
 
 // Serialize schemas for the connection handshake.
@@ -982,6 +982,42 @@ assert_eq!(removals, vec![(e, component_id::<Health>())]);
 ```
 
 Deliberately not folded into `Delta`/`component_deltas`: touching a schema-driven, network-facing wire format for a signal that's purely local and in-process would be the wrong layer for it. `drain_component_removals` doesn't touch `spawned`/`despawned`/`component_deltas`/`events` at all, so a caller that only cares about removals doesn't have to drain (and discard) everything else to get them, and vice versa — the two lists are independently drainable. This is what lets a downstream consumer give a component type a real removal *lifecycle hook* (Pulsar-Native's `pulsar_world_registry` crate is one such consumer — see that project's docs) without `World`/SceneDB ever needing to know a "component lifecycle" concept exists beyond `Entity` + `ComponentId`.
+
+### Replicating a world to many players: cells
+
+`cells::world` sends a server's `World` to its players over a transport that may lose packets. One field of one component is the object's `Position`; every entity that has it is replicated.
+
+```rust
+#[derive(Replicate, Default)]
+struct Place {
+    #[replicate(encoding = Position, step = 0.002)]
+    at: [f64; 3],
+    #[replicate(encoding = Quantized, step = 0.01, wrap = 360.0)]
+    turn: f32,
+}
+
+let schema = WorldSchema::new(&registry, 50.0)?; // cells of 50 m; both ends compare schema.fingerprint()
+
+// Server, on the simulation thread:
+let made = publisher.publish(&world);
+// Server, on the network thread:
+fanout.begin(tick, [made.frame], made.values, made.gone);
+for player in &mut players { player.viewer.select(&fanout); }
+fanout.encode();
+for player in &mut players { player.viewer.pack(&fanout, &budget, limit, now_us, |parcel| /* send */); }
+
+// Client:
+mirror.read(&datagram)?;
+mirror.apply(&mut world)?;
+```
+
+- **One block of bytes per cell.** An object is a record in its cell's block: the position, the `Quantized` numbers and the fields of a fixed size. A player gets the bytes that differ from the block they last confirmed, with their offsets. Each such diff is made once and shared by everyone who needs it.
+- **Loss.** Nothing is sent twice as it was. The next diff is again made against the last confirmed version, of which the server keeps 32; a player further behind gets the block whole.
+- **Texts, lists and what is for the owner alone** are values of their own: whole, when they change.
+- **Ids.** A `NetId` is a server's number and the object's number there. Each world has its own entities.
+- **Broken or hostile datagrams.** A whole diff is checked before any of it is applied: each offset and length once, against the size of a record. It is applied to plain bytes, and only typed values reach a component. `cargo bench --bench cells` measures the cost, the `cells_read` fuzz target looks for holes.
+
+`tests/cells_world.rs` is a complete server with players.
 
 ### Interest management and condition filtering
 
@@ -1414,7 +1450,8 @@ Reallocation preserves existing bytes via a `copy_buffer_to_buffer`, and bumps `
 | Phase machine | CPU | `SimulateWitness`, `HarvestPhase`, `RetiredPhase` | Compile-time frame phase guards |
 | Assets | GPU | `GeometryArena`, `MeshRegistry`, `ClusterBuffer`, `TextureStore`, `MeshletBuffer` | GPU-side asset storage with suballocation, keyed through `GpuBufferRegistry` |
 | Lease | CPU | `Lease`, `LeaseMask`, `Scratchpad` | RAII read leases, decaying per-frame scratch buffers |
-| **Replication** | CPU | `ChangeTracker`, `CpuSimulateWitness`, `Delta`, `Replicable`, `ReplicationRegistry`, `SchemaBuilder`, `RelevanceSet`, `EntityCellMap`, `AuthorityTable`, `EventBatch`, `Snapshot`, `Reconciler`, `DeltaCompressor` | Per-frame change tracking, safe generic delta encoding (`Pod` + owned/heap data via `Replicable`), interest management, ownership, condition filtering, RPC channel, world snapshots + resync, client prediction reconciliation, stateful delta compression |
+| **Replication** | CPU | `ChangeTracker`, `CpuSimulateWitness`, `Delta`, `Replicable`, `ReplicationRegistry`, `SchemaBuilder`, `RelevanceSet`, `EntityCellMap`, `AuthorityTable`, `EventBatch`, `Snapshot`, `Reconciler` | Per-frame change tracking, safe generic delta encoding (`Pod` + owned/heap data via `Replicable`), interest management, ownership, condition filtering, RPC channel, world snapshots + resync, client prediction reconciliation |
+| **Replication by cells** | CPU | `cells::{Publisher, Fanout, Viewer, Mirror}`, `cells::world::{WorldSchema, WorldPublisher, WorldMirror}` | A server's world for many players over a network that loses packets: byte diffs with offsets, made once per cell and shared |
 
 ## Crates
 
@@ -1466,7 +1503,7 @@ Yes. The `Ownership::Shared` mode enables optimistic concurrent writes from mult
 
 **What is the wire format for schema handshake?**
 
-All values are little-endian. The handshake message is: `schema_count: u32`, then for each schema: `component_type: u32`, `field_count: u32`, then for each field: `field_index: u32`, `encoding: u8`, `condition: u8`, `event_channel: u8`. Encoding values: 0=Pod, 1=Serialized, 2=GpuHandle, 3=DeltaCompressed, 4=Event, 5=Opaque. Condition values: 0-10 mapping the 11 `ReplicationCondition` variants. Event channel: 0=None, 1=ReliableOrdered, 2=Unreliable.
+All values are little-endian. The handshake message is: `schema_count: u32`, then for each schema: `component_type: u32`, `field_count: u32`, then for each field: `field_index: u32`, `encoding: u8`, `condition: u8`, `event_channel: u8`. Encoding values: 0=Pod, 1=Serialized, 2=GpuHandle, 3=Quantized, 4=Event, 5=Opaque, 6=Position. The steps of numbers are not in it; `cells::world::WorldSchema::fingerprint` covers them and compares components by name. Condition values: 0-10 mapping the 11 `ReplicationCondition` variants. Event channel: 0=None, 1=ReliableOrdered, 2=Unreliable.
 
 ## License
 
