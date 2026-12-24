@@ -279,6 +279,67 @@ fn entities_sharing_an_asset_share_one_load() {
     assert_eq!(gate.calls(), 1);
     assert_eq!(mesh(&world, late).geometry(), geometry(&[4, 5]));
     assert_counts_agree(&world);
+    // The ones that had it are left alone.
+    assert_eq!(report.bound, 1);
+    for &e in &entities {
+        assert_eq!(mesh(&world, e).binds, 1);
+    }
+}
+
+#[test]
+fn a_new_reference_that_is_gone_before_the_pump_is_not_bound() {
+    let _gate = kind("t-gone");
+    let [a, b] = ["gone/a", "gone/b"].map(|source| {
+        set_content(source, Ok(vec![3]));
+        AssetId::declare("t-gone", source)
+    });
+    let mut world = World::new();
+    let [keeps_a, keeps_b] = [a, b].map(|id| {
+        let e = world.spawn();
+        world.insert(e, Mesh::of(id));
+        e
+    });
+    resolve(&mut world);
+
+    let [changed, despawned, stays] = [(); 3].map(|()| {
+        let e = world.spawn();
+        world.insert(e, Mesh::of(a));
+        e
+    });
+    // `bind_mesh` asserts the id it is bound to is the one it names.
+    world.get_mut::<Mesh>(changed).unwrap().asset = b;
+    world.despawn(despawned);
+    assert_eq!(world.pump_assets().bound, 2);
+    assert_eq!(mesh(&world, changed).geometry(), geometry(&[3]));
+    assert_eq!(mesh(&world, stays).geometry(), geometry(&[3]));
+    assert_eq!(
+        [keeps_a, keeps_b].map(|e| mesh(&world, e).binds),
+        [1, 1]
+    );
+    assert_counts_agree(&world);
+}
+
+/// A world that is not pumped lists no more new references than it has values
+/// for; past that everything that names the asset is bound.
+#[test]
+fn references_that_come_and_go_unpumped_are_not_all_remembered() {
+    let _gate = kind("t-unpumped");
+    set_content("unpumped/a", Ok(vec![3]));
+    let id = AssetId::declare("t-unpumped", "unpumped/a");
+    let mut world = World::new();
+    let first = world.spawn();
+    world.insert(first, Mesh::of(id));
+    resolve(&mut world);
+    for _ in 0..200 {
+        let e = world.spawn();
+        world.insert(e, Mesh::of(id));
+        world.despawn(e);
+    }
+    let last = world.spawn();
+    world.insert(last, Mesh::of(id));
+    assert_eq!(world.pump_assets().bound, 2);
+    assert_eq!(mesh(&world, last).geometry(), geometry(&[3]));
+    assert!(!world.asset_work_pending());
 }
 
 #[test]

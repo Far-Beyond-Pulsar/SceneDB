@@ -179,7 +179,9 @@ pub(crate) fn with_scratch<R>(f: impl FnOnce(&mut Vec<HandleId>) -> R) -> R {
 
 pub(crate) trait HandleCountsHandleLedgerImpl: Sized {
     #[allow(dead_code, clippy::all)]
-    fn acquire(&mut self, id: HandleId);
+    fn acquire(&mut self, id: HandleId, holder: Option<Holder>);
+    #[allow(dead_code, clippy::all)]
+    fn touch(&mut self, id: HandleId, holder: Option<Holder>);
     #[allow(dead_code, clippy::all)]
     fn take_unused_assets(&mut self) -> Vec<HandleId>;
     #[allow(dead_code, clippy::all)]
@@ -189,7 +191,7 @@ pub(crate) trait HandleCountsHandleLedgerImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn let_go(&mut self, id: HandleId);
     #[allow(dead_code, clippy::all)]
-    fn take_touched_assets(&mut self) -> Vec<HandleId>;
+    fn take_touched_assets(&mut self) -> Vec<(HandleId, NewHolders)>;
     #[allow(dead_code, clippy::all)]
     fn has_touched_assets(&self) -> bool;
     #[allow(dead_code, clippy::all)]
@@ -202,12 +204,28 @@ impl HandleCountsHandleLedgerImpl for HandleCounts {
     /// One more live reference to `id`. `id.is_zero()` must already be
     /// filtered by the caller (every reporting fn below does this at the
     /// boundary — see the module doc's "Zero-value convention").
-    fn acquire(&mut self, id: HandleId) {
+    fn acquire(&mut self, id: HandleId, holder: Option<Holder>) {
         *self.counts.entry(id).or_insert(0) += 1;
         // In use again: a value rewritten in place releases and acquires.
         self.unused_assets.remove(&id);
-        if crate::assets::is_declared(id) {
-            self.touched_assets.insert(id);
+        self.touch(id, holder);
+    }
+
+    /// `holder` has to be bound to `id` (nobody: `id` only has to be there), if
+    /// `id` is a declared asset.
+    fn touch(&mut self, id: HandleId, holder: Option<Holder>) {
+        if !crate::assets::is_declared(id) {
+            return;
+        }
+        let new = self.touched_assets.entry(id).or_default();
+        let Some(holder) = holder else { return };
+        if new.any || new.holders.last() == Some(&holder) {
+            return;
+        }
+        new.holders.push(holder);
+        let alive = usize::try_from(self.counts.get(&id).copied().unwrap_or(0)).unwrap_or(0);
+        if new.holders.len() > alive * 2 + 64 {
+            *new = NewHolders { holders: Vec::new(), any: true };
         }
     }
 
@@ -226,7 +244,7 @@ impl HandleCountsHandleLedgerImpl for HandleCounts {
     /// A reference held by the world itself rather than by a component field:
     /// what one asset needs of another ([`crate::assets`]).
      fn hold(&mut self, id: HandleId) {
-        self.acquire(id);
+        self.acquire(id, None);
     }
 
     /// Gives back what [`Self::hold`] took.
@@ -234,8 +252,9 @@ impl HandleCountsHandleLedgerImpl for HandleCounts {
         self.release(id);
     }
 
-    /// The declared asset ids that gained a reference since the last call.
-     fn take_touched_assets(&mut self) -> Vec<HandleId> {
+    /// The declared asset ids that gained a reference since the last call, with
+    /// the values that did.
+     fn take_touched_assets(&mut self) -> Vec<(HandleId, NewHolders)> {
         self.touched_assets.drain().collect()
     }
 
@@ -302,6 +321,7 @@ pub(crate) fn report_value_swap(
     collect: CollectHandlesFn,
     old: *const (),
     new: *const (),
+    holder: Holder,
 ) {
     // ONE buffer, two passes: the old ids land at [0..n), the new ids
     // after them. Deliberately NOT two nested `with_scratch` calls — the inner
@@ -313,7 +333,7 @@ pub(crate) fn report_value_swap(
         let n = buf.len();
         (collect)(new, buf);
         let (old, new) = buf.split_at(n);
-        diff_handles(counts, old, new);
+        diff_handles(counts, old, new, holder);
     });
 }
 
@@ -322,7 +342,7 @@ pub(crate) fn report_value_swap(
 /// count follows the value (a list of references) gets a multiset
 /// difference: an id in both is untouched, so an unchanged reference is
 /// never released and acquired again (which would rebind its component).
-fn diff_handles(counts: &mut HandleCounts, old: &[HandleId], new: &[HandleId]) {
+fn diff_handles(counts: &mut HandleCounts, old: &[HandleId], new: &[HandleId], holder: Holder) {
     if old.len() == new.len() {
         for (&o, &v) in old.iter().zip(new) {
             if o == v {
@@ -332,7 +352,7 @@ fn diff_handles(counts: &mut HandleCounts, old: &[HandleId], new: &[HandleId]) {
                 counts.release(o);
             }
             if !v.is_zero() {
-                counts.acquire(v);
+                counts.acquire(v, Some(holder));
             }
         }
         return;
@@ -359,7 +379,7 @@ fn diff_handles(counts: &mut HandleCounts, old: &[HandleId], new: &[HandleId]) {
                 i += 1;
             }
             (_, Some(v)) => {
-                counts.acquire(*v);
+                counts.acquire(*v, Some(holder));
                 j += 1;
             }
             (None, None) => unreachable!(),
@@ -372,12 +392,17 @@ fn diff_handles(counts: &mut HandleCounts, old: &[HandleId], new: &[HandleId]) {
 /// have this component before; migration of OTHER components moves values
 /// verbatim and touches no counts, which is exactly why handles are keyed by
 /// CONTENT and not by row position).
-pub(crate) fn report_value_acquire(counts: &mut HandleCounts, collect: CollectHandlesFn, value: *const ()) {
+pub(crate) fn report_value_acquire(
+    counts: &mut HandleCounts,
+    collect: CollectHandlesFn,
+    value: *const (),
+    holder: Holder,
+) {
     with_scratch(|scratch| {
         (collect)(value, scratch);
         for &id in scratch.iter() {
             if !id.is_zero() {
-                counts.acquire(id);
+                counts.acquire(id, Some(holder));
             }
         }
     });
@@ -389,12 +414,17 @@ pub(crate) fn report_value_acquire(counts: &mut HandleCounts, collect: CollectHa
 /// bound (a decoded value carries none), so [`crate::World::pump_assets`]
 /// binds it again. `get_mut` writes, bindings' own included, do not come
 /// through here.
-pub(crate) fn report_value_replaced(counts: &mut HandleCounts, collect: CollectHandlesFn, value: *const ()) {
+pub(crate) fn report_value_replaced(
+    counts: &mut HandleCounts,
+    collect: CollectHandlesFn,
+    value: *const (),
+    holder: Holder,
+) {
     with_scratch(|scratch| {
         (collect)(value, scratch);
         for &id in scratch.iter() {
-            if !id.is_zero() && crate::assets::is_declared(id) {
-                counts.touched_assets.insert(id);
+            if !id.is_zero() {
+                counts.touch(id, Some(holder));
             }
         }
     });
@@ -426,10 +456,11 @@ pub(crate) fn report_captured_swap(
     collect: CollectHandlesFn,
     captured_old: &[HandleId],
     new: *const (),
+    holder: Holder,
 ) {
     with_scratch(|buf| {
         (collect)(new, buf);
-        diff_handles(counts, captured_old, buf);
+        diff_handles(counts, captured_old, buf, holder);
     });
 }
 
@@ -476,8 +507,8 @@ mod tests {
     #[test]
     fn acquire_then_release_returns_to_zero_and_drops_the_entry() {
         let mut counts = HandleCounts::default();
-        counts.acquire(HandleId(7));
-        counts.acquire(HandleId(7));
+        counts.acquire(HandleId(7), None);
+        counts.acquire(HandleId(7), None);
         assert_eq!(counts.get(HandleId(7)), 2);
         counts.release(HandleId(7));
         assert_eq!(counts.get(HandleId(7)), 1);
@@ -491,9 +522,9 @@ mod tests {
         // Two slots in one row referencing the same id must release TWO
         // references — multiset semantics are this module's job.
         let mut counts = HandleCounts::default();
-        counts.acquire(HandleId(7));
-        counts.acquire(HandleId(7));
-        counts.acquire(HandleId(9));
+        counts.acquire(HandleId(7), None);
+        counts.acquire(HandleId(7), None);
+        counts.acquire(HandleId(9), None);
         release_row(&mut counts, &[HandleId(7), HandleId(7), HandleId(9)]);
         assert_eq!(counts.get(HandleId(7)), 0);
         assert_eq!(counts.get(HandleId(9)), 0);
@@ -536,9 +567,9 @@ mod tests {
                         1_000 + (thread as u128) * 100_000 + (i % 64) as u128
                     });
                     let mut c = counts.lock().unwrap();
-                    c.acquire(id);
+                    c.acquire(id, None);
                     c.release(id);
-                    c.acquire(id);
+                    c.acquire(id, None);
                 }
             }));
         }

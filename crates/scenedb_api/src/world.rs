@@ -298,11 +298,13 @@ impl World {
                     collect,
                     old_ptr,
                     source.value_ptr(),
+                    (entity, cid),
                 );
                 crate::handle_ledger::report_value_replaced(
                     &mut counts,
                     collect,
                     source.value_ptr(),
+                    (entity, cid),
                 );
             }
 
@@ -406,7 +408,7 @@ impl World {
                 .handle_counts
                 .lock()
                 .expect("World handle_counts: mutex poisoned");
-            crate::handle_ledger::report_value_acquire(&mut counts, collect, new_ptr);
+            crate::handle_ledger::report_value_acquire(&mut counts, collect, new_ptr, (entity, cid));
         }
 
         if let Some(t) = tracker.as_deref_mut() {

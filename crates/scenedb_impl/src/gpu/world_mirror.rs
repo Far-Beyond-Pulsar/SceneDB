@@ -69,7 +69,8 @@ pub use pulsar_scenedb::gpu::world_mirror::*;
 use crate::imps::*;
 use crate::component::ComponentId;
 use crate::runtime::AppendTable;
-use crate::gpu::{DirtyTrackedSceneBuffer, GpuColumnSet, SceneGpuStore, TextureStore};
+use crate::gpu::scatter_write::ScatterBatch;
+use crate::gpu::{DirtyTrackedSceneBuffer, GpuColumnSet, SceneGpuStore, SyncStats, TextureStore};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -88,7 +89,7 @@ pub(crate) trait GenerationMirrorGpuWorldMirrorImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn note_despawn(&self, row: u32, new_generation: u32);
     #[allow(dead_code, clippy::all)]
-    fn flush(&self, queue: &wgpu::Queue);
+    fn flush(&self, queue: &wgpu::Queue, batch: &mut ScatterBatch) -> SyncStats;
     #[allow(dead_code, clippy::all)]
     fn imp_buffer_handle(&self) -> super::BufferHandle;
     #[allow(dead_code, clippy::all)]
@@ -142,13 +143,15 @@ impl GenerationMirrorGpuWorldMirrorImpl for GenerationMirror {
 
     /// Uploads every row marked dirty since the last flush, coalesced into
     /// contiguous runs. Called from `World::flush_gpu_mirror`, alongside
-    /// (not instead of) [`super::SceneGpuStore::flush_gpu_mirror`] — call
-    /// both once per frame, same as before this type deferred its writes.
-     fn flush(&self, queue: &wgpu::Queue) {
+    /// (not instead of) the store's columns, once per frame; `batch` takes the
+    /// scattered rows with theirs.
+     fn flush(&self, queue: &wgpu::Queue, batch: &mut ScatterBatch) -> SyncStats {
         profiling::profile_scope_loc!("World::gpu::GenerationMirror::flush");
-        if self.buf.flush(queue).ranges > 0 {
+        let stats = self.buf.flush(queue, batch);
+        if stats.ranges > 0 {
             self.content_generation.fetch_add(1, Ordering::Relaxed);
         }
+        stats
     }
 
     /// The generation buffer as a consumer-facing handle: one `u32` per

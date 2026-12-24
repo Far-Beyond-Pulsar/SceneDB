@@ -81,7 +81,7 @@ pub use pulsar_scenedb::gpu::dirty_tracked_scene_buffer::*;
 #[allow(unused_imports)]
 use crate::imps::*;
 use crate::gpu::dynamic_buffer::CapacityError;
-use crate::gpu::scatter_write::ScatterWritePipeline;
+use crate::gpu::scatter_write::{ScatterBatch, ScatterWritePipeline};
 use crate::gpu::{DirtyMask, DynamicGpuBuffer, SyncStats};
 use crate::page::Pod;
 use std::cell::UnsafeCell;
@@ -139,6 +139,18 @@ mod tests {
         data
     }
 
+    /// A flush of `buf` alone.
+    fn flush<T: Pod + Send + Sync + 'static>(
+        buf: &DirtyTrackedSceneBuffer<T>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> SyncStats {
+        let mut batch = ScatterBatch::default();
+        let stats = buf.flush(queue, &mut batch);
+        ScatterWritePipeline::new(device).submit(device, queue, &batch);
+        stats
+    }
+
     #[test]
     fn marking_dirty_does_not_touch_the_gpu_until_flush() {
         let (device, queue) = test_device();
@@ -154,7 +166,7 @@ mod tests {
         buf.with_buffer(&mut |b| before = readback(&device, &queue, b, 8 * 4));
         assert!(before.iter().all(|&b| b == 0), "no GPU write must have happened before flush");
 
-        let stats = buf.flush(&queue);
+        let stats = flush(&buf, &device, &queue);
         // Two runs: [0,1] (adjacent, one coalesced write) and [5,5] --
         // strict adjacency (no gap bridging), matching SceneBuffer::sync_region's
         // GAP_MERGE_THRESHOLD == 0 default.
@@ -169,7 +181,7 @@ mod tests {
         assert_eq!(at(5), 555);
 
         // A second flush with nothing newly dirty must be a true no-op.
-        let stats2 = buf.flush(&queue);
+        let stats2 = flush(&buf, &device, &queue);
         assert_eq!(stats2.ranges, 0);
         assert_eq!(stats2.bytes, 0);
     }
@@ -182,7 +194,7 @@ mod tests {
         buf.mark_dirty(0, 1);
         buf.mark_dirty(50, 999); // far past initial capacity of 2
 
-        let stats = buf.flush(&queue);
+        let stats = flush(&buf, &device, &queue);
         assert_eq!(stats.ranges, 2);
 
         let mut bytes = Vec::new();
@@ -200,7 +212,7 @@ mod tests {
         for row in 0..500u32 {
             buf.mark_dirty(row, row * 2);
         }
-        let stats = buf.flush(&queue);
+        let stats = flush(&buf, &device, &queue);
         assert_eq!(stats.ranges, 1, "500 contiguous dirty rows must coalesce into one range");
 
         let mut bytes = Vec::new();
@@ -214,7 +226,7 @@ mod tests {
         let (device, queue) = test_device();
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", 2);
         buf.mark_dirty(999, 42);
-        buf.flush(&queue);
+        flush(&buf, &device, &queue);
 
         let shrank = buf.shrink_to_fit(&queue, 999, 1.0);
         assert!(shrank);
@@ -226,7 +238,7 @@ mod tests {
 
         // Further marks/flushes must still work correctly post-shrink.
         buf.mark_dirty(500, 777);
-        buf.flush(&queue);
+        flush(&buf, &device, &queue);
         let mut bytes2 = Vec::new();
         buf.with_buffer(&mut |b| bytes2 = readback(&device, &queue, b, 1000 * 4));
         assert_eq!(u32::from_ne_bytes(bytes2[500 * 4..500 * 4 + 4].try_into().unwrap()), 777);
@@ -260,7 +272,7 @@ mod tests {
             }
         });
 
-        let stats = buf.flush(&queue);
+        let stats = flush(&buf, &device, &queue);
         assert_eq!(stats.ranges, 1, "every row in [0, THREADS*PER_THREAD) was marked -- one contiguous run");
 
         let mut bytes = Vec::new();
@@ -289,7 +301,7 @@ mod tests {
             buf.mark_dirty(row, row * 1000 + 7);
         }
 
-        let stats = buf.flush(&queue);
+        let stats = flush(&buf, &device, &queue);
         assert_eq!(stats.ranges, 1, "scatter path reports one GPU operation regardless of how many rows were scattered");
         assert_eq!(stats.bytes, dirty_rows.len() as u64 * 4);
 
@@ -323,7 +335,7 @@ mod tests {
         for &row in &dirty_rows {
             buf.mark_dirty(row, value_for(row));
         }
-        let stats = buf.flush(&queue);
+        let stats = flush(&buf, &device, &queue);
         assert_eq!(stats.ranges, 1, "scatter path (40 runs's worth of isolation exceeds the threshold)");
 
         let mut bytes = Vec::new();
@@ -358,7 +370,7 @@ mod tests {
         buf.mark_dirty(40, 1);
         buf.mark_dirty(3, 2);
         buf.mark_dirty(17, 3);
-        buf.flush(&queue);
+        flush(&buf, &device, &queue);
         let first = buf.flushed_rows().expect("flushed");
         assert_eq!((first.count, first.sequence), (3, 1));
         let words = readback(&device, &queue, &first.buffer, 4 * 4);
@@ -366,14 +378,60 @@ mod tests {
         assert_eq!(words, vec![3, 3, 17, 40]);
 
         // An empty flush changes nothing; the next real one replaces the list.
-        buf.flush(&queue);
+        flush(&buf, &device, &queue);
         assert_eq!(buf.flushed_rows().unwrap().sequence, 1);
         buf.mark_dirty(9, 4);
-        buf.flush(&queue);
+        flush(&buf, &device, &queue);
         let second = buf.flushed_rows().unwrap();
         assert_eq!((second.count, second.sequence), (1, 2));
         let words = readback(&device, &queue, &second.buffer, 2 * 4);
         let words: Vec<u32> = words.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
         assert_eq!(words, vec![1, 9]);
+    }
+
+    #[test]
+    fn columns_flushed_together_each_get_their_own_rows() {
+        let (device, queue) = test_device();
+        let narrow: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "narrow", 256);
+        let wide: DirtyTrackedSceneBuffer<[u32; 5]> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "wide", 256);
+        let scatter = ScatterWritePipeline::new(&device);
+        // The second round is larger than the upload buffer the first one left.
+        for (round, count) in [(1u32, 7u32), (2, 100)] {
+            let narrow_rows: Vec<u32> = (0..count).map(|i| i * 2).collect();
+            let wide_rows: Vec<u32> = (0..count).map(|i| i * 2 + 1).collect();
+            for &row in &narrow_rows {
+                narrow.mark_dirty(row, row + round * 1000);
+            }
+            for &row in &wide_rows {
+                wide.mark_dirty(row, core::array::from_fn(|w| row * 10 + w as u32 + round * 10_000));
+            }
+            let mut batch = ScatterBatch::default();
+            narrow.flush(&queue, &mut batch);
+            wide.flush(&queue, &mut batch);
+            assert_eq!(batch.jobs.len(), 2);
+            scatter.submit(&device, &queue, &batch);
+
+            let words = |buffer: &wgpu::Buffer, count: usize| -> Vec<u32> {
+                let bytes = readback(&device, &queue, buffer, count as u64 * 4);
+                bytes.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect()
+            };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            narrow.with_buffer(&mut |buffer| a = words(buffer, 256));
+            wide.with_buffer(&mut |buffer| b = words(buffer, 256 * 5));
+            for row in 0..256u32 {
+                let named = narrow_rows.contains(&row);
+                assert_eq!(a[row as usize], if named { row + round * 1000 } else { 0 }, "row {row}");
+                let named = wide_rows.contains(&row);
+                for w in 0..5u32 {
+                    let expected = if named { row * 10 + w + round * 10_000 } else { 0 };
+                    assert_eq!(b[(row * 5 + w) as usize], expected, "row {row} word {w}");
+                }
+            }
+            for (column, rows) in [(narrow.flushed_rows(), &narrow_rows), (wide.flushed_rows(), &wide_rows)] {
+                let listed = words(&column.expect("flushed").buffer, count as usize + 1);
+                assert_eq!(listed[0], count);
+                assert_eq!(&listed[1..], rows.as_slice());
+            }
+        }
     }
 }

@@ -520,11 +520,12 @@ impl AssetBudget {
 }
 
 /// The entities of one asset's binding that are still to be bound (the last
-/// first, so `pop` takes the next).
+/// first, so `pop` takes the next). One that no longer names the asset when its
+/// turn comes is passed over.
 #[doc(hidden)] pub struct PartialBind {
     #[doc(hidden)] pub id: AssetId,
     #[doc(hidden)] pub kind: &'static str,
-    #[doc(hidden)] pub apply: ApplyFn,
+    #[doc(hidden)] pub binding: Binding,
     #[doc(hidden)] pub entities: Vec<Entity>,
 }
 
@@ -556,8 +557,10 @@ impl AssetBudget {
     /// are given back [`Self::release_delay`] pumps later if still unused.
     #[doc(hidden)] pub releasing: HashMap<AssetId, u64>,
     #[doc(hidden)] pub release_delay: u64,
-    /// Dependents of an asset that a pump ran out of time before reaching: one
-    /// asset shared by thousands of entities is bound over several frames.
+    /// Dependents still to be bound to an asset that is here: those that
+    /// started naming it since, and those a pump ran out of time before
+    /// reaching (one asset shared by thousands of entities is bound over
+    /// several frames).
     #[doc(hidden)] pub partial_binds: std::collections::VecDeque<PartialBind>,
     /// Assets whose next tier should load once no first tier waits.
     #[doc(hidden)] pub upgrades: HashSet<AssetId>,

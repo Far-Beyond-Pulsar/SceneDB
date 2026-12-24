@@ -210,6 +210,8 @@ pub(crate) trait SceneGpuStoreGpuSceneStoreImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_flush_gpu_mirror(&self, queue: &wgpu::Queue) -> SyncStats;
     #[allow(dead_code, clippy::all)]
+    fn flush_batch(&self, queue: &wgpu::Queue, batch: super::scatter_write::ScatterBatch) -> SyncStats;
+    #[allow(dead_code, clippy::all)]
     fn imp_with_dirty_tracked_buffer_for_id(&self, id: ComponentId, f: &mut dyn FnMut(&wgpu::Buffer));
     #[allow(dead_code, clippy::all)]
     fn imp_dirty_tracked_epoch_for_id(&self, id: ComponentId) -> Option<u64>;
@@ -285,6 +287,7 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
             gpu_buffers: RwLock::new(HashMap::new()),
             growable_gpu_buffers: RwLock::new(HashMap::new()),
             dirty_tracked_gpu_buffers: RwLock::new(HashMap::new()),
+            scatter: super::scatter_write::ScatterWritePipeline::imp_new(ctx.device()),
             var_len_pools: RwLock::new(HashMap::new()),
             interned_var_len_pools: RwLock::new(HashMap::new()),
             tier_engine: Arc::new(super::tier::TierEngine::new()),
@@ -2125,16 +2128,23 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
     /// [`Self::flush_tier_transitions`] directly (a second drain is a
     /// harmless no-op).
      fn imp_flush_gpu_mirror(&self, queue: &wgpu::Queue) -> SyncStats {
+        self.flush_batch(queue, Default::default())
+    }
+
+    /// [`Self::flush_gpu_mirror`], with the scattered rows of what was flushed
+    /// before it in `batch`: they go to the GPU with this store's.
+     fn flush_batch(&self, queue: &wgpu::Queue, mut batch: super::scatter_write::ScatterBatch) -> SyncStats {
         profiling::profile_scope_loc!("SceneGpuStore::flush_gpu_mirror");
         let mut total = SyncStats { ranges: 0, bytes: 0 };
         for (&id, buf) in self.dirty_tracked_gpu_buffers.read().expect("SceneGpuStore dirty_tracked_gpu_buffers lock poisoned").iter() {
-            let stats = buf.flush(queue);
+            let stats = buf.flush(queue, &mut batch);
             if stats.ranges > 0 {
                 self.note_content_write_for_id(id);
             }
             total.ranges += stats.ranges;
             total.bytes += stats.bytes;
         }
+        self.scatter.imp_submit(&self.device, queue, &batch);
         let _tier = self.imp_flush_tier_transitions(queue);
         total
     }
