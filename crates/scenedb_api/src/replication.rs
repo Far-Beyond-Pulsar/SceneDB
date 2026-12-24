@@ -825,7 +825,8 @@ impl Default for ReplicationRegistry {
     }
 }
 
-/// Frame-consistent set of state changes for one connection.
+/// Frame-consistent set of state changes, for peers that share entity handles and lose nothing: an editor's
+/// session, a replay. For players of a game see [`crate::cells::world`].
 #[derive(Clone, Debug)]
 pub struct Delta {
     pub frame: u64,
@@ -840,6 +841,11 @@ pulsar_boundary::boundary! {
     #[doc(hidden)]
     pub struct DeltaReplicationFns via (crate::boundary::api().replication_delta);
     impl Delta {
+        /// Fill in the fields of every component that changed, as they are in `world` now.
+        ///
+        /// A tracker notes that a component changed, not to what: a write through `get_mut` cannot know. A
+        /// component that is gone, or that `schema` does not have, keeps what it had.
+        pub fn read_values(&mut self, world: &crate::World, schema: &ReplicationRegistry);
         /// Serialize this Delta into a byte buffer for network transport.
         ///
         /// Wire format (all values little-endian):

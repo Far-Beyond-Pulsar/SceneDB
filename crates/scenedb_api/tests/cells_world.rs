@@ -221,6 +221,11 @@ fn a_player_has_the_components_of_what_is_near() {
     assert_eq!((other.aim, other.seed, other.health, other.name.as_str()), (40, 1234, 12.0, "Grace"));
     assert_eq!((own.aim, own.seed, own.health, own.gold), (99, 1234, 12.0, 250));
 
+    // Nothing is a value too.
+    game.world.get_mut::<Body>(hero).unwrap().name.clear();
+    game.settle();
+    assert_eq!(game.seen::<Body>(0, hero).unwrap().name, "");
+
     // It passes to the other player.
     game.publisher.set_owner(hero, Some(0));
     game.settle();

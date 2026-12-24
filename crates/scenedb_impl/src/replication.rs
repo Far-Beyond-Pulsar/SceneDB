@@ -657,6 +657,7 @@ pub fn decode_archetype_key(bytes: &[u8]) -> Option<Vec<ComponentId>> {
 
 
 pub(crate) trait DeltaReplicationImpl: Sized {
+    fn imp_read_values(&mut self, world: &crate::World, schema: &ReplicationRegistry);
     #[allow(dead_code, clippy::all)]
     fn imp_to_bytes(&self) -> Vec<u8>;
     #[allow(dead_code, clippy::all)]
@@ -668,6 +669,20 @@ pub(crate) trait DeltaReplicationImpl: Sized {
 }
 
 impl DeltaReplicationImpl for Delta {
+    fn imp_read_values(&mut self, world: &crate::World, schema: &ReplicationRegistry) {
+        for delta in &mut self.component_deltas {
+            let Some(schema) = schema.imp_schema(delta.component_type) else { continue };
+            let Some(value) = world.get_dyn(delta.entity, delta.component_type) else { continue };
+            delta.field_data.resize(schema.fields.len(), Vec::new());
+            for (field, bytes) in schema.fields.iter().zip(&mut delta.field_data) {
+                bytes.clear();
+                if let Some(ops) = &field.value {
+                    (ops.encode)(value, bytes);
+                }
+            }
+        }
+    }
+
     /// Serialize this Delta into a byte buffer for network transport.
     ///
     /// Wire format (all values little-endian):
@@ -930,6 +945,7 @@ impl DeltaReplicationImpl for Delta {
 }
 
 pub(crate) const API_REPLICATION_DELTA: pulsar_scenedb::replication::DeltaReplicationFns = pulsar_scenedb::replication::DeltaReplicationFns {
+    read_values: <Delta as DeltaReplicationImpl>::imp_read_values,
     to_bytes: <Delta as DeltaReplicationImpl>::imp_to_bytes,
     from_bytes: <Delta as DeltaReplicationImpl>::imp_from_bytes,
     apply: <Delta as DeltaReplicationImpl>::imp_apply,

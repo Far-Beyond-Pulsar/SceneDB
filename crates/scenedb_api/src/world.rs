@@ -309,13 +309,9 @@ impl World {
             }
 
             if let Some(t) = tracker.as_deref_mut() {
-                // Capture bytes before the value is moved into the column.
-                // SAFETY: `value_ptr` points at a live value of `value_size`
-                // bytes, owned by `source` until `overwrite` below.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(source.value_ptr() as *const u8, source.value_size())
-                };
-                t.record_component_change(entity, cid, 0, bytes.to_vec());
+                // That it changed, like every other write: `Delta::read_values` reads the fields from the
+                // world. The component's bytes are no field of it.
+                t.record_component_change(entity, cid, 0, Vec::new());
             }
             source.overwrite(col.as_mut(), old_row);
             self.record_journal(entity, cid, crate::change_journal::ComponentChangeKind::Inserted);
@@ -1087,7 +1083,6 @@ impl std::error::Error for InsertDynError {}
     fn value_type_id(&self) -> std::any::TypeId;
     /// Points at the value while `self` still owns it.
     fn value_ptr(&self) -> *const ();
-    fn value_size(&self) -> usize;
     fn new_column(&self) -> Box<dyn ErasedColumn>;
     /// Replace the value at `row` of `col`, dropping the old one.
     fn overwrite(self, col: &mut dyn ErasedColumn, row: usize);
@@ -1107,9 +1102,6 @@ impl<T: Component> InsertSource for TypedInsert<T> {
     #[inline]
     fn value_ptr(&self) -> *const () {
         &self.0 as *const T as *const ()
-    }
-    fn value_size(&self) -> usize {
-        std::mem::size_of::<T>()
     }
     fn new_column(&self) -> Box<dyn ErasedColumn> {
         Box::new(Column::<T>::new())
