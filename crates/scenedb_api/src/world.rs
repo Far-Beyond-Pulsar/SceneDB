@@ -108,12 +108,38 @@ pub struct World {
     #[doc(hidden)] pub extensions: std::sync::Mutex<Extensions>,
     /// Seqlock stripes for shared-reference access ([`crate::shared`]); created by the first shared call, never touched by any other path.
     #[doc(hidden)] pub shared_stripes: crate::shared::SharedStripesCell,
+    /// See [`Self::set_replication_slot_limit`].
+    #[doc(hidden)]
+    pub replication_slot_limit: u32,
 }
 
 /// [`World::extension`]'s storage.
 pub type Extensions = AHashMap<std::any::TypeId, std::sync::Arc<dyn Any + Send + Sync>>;
 
 impl World {
+    /// Default of [`Self::set_replication_slot_limit`]: 16,777,216 slots, at most about
+    /// 256 MiB of entity table.
+    pub const DEFAULT_REPLICATION_SLOT_LIMIT: u32 = 1 << 24;
+
+    /// The most entity slots a replicated spawn may grow this world's table to.
+    #[inline]
+    pub fn replication_slot_limit(&self) -> u32 {
+        self.replication_slot_limit
+    }
+
+    /// Bound the memory a delta can make this receiver allocate.
+    ///
+    /// [`crate::replication::Delta::apply`] places each spawn at the sender's entity index, so
+    /// the table grows to the highest index received, at about 16 bytes a slot, and is not
+    /// shrunk. A delta naming an index at or past `slots` is refused with
+    /// [`crate::replication::ErrorCode::SlotLimit`] and changes nothing. Indices are recycled,
+    /// so set this above the most entities the sender holds at once. Slots the table already
+    /// has stay usable whatever the limit.
+    #[inline]
+    pub fn set_replication_slot_limit(&mut self, slots: u32) {
+        self.replication_slot_limit = slots;
+    }
+
     /// Whether a change tracker is currently attached (see
     /// [`Self::attach_change_tracker`]).
     pub fn has_change_tracker(&self) -> bool {

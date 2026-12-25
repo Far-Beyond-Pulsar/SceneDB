@@ -37,6 +37,8 @@ fuzz_target!(|data: &[u8]| {
     FuzzComponent::register_replication(&mut registry);
 
     let mut world = World::new();
+    // Keeps each run's table small; a spawn past it must be refused.
+    world.set_replication_slot_limit(1 << 16);
     // Must never panic no matter what a successfully-decoded-but-adversarial
     // Delta contains — a real `Err` return is fine, a crash is not.
     let _ = delta.apply(&mut world, &registry);

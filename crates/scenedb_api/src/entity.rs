@@ -24,7 +24,7 @@ impl Entity {
     /// The generation counter for stale-handle detection.
     ///
     /// Each time a slot is recycled the generation is incremented.  An entity
-    /// handle is alive iff `handle.generation() == world.entity_slots[handle.index()].generation`.
+    /// handle is alive iff its generation matches its slot's and the slot is occupied.
     #[inline]
     pub fn generation(self) -> u32 {
         (self.0 >> 32) as u32
@@ -76,5 +76,6 @@ impl fmt::Display for Entity {
 #[doc(hidden)] pub struct EntitySlot {
     pub generation: u32,
     pub archetype: crate::archetype::ArchetypeId,
+    /// `u32::MAX` while no entity occupies the slot.
     pub row: u32,
 }
