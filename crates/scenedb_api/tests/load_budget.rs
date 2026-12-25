@@ -113,6 +113,9 @@ fn loads_in_flight_stay_within_the_budget() {
     let sources: Vec<String> = ["e0 8", "e1 8", "e2 9", "e3 8"].map(str::to_owned).into();
     spawn(&mut world, "l-large", &sources);
     settle(&mut world);
-    assert_eq!(ORDER.lock().unwrap()[0], "e2 9");
+    // Loads the dropped world had queued may still run beside these.
+    let order = ORDER.lock().unwrap();
+    assert_eq!(order.iter().find(|s| s.starts_with('e')).map(String::as_str), Some("e2 9"));
+    drop(order);
     set_load_budget(None);
 }
