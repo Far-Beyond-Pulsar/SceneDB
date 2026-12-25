@@ -161,7 +161,11 @@ fn one_thousand_events_ordering_and_direction_enforcement() {
     let view = DeltaView {
         spawned: &delta.spawned,
         despawned: &delta.despawned,
-        component_deltas: delta.component_deltas.iter().collect(),
+        component_deltas: delta
+            .component_deltas
+            .iter()
+            .map(std::borrow::Cow::Borrowed)
+            .collect(),
         events: delta.events.iter().collect(),
     };
 

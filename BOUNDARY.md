@@ -172,6 +172,7 @@ In one pass: a throwaway rewriter moved types, wrote the `boundary!` declaration
 - **A package selection without `tools/plugin_builder`** (`cargo check --workspace`) has to enable the API's
   features on the implementation itself (`--features scenedb_impl/telemetry`).
 - **Doctests** (including the `compile_fail` tests of the frame phases) do not run: Cargo runs none for a dylib.
+  `cargo test -p scenedb_impl --doc` runs the implementation's own, which link it in with `install_static`.
 - **Builds that do not use `plugin_builder`** (`just build`) do not build `scenedb_impl`.
 
 ## 8. Checks at every step, and "done"

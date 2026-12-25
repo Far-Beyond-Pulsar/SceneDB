@@ -228,9 +228,11 @@
 pub use pulsar_scenedb::replication::*;
 #[allow(unused_imports)]
 use crate::imps::*;
+use std::borrow::Cow;
 use crate::cells::Number;
 use crate::archetype::ArchetypeKey;
 use crate::component::ComponentId;
+use crate::entity::FREE_ROW;
 use crate::entity::Entity;
 use crate::snapshot::LivenessSnapshot;
 use crate::spatial::{Aabb, SpatialCell};
@@ -639,7 +641,8 @@ pub fn decode_archetype_key(bytes: &[u8]) -> Option<Vec<ComponentId>> {
         return None;
     }
     let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if 4 + count * 4 != bytes.len() {
+    // Not `4 + count * 4`: the count is off the wire and could overflow.
+    if (bytes.len() - 4) % 4 != 0 || count != (bytes.len() - 4) / 4 {
         return None;
     }
     let mut ids = Vec::with_capacity(count);
@@ -654,8 +657,6 @@ pub fn decode_archetype_key(bytes: &[u8]) -> Option<Vec<ComponentId>> {
 
 // ── Delta ──────────────────────────────────────────────────────────────────
 
-
-
 pub(crate) trait DeltaReplicationImpl: Sized {
     fn imp_read_values(&mut self, world: &crate::World, schema: &ReplicationRegistry);
     #[allow(dead_code, clippy::all)]
@@ -666,6 +667,16 @@ pub(crate) trait DeltaReplicationImpl: Sized {
     fn imp_apply(&self, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<(), ErrorCode>;
     #[allow(dead_code, clippy::all)]
     fn imp_apply_with_scratch(&self, world: &mut crate::World, schema: &ReplicationRegistry, _scratch: &mut Vec<u8>) -> Result<(), ErrorCode>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_apply_from_client(
+        &self,
+        world: &mut crate::World,
+        schema: &ReplicationRegistry,
+        authority: &AuthorityTable,
+        client: ClientId,
+    ) -> Result<u32, ErrorCode>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_split(&self, max_bytes: usize) -> Vec<Delta>;
 }
 
 impl DeltaReplicationImpl for Delta {
@@ -697,7 +708,8 @@ impl DeltaReplicationImpl for Delta {
     ///     for each field: `field_len: u32`, `field_data[field_len]: u8`
     /// `event_count: u32`
     ///   for each: `entity: u64`, `component_type: u32`, `event_field: u32`,
-    ///   `payload_len: u32`, `payload[payload_len]: u8`, `channel: u8`,
+    ///   `payload_len: u32`, `payload[payload_len]: u8`,
+    ///   `channel: u8` (0=ReliableOrdered, 1=Unreliable; not the handshake's numbering),
     ///   `has_target: u8`, `target_client: u64` (only if has_target != 0)
      fn imp_to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -734,6 +746,7 @@ impl DeltaReplicationImpl for Delta {
             buf.extend_from_slice(&ev.event_field.to_le_bytes());
             buf.extend_from_slice(&(ev.payload.len() as u32).to_le_bytes());
             buf.extend_from_slice(&ev.payload);
+            // Peers already speak these values, and nothing in a delta says which numbering it uses.
             buf.push(match ev.channel {
                 EventChannel::ReliableOrdered => 0,
                 EventChannel::Unreliable => 1,
@@ -755,7 +768,10 @@ impl DeltaReplicationImpl for Delta {
         let mut ofs = 0;
         macro_rules! read {
             ($n:expr) => {{
-                if ofs + $n > bytes.len() { return None; }
+                // `$n` comes off the wire: `ofs + $n` could overflow a 32-bit usize.
+                if $n > bytes.len() - ofs {
+                    return None;
+                }
                 let slice = &bytes[ofs..ofs + $n];
                 ofs += $n;
                 slice
@@ -834,7 +850,8 @@ impl DeltaReplicationImpl for Delta {
             let payload = read!(payload_len).to_vec();
             let channel = match read!(1)[0] {
                 0 => EventChannel::ReliableOrdered,
-                _ => EventChannel::Unreliable,
+                1 => EventChannel::Unreliable,
+                _ => return None,
             };
             let has_target = read!(1)[0];
             let target_client = if has_target != 0 {
@@ -876,11 +893,11 @@ impl DeltaReplicationImpl for Delta {
     ///
     /// Spawning an entity whose archetype names a component type `schema`
     /// has no local (non-handshake) registration for fails with
-    /// [`ErrorCode::InvalidData`] — see [`RowOps`]. A `ComponentDelta`
+    /// [`ErrorCode::InvalidData`] before anything changes — see [`RowOps`]. A `ComponentDelta`
     /// targeting a dead entity, or a field with no local `ops` (same
-    /// handshake limitation), is silently skipped rather than erroring; a
+    /// handshake limitation), is silently skipped rather than erroring. A
     /// genuine decode failure (malformed bytes from an untrusted peer) is
-    /// propagated as `Err` without panicking.
+    /// returned as `Err` before anything changes, without panicking.
      fn imp_apply(&self, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<(), ErrorCode> {
         let mut scratch = Vec::new();
         self.imp_apply_with_scratch(world, schema, &mut scratch)
@@ -902,19 +919,66 @@ impl DeltaReplicationImpl for Delta {
         schema: &ReplicationRegistry,
         _scratch: &mut Vec<u8>,
     ) -> Result<(), ErrorCode> {
+        // A spawn's index is off the wire and sizes the entity table: check them all before
+        // anything changes. Slots the table already has cost nothing more.
+        let limit = world.replication_slot_limit;
+        let bound = (limit as usize).max(world.entity_slots.len());
+        if let Some((entity, _)) = self
+            .spawned
+            .iter()
+            .find(|(e, _)| e.index() as usize >= bound)
+        {
+            return Err(ErrorCode::SlotLimit {
+                index: entity.index(),
+                limit,
+            });
+        }
+
+        // Likewise every spawn's components: one this world cannot build refuses the whole delta.
+        let mut keys = Vec::with_capacity(self.spawned.len());
+        for (_, blob) in &self.spawned {
+            let cids = decode_archetype_key(blob).unwrap_or_default();
+            if cids.iter().any(|&cid| schema.row_ops(cid).is_none()) {
+                return Err(ErrorCode::InvalidData);
+            }
+            keys.push(ArchetypeKey::imp_new(cids));
+        }
+
+        // And every field's bytes: a malformed one refuses the whole delta too.
+        for cd in &self.component_deltas {
+            let Some(s) = schema.imp_schema(cd.component_type) else {
+                continue;
+            };
+            for field in &s.fields {
+                if matches!(field.encoding, ReplicationEncoding::Event) {
+                    continue;
+                }
+                let bytes = cd
+                    .field_data
+                    .get(field.field_index as usize)
+                    .filter(|b| !b.is_empty());
+                if let (Some(ops), Some(bytes)) = (&field.ops, bytes) {
+                    (ops.check)(bytes)?;
+                }
+            }
+        }
+
         for &entity in &self.despawned {
             world.imp_despawn(entity);
         }
 
-        for (entity, blob) in &self.spawned {
-            let cids = decode_archetype_key(blob).unwrap_or_default();
-            let key = ArchetypeKey::imp_new(cids);
-            if world
-                .force_spawn_in_archetype(*entity, key, |cid| schema.row_ops(cid).copied())
-                .is_none()
-            {
-                return Err(ErrorCode::InvalidData);
-            }
+        for (&(entity, _), key) in self.spawned.iter().zip(keys) {
+            let spawned =
+                world.force_spawn_in_archetype(entity, key, |cid| schema.row_ops(cid).copied());
+            debug_assert!(spawned.is_some(), "components were checked above");
+        }
+        // One pass for all the spawns: removing each slot as it is filled would cost the free
+        // list's length per spawn.
+        if !self.spawned.is_empty() {
+            let slots = &world.entity_slots;
+            world
+                .free_slots
+                .retain(|&i| slots[i as usize].row == FREE_ROW);
         }
 
         for cd in &self.component_deltas {
@@ -942,6 +1006,105 @@ impl DeltaReplicationImpl for Delta {
         Ok(())
     }
 
+    fn imp_apply_from_client(
+        &self,
+        world: &mut crate::World,
+        schema: &ReplicationRegistry,
+        authority: &AuthorityTable,
+        client: ClientId,
+    ) -> Result<u32, ErrorCode> {
+        // A client neither creates nor destroys entities.
+        let mut refused = (self.spawned.len() + self.despawned.len()) as u32;
+        for cd in &self.component_deltas {
+            let Some(s) = schema.imp_schema(cd.component_type) else {
+                continue;
+            };
+            for field in &s.fields {
+                if matches!(field.encoding, ReplicationEncoding::Event) {
+                    continue;
+                }
+                let idx = field.field_index as usize;
+                let Some(bytes) = cd.field_data.get(idx).filter(|b| !b.is_empty()) else {
+                    continue;
+                };
+                let owner = authority
+                    .field_owners
+                    .iter()
+                    .find(|(e, c, f, _)| {
+                        *e == cd.entity && *c == cd.component_type && *f == field.field_index
+                    })
+                    .map_or_else(|| authority.imp_owner_of(cd.entity), |entry| entry.3);
+                // Its owner writes what the schema leaves to the owner; in a shared session
+                // every peer writes everything.
+                let allowed = match owner {
+                    Ownership::Server => false,
+                    Ownership::Client(id) => {
+                        id == client
+                            && matches!(
+                                field.condition,
+                                ReplicationCondition::ClientAuthority
+                                    | ReplicationCondition::ClientToServer
+                            )
+                    }
+                    Ownership::Shared => true,
+                };
+                if !allowed {
+                    refused = refused.saturating_add(1);
+                    continue;
+                }
+                let Some(ops) = &field.ops else {
+                    continue;
+                };
+                world.write_component_field(cd.entity, cd.component_type, &*ops.decode_into, bytes)?;
+            }
+        }
+        Ok(refused)
+    }
+
+    fn imp_split(&self, max_bytes: usize) -> Vec<Delta> {
+        // Two frame numbers and four counts.
+        const HEADER: usize = 32;
+        let empty = || Delta {
+            frame: self.frame,
+            base_frame: self.base_frame,
+            spawned: Vec::new(),
+            despawned: Vec::new(),
+            component_deltas: Vec::new(),
+            events: Vec::new(),
+        };
+        let mut parts = Vec::new();
+        let mut part = empty();
+        let mut size = HEADER;
+        macro_rules! put {
+            ($len:expr, $list:ident, $item:expr) => {{
+                let len = $len;
+                if size > HEADER && size.saturating_add(len) > max_bytes {
+                    parts.push(std::mem::replace(&mut part, empty()));
+                    size = HEADER;
+                }
+                size = size.saturating_add(len);
+                part.$list.push($item);
+            }};
+        }
+        // The order `apply` works in, so parts applied in order do what the whole would.
+        for &entity in &self.despawned {
+            put!(8, despawned, entity);
+        }
+        for spawn in &self.spawned {
+            put!(12 + spawn.1.len(), spawned, spawn.clone());
+        }
+        for cd in &self.component_deltas {
+            let len = 16 + cd.field_data.iter().map(|f| 4 + f.len()).sum::<usize>();
+            put!(len, component_deltas, cd.clone());
+        }
+        for event in &self.events {
+            let target = if event.target_client.is_some() { 8 } else { 0 };
+            put!(22 + event.payload.len() + target, events, event.clone());
+        }
+        parts.push(part);
+        parts
+    }
+
 }
 
 pub(crate) const API_REPLICATION_DELTA: pulsar_scenedb::replication::DeltaReplicationFns = pulsar_scenedb::replication::DeltaReplicationFns {
@@ -950,6 +1113,8 @@ pub(crate) const API_REPLICATION_DELTA: pulsar_scenedb::replication::DeltaReplic
     from_bytes: <Delta as DeltaReplicationImpl>::imp_from_bytes,
     apply: <Delta as DeltaReplicationImpl>::imp_apply,
     apply_with_scratch: <Delta as DeltaReplicationImpl>::imp_apply_with_scratch,
+    apply_from_client: <Delta as DeltaReplicationImpl>::imp_apply_from_client,
+    split: <Delta as DeltaReplicationImpl>::imp_split,
 };
 
 
@@ -1416,19 +1581,34 @@ impl RelevanceSetReplicationImpl for RelevanceSet {
         let component_deltas = delta
             .component_deltas
             .iter()
-            .filter(|cd| {
+            .filter_map(|cd| {
                 if !self.relevant_entities.contains(&cd.entity) {
-                    return false;
+                    return None;
                 }
+                let mut seen = Cow::Borrowed(cd);
+                let Some(schema) = schema_registry.imp_schema(cd.component_type) else {
+                    return Some(seen);
+                };
                 let owner = authority.imp_owner_of(cd.entity);
-                if let Some(schema) = schema_registry.imp_schema(cd.component_type) {
-                    for field in &schema.fields {
-                        if !condition_passes(&field.condition, &owner, &client) {
-                            return false;
-                        }
+                for field in &schema.fields {
+                    // An event's condition is its direction, not who sees the component.
+                    if matches!(field.encoding, ReplicationEncoding::Event)
+                        || condition_passes(&field.condition, &owner, &client)
+                    {
+                        continue;
+                    }
+                    let idx = field.field_index as usize;
+                    if seen
+                        .field_data
+                        .get(idx)
+                        .is_some_and(|bytes| !bytes.is_empty())
+                    {
+                        // Empty bytes are a field that was not sent.
+                        seen.to_mut().field_data[idx].clear();
                     }
                 }
-                true
+                let hidden = matches!(seen, Cow::Owned(_));
+                (!hidden || seen.field_data.iter().any(|bytes| !bytes.is_empty())).then_some(seen)
             })
             .collect();
 
@@ -1744,6 +1924,10 @@ pub(crate) trait SnapshotReplicationImpl: Sized {
     fn imp_capture_cells(cells: &[SpatialCell], schema: &ReplicationRegistry, frame: u64) -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_restore_to_cells(&self, cells: &mut [SpatialCell], schema: &ReplicationRegistry) -> Result<(), ErrorCode>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_to_bytes(&self) -> Vec<u8>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_from_bytes(bytes: &[u8]) -> Option<Self>;
 }
 
 impl SnapshotReplicationImpl for Snapshot {
@@ -1812,6 +1996,16 @@ impl SnapshotReplicationImpl for Snapshot {
     /// mid-stream — a corrupt snapshot leaves the caller no better fallback
     /// to keep going with.
      fn imp_restore_to_world(&self, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<(), ErrorCode> {
+        // As in `Delta::apply`: an index off the wire sizes the entity table.
+        let limit = world.replication_slot_limit;
+        let bound = (limit as usize).max(world.entity_slots.len());
+        if let Some(snap) = self.entities.iter().find(|s| s.entity.index() as usize >= bound) {
+            return Err(ErrorCode::SlotLimit {
+                index: snap.entity.index(),
+                limit,
+            });
+        }
+
         for entity_snap in &self.entities {
             let cids: Vec<ComponentId> = entity_snap.components.iter().map(|(cid, _)| *cid).collect();
             let key = ArchetypeKey::imp_new(cids);
@@ -2035,6 +2229,83 @@ impl SnapshotReplicationImpl for Snapshot {
         Ok(())
     }
 
+     fn imp_to_bytes(&self) -> Vec<u8> {
+        fn components(buf: &mut Vec<u8>, components: &[(ComponentId, Vec<Vec<u8>>)]) {
+            buf.extend_from_slice(&(components.len() as u32).to_le_bytes());
+            for (cid, fields) in components {
+                buf.extend_from_slice(&cid.0.to_le_bytes());
+                buf.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+                for field in fields {
+                    buf.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(field);
+                }
+            }
+        }
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&self.frame.to_le_bytes());
+        buf.extend_from_slice(&(self.entities.len() as u32).to_le_bytes());
+        for snap in &self.entities {
+            buf.extend_from_slice(&snap.entity.bits().to_le_bytes());
+            components(&mut buf, &snap.components);
+        }
+        buf.extend_from_slice(&(self.cell_rows.len() as u32).to_le_bytes());
+        for row in &self.cell_rows {
+            buf.extend_from_slice(&(row.cell_index as u64).to_le_bytes());
+            components(&mut buf, &row.components);
+        }
+        buf
+    }
+
+     fn imp_from_bytes(bytes: &[u8]) -> Option<Self> {
+        fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            if n > bytes.len() {
+                return None;
+            }
+            let (head, tail) = bytes.split_at(n);
+            *bytes = tail;
+            Some(head)
+        }
+        fn u32_of(bytes: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(bytes, 4)?.try_into().ok()?))
+        }
+        fn u64_of(bytes: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(take(bytes, 8)?.try_into().ok()?))
+        }
+        // Counts come off the wire: nothing is reserved past what the input could hold.
+        fn components(bytes: &mut &[u8]) -> Option<Vec<(ComponentId, Vec<Vec<u8>>)>> {
+            let count = u32_of(bytes)?;
+            let mut out = Vec::with_capacity((count as usize).min(bytes.len() / 8));
+            for _ in 0..count {
+                let cid = ComponentId(u32_of(bytes)?);
+                let field_count = u32_of(bytes)?;
+                let mut fields = Vec::with_capacity((field_count as usize).min(bytes.len() / 4));
+                for _ in 0..field_count {
+                    let len = u32_of(bytes)? as usize;
+                    fields.push(take(bytes, len)?.to_vec());
+                }
+                out.push((cid, fields));
+            }
+            Some(out)
+        }
+
+        let mut rest = bytes;
+        let frame = u64_of(&mut rest)?;
+        let entity_count = u32_of(&mut rest)?;
+        let mut entities = Vec::with_capacity((entity_count as usize).min(rest.len() / 12));
+        for _ in 0..entity_count {
+            let entity = Entity::imp_from_bits(u64_of(&mut rest)?);
+            entities.push(EntitySnapshot { entity, components: components(&mut rest)? });
+        }
+        let row_count = u32_of(&mut rest)?;
+        let mut cell_rows = Vec::with_capacity((row_count as usize).min(rest.len() / 12));
+        for _ in 0..row_count {
+            let cell_index = usize::try_from(u64_of(&mut rest)?).ok()?;
+            cell_rows.push(CellRowSnapshot { cell_index, components: components(&mut rest)? });
+        }
+        Some(Self { frame, entities, cell_rows })
+    }
+
 }
 
 pub(crate) const API_REPLICATION_SNAPSHOT: pulsar_scenedb::replication::SnapshotReplicationFns = pulsar_scenedb::replication::SnapshotReplicationFns {
@@ -2043,6 +2314,8 @@ pub(crate) const API_REPLICATION_SNAPSHOT: pulsar_scenedb::replication::Snapshot
     restore_to_world: <Snapshot as SnapshotReplicationImpl>::imp_restore_to_world,
     capture_cells: <Snapshot as SnapshotReplicationImpl>::imp_capture_cells,
     restore_to_cells: <Snapshot as SnapshotReplicationImpl>::imp_restore_to_cells,
+    to_bytes: <Snapshot as SnapshotReplicationImpl>::imp_to_bytes,
+    from_bytes: <Snapshot as SnapshotReplicationImpl>::imp_from_bytes,
 };
 
 
@@ -2771,6 +3044,391 @@ mod tests {
         assert_eq!(view.component_deltas.len(), 0);
     }
 
+    #[derive(Default)]
+    struct Pawn {
+        health: f32,
+        aim: f32,
+        secret: f32,
+    }
+
+    fn pawn_registry() -> ReplicationRegistry {
+        let mut reg = ReplicationRegistry::new();
+        let builder = reg
+            .register::<Pawn>()
+            .field(
+                "health",
+                |p| &p.health,
+                |p| &mut p.health,
+                ReplicationEncoding::Pod,
+                ReplicationCondition::ServerAuthority,
+            )
+            .field(
+                "aim",
+                |p| &p.aim,
+                |p| &mut p.aim,
+                ReplicationEncoding::Pod,
+                ReplicationCondition::ClientAuthority,
+            )
+            .field(
+                "secret",
+                |p| &p.secret,
+                |p| &mut p.secret,
+                ReplicationEncoding::Pod,
+                ReplicationCondition::OwnerOnly,
+            )
+            .event(
+                "shoot",
+                ReplicationCondition::ClientToServer,
+                EventChannel::ReliableOrdered,
+            );
+        reg.insert(builder);
+        reg
+    }
+
+    fn pawn_delta(entity: Entity) -> Delta {
+        Delta {
+            frame: 1, base_frame: 0,
+            spawned: vec![],
+            despawned: vec![],
+            component_deltas: vec![ComponentDelta {
+                entity,
+                component_type: crate::component::component_id::<Pawn>(),
+                field_data: [1.0f32, 2.0, 3.0]
+                    .iter()
+                    .map(|v| v.to_le_bytes().to_vec())
+                    .collect(),
+            }],
+            events: vec![],
+        }
+    }
+
+    #[test]
+    fn a_view_hides_fields_not_components_and_can_be_sent() {
+        let reg = pawn_registry();
+        let e = make_entity(0, 1);
+        let mut set = RelevanceSet::new();
+        set.add(e);
+        let mut authority = AuthorityTable::new();
+        authority.set_entity_owner(e, Ownership::Client(ClientId(1)));
+        let delta = pawn_delta(e);
+
+        let other = view_to_bytes(&set.filter(&delta, &authority, &reg, ClientId(2)), 1, 0);
+        let other = Delta::from_bytes(&other).unwrap();
+        let fields = &other.component_deltas[0].field_data;
+        assert!(!fields[0].is_empty() && !fields[1].is_empty() && fields[2].is_empty());
+
+        let owner = set.filter(&delta, &authority, &reg, ClientId(1));
+        assert!(owner.component_deltas[0]
+            .field_data
+            .iter()
+            .all(|f| !f.is_empty()));
+    }
+
+    #[test]
+    fn a_snapshot_reads_back_and_restores_a_world() {
+        let reg = pawn_registry();
+        let mut world = crate::World::new();
+        let e = world.spawn();
+        world.insert(e, Pawn::default());
+        let bytes = Snapshot::capture_full(&world, &reg, 9).to_bytes();
+        let read = Snapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(read.frame, 9);
+        assert_eq!(read.to_bytes(), bytes);
+        let mut other = crate::World::new();
+        read.restore_to_world(&mut other, &reg).unwrap();
+        assert!(other.get::<Pawn>(e).is_some());
+        for cut in 0..bytes.len() {
+            assert!(Snapshot::from_bytes(&bytes[..cut]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_snapshot_past_the_slot_limit_is_refused() {
+        let reg = pawn_registry();
+        let mut world = crate::World::new();
+        world.set_replication_slot_limit(4);
+        let snapshot = Snapshot {
+            frame: 1,
+            entities: vec![EntitySnapshot { entity: make_entity(1000, 0), components: Vec::new() }],
+            cell_rows: Vec::new(),
+        };
+        assert!(matches!(
+            snapshot.restore_to_world(&mut world, &reg),
+            Err(ErrorCode::SlotLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn split_parts_stay_within_the_budget_and_keep_everything() {
+        let delta = spawns(0..100);
+        let parts = delta.split(200);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|p| p.to_bytes().len() <= 200));
+        let spawned: Vec<_> = parts.iter().flat_map(|p| p.spawned.clone()).collect();
+        assert_eq!(spawned, delta.spawned);
+        assert_eq!(delta.split(usize::MAX).len(), 1);
+    }
+
+    #[test]
+    fn the_applicator_refuses_old_frames_and_reports_lost_ones() {
+        use pulsar_scenedb::replication::{Applied, DeltaApplicator};
+        let reg = pawn_registry();
+        let mut world = crate::World::new();
+        let mut applicator = DeltaApplicator::default();
+        let mut at = |frame: u64| {
+            let mut delta = spawns([]);
+            delta.frame = frame;
+            delta.base_frame = frame - 1;
+            applicator.apply(&delta, &mut world, &reg).unwrap()
+        };
+        assert_eq!(at(5), Applied::Applied);
+        assert_eq!(at(5), Applied::Applied);
+        assert_eq!(at(6), Applied::Applied);
+        assert_eq!(at(4), Applied::Stale);
+        assert_eq!(at(8), Applied::Missed);
+        assert_eq!(at(7), Applied::Applied);
+    }
+
+    #[test]
+    fn an_event_batch_reads_back_and_refuses_state() {
+        use pulsar_scenedb::replication::EventBatch;
+        let batch = EventBatch {
+            frame: 3,
+            events: vec![ReplicatedEvent {
+                entity: make_entity(1, 0),
+                component_type: ComponentId(2),
+                event_field: 0,
+                payload: vec![1, 2, 3],
+                channel: EventChannel::Unreliable,
+                target_client: Some(ClientId(9)),
+            }],
+        };
+        let read = EventBatch::from_bytes(&batch.to_bytes()).unwrap();
+        assert_eq!((read.frame, read.events.len()), (3, 1));
+        assert_eq!(read.events[0].payload, vec![1, 2, 3]);
+        assert!(EventBatch::from_bytes(&spawns([1]).to_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_client_writes_only_what_it_owns_and_the_schema_leaves_to_it() {
+        let reg = pawn_registry();
+        let mut world = crate::World::new();
+        let e = world.spawn();
+        world.insert(e, Pawn::default());
+        let mut authority = AuthorityTable::new();
+        authority.set_entity_owner(e, Ownership::Client(ClientId(1)));
+        let mut delta = pawn_delta(e);
+        delta.despawned.push(e);
+
+        let refused = delta
+            .apply_from_client(&mut world, &reg, &authority, ClientId(2))
+            .unwrap();
+        assert_eq!(refused, 4);
+        assert_eq!(world.get::<Pawn>(e).unwrap().aim, 0.0);
+
+        let refused = delta
+            .apply_from_client(&mut world, &reg, &authority, ClientId(1))
+            .unwrap();
+        assert_eq!(refused, 3);
+        let pawn = world.get::<Pawn>(e).unwrap();
+        assert_eq!((pawn.health, pawn.aim, pawn.secret), (0.0, 2.0, 0.0));
+    }
+
+    fn spawns(indices: impl IntoIterator<Item = u32>) -> Delta {
+        let spawned = indices
+            .into_iter()
+            .map(|i| (make_entity(i, 0), Vec::new()))
+            .collect();
+        Delta {
+            frame: 1,
+            base_frame: 0,
+            spawned,
+            despawned: vec![],
+            component_deltas: vec![],
+            events: vec![],
+        }
+    }
+
+    /// Every free slot is listed once, and nothing else is.
+    fn assert_free_list(world: &crate::World) {
+        let mut listed = world.free_slots.clone();
+        listed.sort_unstable();
+        let free: Vec<u32> = (0..world.entity_slots.len() as u32)
+            .filter(|&i| world.entity_slots[i as usize].row == FREE_ROW)
+            .collect();
+        assert_eq!(listed, free);
+    }
+
+    /// A new client of a long-running server: its first delta names indices far past its empty
+    /// table, in any order, with gaps.
+    #[test]
+    fn a_new_receiver_takes_high_and_sparse_indices() {
+        let mut world = crate::World::new();
+        let indices = [3_000_000u32, 2, 1_500_000];
+        spawns(indices)
+            .apply(&mut world, &ReplicationRegistry::new())
+            .unwrap();
+        for i in indices {
+            assert!(world.is_alive(make_entity(i, 0)));
+        }
+        assert_eq!(world.entity_slots.len(), 3_000_001);
+        assert_free_list(&world);
+        let local = world.spawn();
+        assert!(!indices.contains(&local.index()));
+    }
+
+    #[test]
+    fn a_malformed_field_changes_nothing() {
+        let mut reg = ReplicationRegistry::new();
+        let builder = reg.register::<String>();
+        reg.insert(builder.whole_field(
+            "name",
+            ReplicationEncoding::Serialized,
+            ReplicationCondition::Always,
+        ));
+        let cid = crate::component::component_id::<String>();
+        let mut world = crate::World::new();
+        spawns([0]).apply(&mut world, &reg).unwrap();
+
+        let mut delta = spawns([1]);
+        delta.despawned.push(make_entity(0, 0));
+        delta.component_deltas.push(ComponentDelta {
+            entity: make_entity(1, 0),
+            component_type: cid,
+            field_data: vec![vec![0xff]],
+        });
+        assert_eq!(delta.apply(&mut world, &reg), Err(ErrorCode::InvalidData));
+        assert!(world.is_alive(make_entity(0, 0)));
+        assert!(!world.is_alive(make_entity(1, 0)));
+    }
+
+    #[test]
+    fn replicate_check_agrees_with_replicate_decode() {
+        type T = Vec<Option<String>>;
+        let mut good = Vec::new();
+        vec![None, Some("a".to_string())].replicate_encode(&mut good);
+        for len in 0..=good.len() {
+            let mut bytes = good[..len].to_vec();
+            assert_eq!(
+                T::replicate_check(&bytes),
+                T::replicate_decode(&bytes).map(drop)
+            );
+            if let Some(last) = bytes.last_mut() {
+                *last = 0xff;
+                assert_eq!(
+                    T::replicate_check(&bytes),
+                    T::replicate_decode(&bytes).map(drop)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_spawn_past_the_slot_limit_changes_nothing() {
+        let reg = ReplicationRegistry::new();
+        let mut world = crate::World::new();
+        assert_eq!(
+            world.replication_slot_limit(),
+            crate::World::DEFAULT_REPLICATION_SLOT_LIMIT
+        );
+        spawns([0]).apply(&mut world, &reg).unwrap();
+        world.set_replication_slot_limit(100);
+
+        for index in [100, u32::MAX] {
+            let mut delta = spawns([5, index]);
+            delta.despawned.push(make_entity(0, 0));
+            assert_eq!(
+                delta.apply(&mut world, &reg),
+                Err(ErrorCode::SlotLimit { index, limit: 100 })
+            );
+            assert_eq!(world.entity_slots.len(), 1);
+            assert!(world.is_alive(make_entity(0, 0)));
+        }
+
+        // The last slot under the limit fits, and a refused delta applies once it is raised.
+        spawns([99]).apply(&mut world, &reg).unwrap();
+        world.set_replication_slot_limit(101);
+        spawns([100]).apply(&mut world, &reg).unwrap();
+        assert!(world.is_alive(make_entity(100, 0)));
+    }
+
+    #[test]
+    fn slots_the_table_already_has_ignore_the_limit() {
+        let mut world = crate::World::new();
+        let held: Vec<_> = (0..10).map(|_| world.spawn()).collect();
+        world.set_replication_slot_limit(0);
+        spawns([held[9].index()])
+            .apply(&mut world, &ReplicationRegistry::new())
+            .unwrap();
+        assert!(world.is_alive(make_entity(9, 0)));
+        assert_free_list(&world);
+    }
+
+    #[test]
+    fn the_free_list_holds_after_reused_and_repeated_slots() {
+        let reg = ReplicationRegistry::new();
+        let mut world = crate::World::new();
+        spawns([8]).apply(&mut world, &reg).unwrap();
+        // A free slot, the occupied one, and each of them twice in one delta.
+        spawns([3, 8, 3, 8]).apply(&mut world, &reg).unwrap();
+        assert_free_list(&world);
+
+        // A spawn of an unknown component refuses the whole delta: no despawn, no earlier spawn.
+        let slots = world.entity_slots.len();
+        let mut delta = spawns([4, 9]);
+        delta.despawned.push(make_entity(8, 0));
+        delta.spawned[1].1 = encode_archetype_key(&[ComponentId(u32::MAX)]);
+        assert_eq!(delta.apply(&mut world, &reg), Err(ErrorCode::InvalidData));
+        assert!(!world.is_alive(make_entity(4, 0)));
+        assert!(world.is_alive(make_entity(8, 0)));
+        assert_eq!(world.entity_slots.len(), slots);
+        assert_free_list(&world);
+    }
+
+    #[test]
+    fn an_unknown_event_channel_is_refused() {
+        let mut delta = pawn_delta(make_entity(0, 1));
+        delta.component_deltas.clear();
+        delta.events.push(ReplicatedEvent {
+            entity: make_entity(0, 1),
+            component_type: crate::component::component_id::<Pawn>(),
+            event_field: 3,
+            payload: vec![],
+            channel: EventChannel::ReliableOrdered,
+            target_client: None,
+        });
+        let mut bytes = delta.to_bytes();
+        let channel = bytes.len() - 2;
+        for unknown in [2, u8::MAX] {
+            bytes[channel] = unknown;
+            assert!(Delta::from_bytes(&bytes).is_none());
+        }
+    }
+
+    /// The bytes older peers send and read: changing them breaks a mixed session without an error.
+    #[test]
+    fn event_channel_bytes_of_a_delta_are_unchanged() {
+        for (byte, channel) in [
+            (0, EventChannel::ReliableOrdered),
+            (1, EventChannel::Unreliable),
+        ] {
+            let mut delta = pawn_delta(make_entity(0, 1));
+            delta.component_deltas.clear();
+            delta.events.push(ReplicatedEvent {
+                entity: make_entity(0, 1),
+                component_type: crate::component::component_id::<Pawn>(),
+                event_field: 3,
+                payload: vec![],
+                channel,
+                target_client: None,
+            });
+            let bytes = delta.to_bytes();
+            assert_eq!(bytes[bytes.len() - 2], byte);
+            let decoded = Delta::from_bytes(&bytes).unwrap();
+            assert_eq!(decoded.events[0].channel, channel);
+        }
+    }
+
     #[test]
     fn relevance_set_spawns_always_pass() {
         let set = RelevanceSet::new(); // empty
@@ -3004,7 +3662,7 @@ mod tests {
         let view = DeltaView {
             spawned: &delta.spawned,
             despawned: &delta.despawned,
-            component_deltas: delta.component_deltas.iter().collect(),
+            component_deltas: delta.component_deltas.iter().map(Cow::Borrowed).collect(),
             events: delta.events.iter().collect(),
         };
 
@@ -3044,7 +3702,7 @@ mod tests {
         let view = DeltaView {
             spawned: &delta.spawned,
             despawned: &delta.despawned,
-            component_deltas: delta.component_deltas.iter().collect(),
+            component_deltas: delta.component_deltas.iter().map(Cow::Borrowed).collect(),
             events: delta.events.iter().collect(),
         };
 
@@ -3961,7 +4619,21 @@ mod tests {
             };
 
             let view = set.filter(&delta, &authority, &reg, client);
-            let expected = in_set && conditions.iter().all(|c| condition_passes(c, &owner, &client));
+            let expected = in_set
+                && (conditions.is_empty()
+                    || conditions
+                        .iter()
+                        .any(|c| condition_passes(c, &owner, &client)));
+            for (field, bytes) in view
+                .component_deltas
+                .iter()
+                .flat_map(|cd| cd.field_data.iter().enumerate())
+            {
+                assert_eq!(
+                    !bytes.is_empty(),
+                    condition_passes(&conditions[field], &owner, &client)
+                );
+            }
             assert_eq!(
                 !view.component_deltas.is_empty(),
                 expected,
@@ -4009,6 +4681,103 @@ mod tests {
             }
             // The untruncated buffer must still decode correctly.
             assert!(Delta::from_bytes(&bytes).is_some());
+        }
+    }
+
+    /// Flipped bytes that still decode are applied, by both paths, without a panic, and leave
+    /// a world that still works.
+    #[test]
+    fn mutated_delta_bytes_never_panic_on_apply() {
+        let reg = pawn_registry();
+        let pawn = crate::component::component_id::<Pawn>();
+        let mut rng = StdRng::seed_from_u64(0xBEEF05);
+        for _ in 0..1000 {
+            let mut d = random_delta(&mut rng);
+            let e = make_entity(5, 0);
+            d.spawned.push((e, encode_archetype_key(&[pawn])));
+            d.component_deltas.extend(pawn_delta(e).component_deltas);
+            // A slot the spawn above skips over: free, and at the generation named.
+            d.despawned.push(make_entity(2, 0));
+
+            let mut bytes = d.to_bytes();
+            for _ in 0..rng.gen_range(1..=8) {
+                let at = rng.gen_range(0..bytes.len());
+                if rng.gen_bool(0.2) && at + 4 <= bytes.len() {
+                    bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                } else {
+                    bytes[at] ^= 1 << rng.gen_range(0..8);
+                }
+            }
+            let Some(mutated) = Delta::from_bytes(&bytes) else {
+                continue;
+            };
+
+            let mut authority = AuthorityTable::new();
+            for cd in &mutated.component_deltas {
+                authority.set_entity_owner(cd.entity, Ownership::Shared);
+            }
+            const LIMIT: u32 = 1 << 16;
+            let mut world = crate::World::new();
+            world.set_replication_slot_limit(LIMIT);
+            let _ = mutated.apply_from_client(&mut world, &reg, &authority, ClientId(1));
+            assert!(world.entity_slots.is_empty());
+
+            let _ = mutated.apply(&mut world, &reg);
+            assert!(world.entity_slots.len() <= LIMIT as usize);
+            let _ = mutated.apply_from_client(&mut world, &reg, &authority, ClientId(1));
+            // Again, over what the first pass left, then take it all apart.
+            let _ = mutated.apply(&mut world, &reg);
+            for &(entity, _) in &mutated.spawned {
+                world.despawn(entity);
+            }
+            let fresh = world.spawn();
+            assert!(world.despawn(fresh));
+        }
+    }
+
+    #[test]
+    fn a_despawn_of_a_slot_that_was_never_filled_does_nothing() {
+        let mut world = crate::World::new();
+        let reg = ReplicationRegistry::new();
+        let mut delta = Delta {
+            frame: 1, base_frame: 0,
+            spawned: vec![(make_entity(5, 0), Vec::new())],
+            despawned: vec![],
+            component_deltas: vec![],
+            events: vec![],
+        };
+        delta.apply(&mut world, &reg).unwrap();
+        delta.spawned.clear();
+        delta.despawned.push(make_entity(2, 0));
+        delta.apply(&mut world, &reg).unwrap();
+        assert!(!world.is_alive(make_entity(2, 0)));
+        assert!(world.is_alive(make_entity(5, 0)));
+        // Nor is a handle naming the generation a freed slot now carries.
+        delta.despawned = vec![make_entity(5, 0)];
+        delta.apply(&mut world, &reg).unwrap();
+        assert!(!world.is_alive(make_entity(5, 1)));
+        assert!(!world.despawn(make_entity(5, 1)));
+    }
+
+    #[test]
+    fn a_refused_spawn_leaves_no_entity_behind() {
+        let reg = pawn_registry();
+        let pawn = crate::component::component_id::<Pawn>();
+        for unknown in [ComponentId(0), ComponentId(u32::MAX)] {
+            let mut world = crate::World::new();
+            let e = make_entity(3, 0);
+            let delta = Delta {
+                frame: 1,
+                base_frame: 0,
+                spawned: vec![(e, encode_archetype_key(&[pawn, unknown]))],
+                despawned: vec![],
+                component_deltas: vec![],
+                events: vec![],
+            };
+            assert_eq!(delta.apply(&mut world, &reg), Err(ErrorCode::InvalidData));
+            assert!(!world.is_alive(e));
+            assert!(!world.despawn(e));
+            assert!(world.entity_slots.is_empty());
         }
     }
 
@@ -4169,6 +4938,22 @@ pub(crate) const API_REPLICATION_UNSAFE: pulsar_scenedb::replication::Replicatio
     encode_pod_raw,
 };
 
+pub fn view_to_bytes(view: &DeltaView, frame: u64, base_frame: u64) -> Vec<u8> {
+    Delta {
+        frame,
+        base_frame,
+        spawned: view.spawned.to_vec(),
+        despawned: view.despawned.to_vec(),
+        component_deltas: view
+            .component_deltas
+            .iter()
+            .map(|cd| cd.as_ref().clone())
+            .collect(),
+        events: Vec::new(),
+    }
+    .to_bytes()
+}
+
 pub(crate) const API_REPLICATION_FREE: pulsar_scenedb::replication::ReplicationFreeFns = pulsar_scenedb::replication::ReplicationFreeFns {
     encode_field_value,
     decode_field_value,
@@ -4177,4 +4962,5 @@ pub(crate) const API_REPLICATION_FREE: pulsar_scenedb::replication::ReplicationF
     condition_passes,
     can_send_event,
     events_to_batch,
+    view_to_bytes,
 };

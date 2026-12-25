@@ -232,12 +232,13 @@ pub fn generate_var_len_bearing_type(
                             } else {
                                 quote! { register_interned_var_len_gpu_pool }
                             };
+                            let patch = f.patch.then(|| quote! { .set_patchable() });
                             quote! {
                                 store.#register::<#elem_ty>(
                                     ::pulsar_scenedb::gpu::BufferKey::of(#key),
                                     initial_capacity,
                                     device,
-                                );
+                                )#patch;
                             }
                         } else {
                             quote! {

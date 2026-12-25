@@ -48,6 +48,13 @@
 //!   collision here means an upstream id-computation bug, not a supported
 //!   "update in place" workflow — there is no update-in-place API, on
 //!   purpose (never silently alias old readers onto new bytes).
+//! - **Patching** ([`InternedVarLenPool::set_patchable`], `#[gpu(patch)]`):
+//!   when a row moves to a new id and was the only holder of its old one, the
+//!   new content is written over the old range, [`PATCH_BLOCK_BYTES`] blocks
+//!   that differ only. Nothing else named the old id, so no reader is aliased
+//!   onto new bytes; the old id stops resolving. A content that does not fit
+//!   gets a new range with room to grow. The writer says nothing about what
+//!   changed: a hash per block is kept, not the bytes.
 //! - **Deterministic drop**: refcount 1→0 frees the range back to the
 //!   underlying pool's freelist IMMEDIATELY, synchronously, inside whichever
 //!   `upsert_row`/`release_row` call caused it — no deferred GC pass, no
@@ -80,11 +87,13 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::gpu::tier::TierAuditKey;
 use crate::gpu::tier::TierAuditRecord;
 use crate::gpu::tier::TierEngine;
 use crate::gpu::tier::TieredInternedHooks;
 use crate::gpu::tier::StaticSnapshot;
+use crate::gpu::dynamic_buffer::elem_align;
 use crate::gpu::dynamic_buffer::CapacityError;
 use crate::gpu::var_len_pool::VarLenGpuPool;
 use crate::gpu::VarLenHandle;
@@ -115,6 +124,36 @@ use crate::page::Pod;
     /// a mirror.
     #[doc(hidden)] pub source: (usize, usize),
     #[doc(hidden)] pub residency: StaticResidency,
+    /// Kept for a patchable pool's entries only: see [`PatchState`].
+    #[doc(hidden)]
+    pub patch: Option<PatchState>,
+}
+
+/// What a later content may be written over an entry with.
+#[doc(hidden)]
+pub struct PatchState {
+    /// Elements the range holds, its `count` included: the pool gets all of
+    /// them back when the entry goes.
+    #[doc(hidden)]
+    pub reserved: u32,
+    /// A hash of each block of the resident bytes.
+    #[doc(hidden)]
+    pub blocks: Vec<u64>,
+}
+
+/// The size of the blocks a patch compares and writes.
+pub const PATCH_BLOCK_BYTES: usize = 1024;
+
+/// Elements in one patch block: about [`PATCH_BLOCK_BYTES`], and a multiple of
+/// what keeps a write at its start 4-byte aligned.
+fn patch_block<T>() -> usize {
+    (PATCH_BLOCK_BYTES / std::mem::size_of::<T>().max(1))
+        .max(1)
+        .next_multiple_of(elem_align::<T>() as usize)
+}
+
+fn block_hashes<T: Pod>(data: &[T]) -> Vec<u64> {
+    data.chunks(patch_block::<T>()).map(fingerprint).collect()
 }
 
 /// Where `data` lives, as [`InternEntry::source`] keeps it.
@@ -197,6 +236,10 @@ pub struct InternedVarLenPool<T: Pod> {
     /// it. `None` only means tier verbs route nowhere and residency stamps
     /// use the epoch default; intern/dedup/free behavior is IDENTICAL.
     #[doc(hidden)] pub engine: RwLock<Option<(Arc<TierEngine>, super::BufferKey)>>,
+    #[doc(hidden)] pub patchable: AtomicBool,
+    /// Bytes this pool has written for row and lease content.
+    #[doc(hidden)]
+    pub uploaded: AtomicU64,
 }
 
 /// Cheap, non-cryptographic fingerprint of a `Pod` slice's bytes — good
@@ -214,7 +257,90 @@ pub struct InternedVarLenPool<T: Pod> {
 
 impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
     pub fn new(pool: Arc<VarLenGpuPool<T>>) -> Self {
-        Self { pool, state: RwLock::new(InternState::default()), engine: RwLock::new(None) }
+        Self {
+            pool,
+            state: RwLock::new(InternState::default()),
+            engine: RwLock::new(None),
+            patchable: AtomicBool::new(false),
+            uploaded: AtomicU64::new(0),
+        }
+    }
+
+    /// Lets a row's new content be written over its old one, changed blocks
+    /// only (see the module doc's "Patching"). Costs a hash per block of each
+    /// content. No effect on a device-shared pool.
+    pub fn set_patchable(&self) {
+        self.patchable.store(true, Ordering::Relaxed);
+    }
+
+    fn patches(&self) -> bool {
+        self.pool.shared.is_none() && self.patchable.load(Ordering::Relaxed)
+    }
+
+    /// Bytes written so far for this pool's content (padding not counted).
+    pub fn uploaded_bytes(&self) -> u64 {
+        self.uploaded.load(Ordering::Relaxed)
+    }
+
+    fn note_upload(&self, elements: usize) {
+        self.uploaded.fetch_add(
+            (elements * std::mem::size_of::<T>()) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Writes `data`, named `new_id`, over the content `old_id` that only the
+    /// calling row holds. `None`, with nothing changed, when that is not so or
+    /// it does not fit.
+    fn patch_locked(
+        &self,
+        state: &mut InternState,
+        queue: &wgpu::Queue,
+        old_id: HandleId,
+        new_id: HandleId,
+        data: &[T],
+    ) -> Option<VarLenHandle> {
+        if !self.patches() || data.is_empty() || state.entries.contains_key(&new_id) {
+            return None;
+        }
+        let fits = state.entries.get(&old_id).is_some_and(|entry| {
+            entry.refcount == 1
+                && entry
+                    .patch
+                    .as_ref()
+                    .is_some_and(|p| data.len() <= p.reserved as usize)
+        });
+        if !fits {
+            return None;
+        }
+        let mut entry = state.entries.remove(&old_id)?;
+        let patch = entry.patch.as_mut()?;
+        let block = patch_block::<T>();
+        let blocks = block_hashes(data);
+        let changed = |i: usize| patch.blocks.get(i) != Some(&blocks[i]);
+        let mut i = 0;
+        while i < blocks.len() {
+            if !changed(i) {
+                i += 1;
+                continue;
+            }
+            // Neighbouring changed blocks go in one write.
+            let first = i;
+            while i < blocks.len() && changed(i) {
+                i += 1;
+            }
+            let (start, end) = (first * block, (i * block).min(data.len()));
+            self.pool
+                .write_at_offset(queue, entry.range.offset + start as u32, &data[start..end]);
+            self.note_upload(end - start);
+        }
+        patch.blocks = blocks;
+        entry.range.count = data.len() as u32;
+        entry.fingerprint = fingerprint(data);
+        entry.source = source_of(data);
+        let range = entry.range;
+        state.entries.insert(new_id, entry);
+        Some(range)
     }
 
     /// Attaches the tier engine (the store's registration path calls this;
@@ -290,6 +416,21 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
             return state.entries.get(&new_id).map(|e| e.range).unwrap_or_default();
         }
 
+        if !old_id.is_zero() {
+            if let Some(range) = self.patch_locked(&mut state, queue, old_id, new_id, data) {
+                state.set_row(row, new_id, VarLenHandle::default());
+                return range;
+            }
+        }
+
+        // A content that replaces another is likely to be replaced again: a
+        // patchable pool gives it room to grow.
+        let spare = if old_id.is_zero() || !self.patches() {
+            0
+        } else {
+            data.len() / 8 + patch_block::<T>()
+        };
+
         if old_id.is_zero() {
             // Row is switching from a private allocation to an interned
             // one -- free the private range (a no-op if it was never
@@ -301,7 +442,7 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
         }
 
         let new_range = self
-            .intern_locked(&mut state, queue, new_id, data)
+            .intern_locked(&mut state, queue, new_id, data, spare)
             .expect("interned var-len pool grows transparently, same no-capacity-ceiling contract as VarLenGpuPool itself");
 
         state.set_row(row, new_id, VarLenHandle::default());
@@ -318,7 +459,9 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
         queue: &wgpu::Queue,
         id: HandleId,
         data: &[T],
+        spare: usize,
     ) -> Result<VarLenHandle, CapacityError> {
+        let patches = self.patches() && !data.is_empty();
         // Named-field destructure: `entries`/`warned_collision` as disjoint
         // `&mut` bindings, without a second lock round-trip.
         let InternState { entries, warned_collision, .. } = state;
@@ -341,10 +484,17 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
         let source = source_of(data);
         let known = self.pool.shared.as_ref().and_then(|shared| shared.known_fingerprint(id, source));
         let fingerprint = known.unwrap_or_else(|| fingerprint(data));
+        let reserved = (data.len() + spare).next_multiple_of(elem_align::<T>() as usize);
         let range = match &self.pool.shared {
+            None if patches => self.pool.write_var_row_reserved(queue, reserved as u32, data)?,
             None => self.pool.write_var_row(queue, VarLenHandle::default(), data)?,
             Some(shared) => self.pool.acquire_interned(shared, queue, id, fingerprint, data)?,
         };
+        self.note_upload(data.len());
+        let patch = patches.then(|| PatchState {
+            reserved: reserved as u32,
+            blocks: block_hashes(data),
+        });
         let last_use = self
             .engine
             .read()
@@ -359,6 +509,7 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
                 fingerprint,
                 source,
                 residency: StaticResidency { tier: super::tier::Tier::Ram, last_use },
+                patch,
             },
         );
         Ok(range)
@@ -381,7 +532,7 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
             self.pool.write_var_row(queue, VarLenHandle::default(), data)?
         } else {
             let mut state = self.state.write().expect("InternedVarLenPool lock poisoned");
-            self.intern_locked(&mut state, queue, id, data)?
+            self.intern_locked(&mut state, queue, id, data, 0)?
         };
         Ok(InternedGpuLease { pool: Arc::clone(self), id, range })
     }
@@ -419,11 +570,15 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
         if entry.refcount == 0 {
             let range = entry.range;
             let fingerprint = entry.fingerprint;
+            let reserved = entry.patch.as_ref().map_or(range.count, |p| p.reserved);
             state.entries.remove(&id);
             if pool.shared.is_some() {
                 pool.release_interned(id, fingerprint, range.count);
             } else {
-                pool.free_handle(range);
+                pool.free_handle(VarLenHandle {
+                    offset: range.offset,
+                    count: reserved,
+                });
             }
         }
     }

@@ -66,6 +66,32 @@ jobs:
     - name: Test with no default features
       run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --no-default-features --no-fail-fast
 
+  wasm32:
+    # A browser client decodes what the server sends with this same code (the replication module):
+    # it has to keep compiling for the web. A web program links the implementations in.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/siblings
+    - name: Let the random seed of the hash maps come from the browser
+      # A choice of the final program, not of the library: made here as such a program makes it.
+      run: |
+        cat >> crates/scenedb_api/Cargo.toml <<'TOML'
+
+        [target.'cfg(target_arch = "wasm32")'.dependencies]
+        getrandom = { version = "0.3", features = ["wasm_js"] }
+        TOML
+    - name: Give the shared libraries an rlib form
+      # A browser loads no libraries, and cargo drops `dylib` for it: the programs that build for the web
+      # (Pulsar-Native's page player) make these static ones.
+      run: |
+        sed -i 's/^crate-type = \["dylib"\]/crate-type = ["rlib"]/' \
+          crates/scenedb_api/Cargo.toml ../pulsar-profiling/crates/profiling_api/Cargo.toml
+    - name: Check the pair for wasm32
+      env:
+        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+      run: cargo check --release -p scenedb_api -p scenedb_impl --no-default-features --target wasm32-unknown-unknown
+
   gpu-feature:
     # Hosted runners have no GPU: lavapipe (Mesa's CPU Vulkan) gives wgpu an adapter to enumerate.
     # Tests run one at a time: several wgpu instances created at once crash lavapipe.

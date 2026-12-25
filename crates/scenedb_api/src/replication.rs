@@ -233,6 +233,7 @@ use crate::snapshot::LivenessSnapshot;
 use crate::spatial::Aabb;
 use crate::spatial::SpatialCell;
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem;
@@ -251,6 +252,13 @@ pub enum ErrorCode {
     VersionMismatch,
     /// Catch-all for custom errors in Opaque mode.
     Custom(u32),
+    /// A delta spawns at entity index `index`, past the `limit` of the receiving world
+    /// ([`crate::World::set_replication_slot_limit`]). Nothing was applied: the receiver may
+    /// raise the limit and apply the same delta again.
+    SlotLimit {
+        index: u32,
+        limit: u32,
+    },
 }
 
 /// Opaque identifier for a connected client/session.
@@ -391,6 +399,14 @@ pub trait Replicable: Sized {
     /// panic, never read out of bounds) for truncated or malformed input —
     /// `bytes` may come from an untrusted remote peer.
     fn replicate_decode(bytes: &[u8]) -> Result<Self, ErrorCode>;
+
+    /// Whether [`Self::replicate_decode`] would accept `bytes`, with the same
+    /// error if not. [`Delta::apply`] asks this of every field before it changes
+    /// anything. The default decodes and drops the value; a type that can tell
+    /// without building one overrides it (the built-in ones allocate nothing).
+    fn replicate_check(bytes: &[u8]) -> Result<(), ErrorCode> {
+        Self::replicate_decode(bytes).map(drop)
+    }
 }
 
 /// Fast path: any [`crate::page::Pod`] type is `Replicable` via a direct
@@ -427,6 +443,13 @@ impl<T: crate::page::Pod> Replicable for T {
             Ok(val.assume_init())
         }
     }
+
+    fn replicate_check(bytes: &[u8]) -> Result<(), ErrorCode> {
+        if bytes.len() != std::mem::size_of::<T>() {
+            return Err(ErrorCode::InvalidData);
+        }
+        Ok(())
+    }
 }
 
 impl Replicable for String {
@@ -438,6 +461,11 @@ impl Replicable for String {
     }
     fn replicate_decode(bytes: &[u8]) -> Result<Self, ErrorCode> {
         String::from_utf8(bytes.to_vec()).map_err(|_| ErrorCode::InvalidData)
+    }
+    fn replicate_check(bytes: &[u8]) -> Result<(), ErrorCode> {
+        std::str::from_utf8(bytes)
+            .map(drop)
+            .map_err(|_| ErrorCode::InvalidData)
     }
 }
 
@@ -470,13 +498,29 @@ impl<T: Replicable> Replicable for Vec<T> {
             }
             let elem_len = u32::from_le_bytes([bytes[ofs], bytes[ofs + 1], bytes[ofs + 2], bytes[ofs + 3]]) as usize;
             ofs += 4;
-            if ofs + elem_len > bytes.len() {
+            if elem_len > bytes.len() - ofs {
                 return Err(ErrorCode::InvalidData);
             }
             out.push(T::replicate_decode(&bytes[ofs..ofs + elem_len])?);
             ofs += elem_len;
         }
         Ok(out)
+    }
+    fn replicate_check(bytes: &[u8]) -> Result<(), ErrorCode> {
+        let (count, mut rest) = bytes
+            .split_first_chunk::<4>()
+            .ok_or(ErrorCode::InvalidData)?;
+        for _ in 0..u32::from_le_bytes(*count) {
+            let (len, tail) = rest
+                .split_first_chunk::<4>()
+                .ok_or(ErrorCode::InvalidData)?;
+            let (elem, tail) = tail
+                .split_at_checked(u32::from_le_bytes(*len) as usize)
+                .ok_or(ErrorCode::InvalidData)?;
+            T::replicate_check(elem)?;
+            rest = tail;
+        }
+        Ok(())
     }
 }
 
@@ -497,6 +541,13 @@ impl<T: Replicable> Replicable for Option<T> {
         match bytes.first() {
             Some(0) => Ok(None),
             Some(1) => Ok(Some(T::replicate_decode(&bytes[1..])?)),
+            _ => Err(ErrorCode::InvalidData),
+        }
+    }
+    fn replicate_check(bytes: &[u8]) -> Result<(), ErrorCode> {
+        match bytes.first() {
+            Some(0) => Ok(()),
+            Some(1) => T::replicate_check(&bytes[1..]),
             _ => Err(ErrorCode::InvalidData),
         }
     }
@@ -574,6 +625,8 @@ impl std::fmt::Debug for ValueOps {
 #[doc(hidden)] pub struct FieldOps {
     pub encode: Arc<dyn Fn(&dyn crate::component::ErasedColumn, usize, &mut Vec<u8>) -> Result<(), ErrorCode> + Send + Sync>,
     pub decode_into: Arc<dyn Fn(&mut dyn crate::component::ErasedColumn, usize, &[u8]) -> Result<(), ErrorCode> + Send + Sync>,
+    /// [`Replicable::replicate_check`].
+    pub check: fn(&[u8]) -> Result<(), ErrorCode>,
 }
 
 impl std::fmt::Debug for FieldOps {
@@ -668,7 +721,11 @@ impl<T: crate::Component> SchemaBuilder<T> {
             encoding,
             condition,
             event_channel: None,
-            ops: Some(FieldOps { encode, decode_into }),
+            ops: Some(FieldOps {
+                encode,
+                decode_into,
+                check: F::replicate_check,
+            }),
             value: Some(ValueOps {
                 size: F::SIZE,
                 numbers: 0,
@@ -860,7 +917,8 @@ pulsar_boundary::boundary! {
         ///     for each field: `field_len: u32`, `field_data[field_len]: u8`
         /// `event_count: u32`
         ///   for each: `entity: u64`, `component_type: u32`, `event_field: u32`,
-        ///   `payload_len: u32`, `payload[payload_len]: u8`, `channel: u8`,
+        ///   `payload_len: u32`, `payload[payload_len]: u8`,
+        ///   `channel: u8` (0=ReliableOrdered, 1=Unreliable; not the handshake's numbering),
         ///   `has_target: u8`, `target_client: u64` (only if has_target != 0)
         pub fn to_bytes(&self) -> Vec<u8>;
         /// Deserialize a Delta from bytes produced by [`to_bytes`](Self::to_bytes).
@@ -892,13 +950,20 @@ pulsar_boundary::boundary! {
         /// slot is already occupied by a different local entity, the incoming
         /// delta is authoritative and the old occupant is despawned first.
         ///
+        /// The receiver bounds how far a spawn may grow its entity table
+        /// ([`crate::World::set_replication_slot_limit`]): an index past it fails with
+        /// [`ErrorCode::SlotLimit`] before anything changes. There is no bound on the gap
+        /// between indices, so a new receiver can take the state of a long-running sender in
+        /// one delta.
+        ///
         /// Spawning an entity whose archetype names a component type `schema`
         /// has no local (non-handshake) registration for fails with
-        /// [`ErrorCode::InvalidData`] — see [`RowOps`]. A `ComponentDelta`
+        /// [`ErrorCode::InvalidData`] before anything changes — see [`RowOps`]. A `ComponentDelta`
         /// targeting a dead entity, or a field with no local `ops` (same
-        /// handshake limitation), is silently skipped rather than erroring; a
+        /// handshake limitation), is silently skipped rather than erroring. A
         /// genuine decode failure (malformed bytes from an untrusted peer) is
-        /// propagated as `Err` without panicking.
+        /// returned as `Err` before anything changes (see
+        /// [`Replicable::replicate_check`]), without panicking.
         pub fn apply(&self, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<(), ErrorCode>;
         /// Like [`Self::apply`]. `scratch` is accepted for API stability with
         /// earlier callers but is no longer needed internally: field decoding
@@ -911,6 +976,19 @@ pulsar_boundary::boundary! {
         /// indistinguishable at both 1k and 10k entities (see
         /// `benches/BASELINE.md`) — this isn't a theoretical claim.
         pub fn apply_with_scratch(&self, world: &mut crate::World, schema: &ReplicationRegistry, _scratch: &mut Vec<u8>) -> Result<(), ErrorCode>;
+        /// Apply a Delta sent by `client`, which is not trusted: [`Self::apply`] is for a peer
+        /// whose word is law, such as the server.
+        ///
+        /// Spawns and despawns are refused. A field is written only when `authority` gives the
+        /// client the entity (or the field) and the schema leaves the field to the owner
+        /// (`ClientAuthority`, `ClientToServer`), or when the entity is `Shared`. Returns how
+        /// many changes were refused.
+        pub fn apply_from_client(&self, world: &mut crate::World, schema: &ReplicationRegistry, authority: &AuthorityTable, client: ClientId) -> Result<u32, ErrorCode>;
+        /// Cut this delta into parts whose [`to_bytes`](Self::to_bytes) is at most `max_bytes`,
+        /// such as a transport's datagram size. Every part has this delta's frame numbers;
+        /// applied in order (see [`DeltaApplicator`]) they do what the whole does. One entry
+        /// larger than the budget goes alone in an oversized part: nothing is dropped.
+        pub fn split(&self, max_bytes: usize) -> Vec<Delta>;
     }
 }
 
@@ -1223,6 +1301,8 @@ pulsar_boundary::boundary! {
         /// 1. Entity allowlist — only entities in this set are considered.
         /// 2. Per-field condition check — each `ComponentDelta`'s component schema
         ///    is checked against `ReplicationCondition` using the `AuthorityTable`.
+        ///    A field that fails is left empty (not sent); a component with
+        ///    nothing left to send is dropped.
         pub fn filter<'a>(&self, delta: &'a Delta, authority: &AuthorityTable, schema_registry: &ReplicationRegistry, client: ClientId) -> DeltaView<'a>;
     }
 }
@@ -1238,9 +1318,11 @@ impl Default for RelevanceSet {
 pub struct DeltaView<'a> {
     pub spawned: &'a [(Entity, Vec<u8>)],
     pub despawned: &'a [Entity],
-    pub component_deltas: Vec<&'a ComponentDelta>,
+    /// Borrowed from the Delta, or a copy with the fields this client may not see left empty.
+    pub component_deltas: Vec<Cow<'a, ComponentDelta>>,
     pub events: Vec<&'a ReplicatedEvent>,
 }
+
 
 /// A batch of events destined for one connection, sent separately from Deltas.
 /// The engine transports this as a distinct message type (reliable or
@@ -1379,6 +1461,92 @@ pulsar_boundary::boundary! {
         /// columns actually hold (`[f32; 16]`, `InstanceInfo`, plain `f32`
         /// bounds, etc.).
         pub fn restore_to_cells(&self, cells: &mut [SpatialCell], schema: &ReplicationRegistry) -> Result<(), ErrorCode>;
+        /// Serialize for transport. All values little-endian:
+        ///
+        /// `frame: u64`
+        /// `entity_count: u32`, each: `entity: u64`, components
+        /// `cell_row_count: u32`, each: `cell_index: u64`, components
+        ///
+        /// where components are `count: u32`, each: `component_type: u32`,
+        /// `field_count: u32`, each: `len: u32`, `bytes[len]`.
+        pub fn to_bytes(&self) -> Vec<u8>;
+        /// Read [`to_bytes`](Self::to_bytes). `None` if the input is truncated.
+        pub fn from_bytes(bytes: &[u8]) -> Option<Snapshot>;
+    }
+}
+
+impl EventBatch {
+    /// The bytes of a [`Delta`] that carries only these events (see [`Delta::to_bytes`]).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Delta {
+            frame: self.frame,
+            base_frame: self.frame.wrapping_sub(1),
+            spawned: Vec::new(),
+            despawned: Vec::new(),
+            component_deltas: Vec::new(),
+            events: self.events.clone(),
+        }
+        .to_bytes()
+    }
+
+    /// Read [`to_bytes`](Self::to_bytes). `None` if the input is truncated, malformed, or
+    /// carries state.
+    pub fn from_bytes(bytes: &[u8]) -> Option<EventBatch> {
+        let delta = Delta::from_bytes(bytes)?;
+        let only_events = delta.spawned.is_empty()
+            && delta.despawned.is_empty()
+            && delta.component_deltas.is_empty();
+        only_events.then_some(EventBatch { frame: delta.frame, events: delta.events })
+    }
+}
+
+/// What a [`DeltaApplicator`] did with a delta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// It is in the world.
+    Applied,
+    /// Older than what the world holds: ignored.
+    Stale,
+    /// Frames before it were lost. Nothing was applied: restore a [`Snapshot`].
+    Missed,
+}
+
+/// The receiver's frame-order guard over [`Delta::apply`].
+///
+/// It expects a delta for every frame, empty ones included. Parts of one frame
+/// ([`Delta::split`]) carry the same frame and are all applied; a lost or reordered part is
+/// not detected, so send parts over an ordered, reliable stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeltaApplicator {
+    frame: Option<u64>,
+}
+
+impl DeltaApplicator {
+    /// The newest frame applied or restored.
+    pub fn frame(&self) -> Option<u64> {
+        self.frame
+    }
+
+    pub fn apply(&mut self, delta: &Delta, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<Applied, ErrorCode> {
+        if let Some(frame) = self.frame {
+            if delta.frame < frame {
+                return Ok(Applied::Stale);
+            }
+            if delta.base_frame > frame && delta.frame != frame {
+                return Ok(Applied::Missed);
+            }
+        }
+        delta.apply(world, schema)?;
+        self.frame = Some(delta.frame);
+        Ok(Applied::Applied)
+    }
+
+    /// Restore `snapshot` and go on from its frame. Entities the snapshot does not have are
+    /// left as they are: restore into an empty world to drop them.
+    pub fn restore(&mut self, snapshot: &Snapshot, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<(), ErrorCode> {
+        snapshot.restore_to_world(world, schema)?;
+        self.frame = Some(snapshot.frame);
+        Ok(())
     }
 }
 
@@ -1598,5 +1766,9 @@ pulsar_boundary::boundary! {
         /// `ReplicationCondition` to determine direction. Events whose direction
         /// rejects `(sender, recipient)` are silently dropped.
         pub fn events_to_batch(view: &DeltaView, frame: u64, schema_registry: &ReplicationRegistry, sender: ClientId, recipient: ClientId) -> Option<EventBatch>;
+        /// The state in a view as [`Delta::from_bytes`] reads it, for one client. Events are
+        /// left out: they go in an [`EventBatch`] ([`events_to_batch`]), which enforces their
+        /// direction.
+        pub fn view_to_bytes(view: &DeltaView, frame: u64, base_frame: u64) -> Vec<u8>;
     }
 }
