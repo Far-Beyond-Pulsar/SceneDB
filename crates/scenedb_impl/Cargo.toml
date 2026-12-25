@@ -7,7 +7,8 @@ description = "SceneDB's implementation: every non-generic body and all state, l
 [lib]
 # The rlib lets a program that fuzzes or tests the API link the implementation in (`install_static`).
 crate-type = ["cdylib", "rlib"]
-# The doc examples are the API's (they need the implementation loaded); as an rlib this crate would run them.
+# The doc examples are the API's; as an rlib this crate would run them. `cargo test --doc` still does, so an
+# example here calls `install_static`: its executable is in a temporary folder, with no library to load.
 doctest = false
 
 # The same features as the API, forwarding to it, and gating the same dependencies. The build must
