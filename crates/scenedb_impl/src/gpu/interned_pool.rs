@@ -163,6 +163,127 @@ mod tests {
         InternedVarLenPool::new(Arc::new(VarLenGpuPool::new(StdArc::clone(device), "test", 8)))
     }
 
+    /// The `count` elements at `offset` of the pool's buffer.
+    fn resident(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        p: &InternedVarLenPool<u32>,
+        offset: u32,
+        count: u32,
+    ) -> Vec<u32> {
+        let size = u64::from(count) * 4;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            &p.underlying().read_buffer(),
+            u64::from(offset) * 4,
+            &staging,
+            0,
+            size,
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let data = slice.get_mapped_range().expect("mapped range").to_vec();
+        data.chunks(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    /// Elements of a `u32` patch block.
+    const BLOCK: usize = PATCH_BLOCK_BYTES / 4;
+
+    #[test]
+    fn a_patch_writes_only_the_blocks_that_changed() {
+        let (device, queue) = test_device();
+        let p = pool(&device);
+        p.set_patchable();
+        let mut data: Vec<u32> = (0..10 * BLOCK as u32).collect();
+        let first = p.upsert_row(&queue, 0, HandleId(1), &data);
+        assert_eq!(p.uploaded_bytes(), data.len() as u64 * 4);
+
+        data[3 * BLOCK + 5] = 7;
+        data[7 * BLOCK] = 9;
+        let second = p.upsert_row(&queue, 0, HandleId(2), &data);
+        assert_eq!(second, first, "written over the old range");
+        assert_eq!(p.uploaded_bytes(), (data.len() + 2 * BLOCK) as u64 * 4);
+        assert_eq!(p.resolve(HandleId(1)), None);
+        assert_eq!(p.audit(), vec![(HandleId(2), 1, data.len() as u64 * 4)]);
+        assert_eq!(
+            resident(&device, &queue, &p, second.offset, second.count),
+            data
+        );
+    }
+
+    #[test]
+    fn content_another_row_holds_is_not_patched() {
+        let (device, queue) = test_device();
+        let p = pool(&device);
+        p.set_patchable();
+        let data: Vec<u32> = (0..2 * BLOCK as u32).collect();
+        let shared = p.upsert_row(&queue, 0, HandleId(1), &data);
+        p.upsert_row(&queue, 1, HandleId(1), &data);
+        let mut edited = data.clone();
+        edited[0] = 99;
+        let own = p.upsert_row(&queue, 1, HandleId(2), &edited);
+        assert_ne!(own.offset, shared.offset);
+        assert_eq!(
+            resident(&device, &queue, &p, shared.offset, shared.count),
+            data
+        );
+        assert_eq!(resident(&device, &queue, &p, own.offset, own.count), edited);
+    }
+
+    #[test]
+    fn a_patched_range_shrinks_and_grows_in_place_and_is_freed_whole() {
+        let (device, queue) = test_device();
+        let p = pool(&device);
+        p.set_patchable();
+        let data: Vec<u32> = (0..8 * BLOCK as u32).collect();
+        p.upsert_row(&queue, 0, HandleId(1), &data);
+
+        // Past the range: a new one, with room.
+        let mut longer = data.clone();
+        longer.push(1);
+        let moved = p.upsert_row(&queue, 0, HandleId(2), &longer);
+        // Shorter and then longer again, inside the room.
+        let short = p.upsert_row(&queue, 0, HandleId(3), &longer[..BLOCK + 3]);
+        assert_eq!(
+            (short.offset, short.count),
+            (moved.offset, BLOCK as u32 + 3)
+        );
+        longer.extend(0..BLOCK as u32 / 2);
+        let grown = p.upsert_row(&queue, 0, HandleId(4), &longer);
+        assert_eq!(grown.offset, moved.offset);
+        assert_eq!(
+            resident(&device, &queue, &p, grown.offset, grown.count),
+            longer
+        );
+
+        // Everything the row held is free again: the next content starts the pool.
+        p.release_row(0);
+        let all: Vec<u32> = (0..longer.len() as u32 + 8 * BLOCK as u32).collect();
+        assert_eq!(p.upsert_row(&queue, 1, HandleId(5), &all).offset, 0);
+    }
+
+    #[test]
+    fn a_pool_that_does_not_patch_keeps_content_ids_apart() {
+        let (device, queue) = test_device();
+        let p = pool(&device);
+        let data: Vec<u32> = (0..4 * BLOCK as u32).collect();
+        p.upsert_row(&queue, 0, HandleId(1), &data);
+        p.upsert_row(&queue, 0, HandleId(2), &data);
+        assert_eq!(p.uploaded_bytes(), 2 * data.len() as u64 * 4);
+    }
+
     #[test]
     fn two_rows_same_id_share_one_allocation() {
         let (device, queue) = test_device();
