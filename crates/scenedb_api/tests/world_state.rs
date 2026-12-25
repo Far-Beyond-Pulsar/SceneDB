@@ -74,6 +74,12 @@ const LISTED: &[(&str, usize, &str)] = &[
          per-thread scratch buffer",
     ),
     (
+        "load_gate.rs",
+        2,
+        "the budget of loads in flight and the count of those waiting: it gates this copy's own \
+         loader queue (assets.rs)",
+    ),
+    (
         "par_pool.rs",
         1,
         "the parked worker threads of World::par_for_each; one pool per implementation copy",
