@@ -167,6 +167,8 @@ pub(crate) trait SceneGpuStoreGpuSceneStoreImpl: Sized {
     fn imp_growable_capacity_for_id(&self, id: ComponentId) -> Option<u32>;
     #[allow(dead_code, clippy::all)]
     fn imp_mark_gpu_row_dirty(&self, id: ComponentId, row: u32, data: &[u8]) -> bool;
+    fn imp_write_gpu_row(&self, id: ComponentId, row: u32, data: &[u8]) -> bool;
+    fn imp_release_gpu_row(&self, id: ComponentId, row: u32);
     #[allow(dead_code, clippy::all)]
     fn imp_read_dirty_tracked_row_bytes(&self, id: ComponentId, row: u32) -> Option<Vec<u8>>;
     #[allow(dead_code, clippy::all)]
@@ -1090,6 +1092,22 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
                 true
             }
             None => false,
+        }
+    }
+
+     fn imp_write_gpu_row(&self, id: ComponentId, row: u32, data: &[u8]) -> bool {
+        match self.dirty_tracked_gpu_buffers.read().expect("SceneGpuStore dirty_tracked_gpu_buffers lock poisoned").get(&id) {
+            Some(buf) => {
+                buf.write_bytes(row, data);
+                true
+            }
+            None => false,
+        }
+    }
+
+     fn imp_release_gpu_row(&self, id: ComponentId, row: u32) {
+        if let Some(buf) = self.dirty_tracked_gpu_buffers.read().expect("SceneGpuStore dirty_tracked_gpu_buffers lock poisoned").get(&id) {
+            buf.release_row(row);
         }
     }
 
@@ -2312,6 +2330,8 @@ pub(crate) const API_GPU_SCENE_STORE_SCENEGPUSTORE: pulsar_scenedb::gpu::scene_s
     growable_epoch_for_id: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_growable_epoch_for_id,
     growable_capacity_for_id: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_growable_capacity_for_id,
     mark_gpu_row_dirty: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_mark_gpu_row_dirty,
+    write_gpu_row: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_write_gpu_row,
+    release_gpu_row: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_release_gpu_row,
     read_dirty_tracked_row_bytes: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_read_dirty_tracked_row_bytes,
     configure_tiers: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_configure_tiers,
     touch_tier: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_touch_tier,

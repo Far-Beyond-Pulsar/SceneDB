@@ -268,8 +268,8 @@ pulsar_boundary::boundary! {
 ///   first time this entity gets this component, never again on a later
 ///   in-place update. Matches the mode's own documented meaning ("uploaded
 ///   once at registration and never touched again").
-/// - **`DirtyTracked`** (the default): marked dirty
-///   ([`SceneGpuStore::mark_gpu_row_dirty`]) instead of written immediately.
+/// - **`DirtyTracked`** (the default): marked dirty when the write changes the column
+///   ([`SceneGpuStore::write_gpu_row`]) instead of written immediately.
 ///   [`crate::world::World::flush_gpu_mirror`] performs the actual,
 ///   coalesced upload — call it once per frame, analogous to the
 ///   cell-mirrored path's own boundary-phase sync.
@@ -347,7 +347,7 @@ pub fn write_gpu_columns_at_row<T: GpuColumnSet>(
         // `GenerationMirror`'s doc for why a from-scratch alternative tried
         // first was measurably worse, not just different.
         if (col.mode == crate::gpu::MirrorMode::DirtyTracked || col.mode == crate::gpu::MirrorMode::Once)
-            && store.mark_gpu_row_dirty(id, row, bytes)
+            && store.write_gpu_row(id, row, bytes)
         {
             continue;
         }
@@ -417,6 +417,10 @@ pub fn write_var_len_field_at_row<T: crate::page::Pod + Send + Sync + crate::tok
             unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const crate::gpu::VarLenHandle) }
         })
         .unwrap_or_default();
+    // The same elements again are no change of the pool or of the row.
+    if pool.holds(prev, data) {
+        return;
+    }
 
     let handle = pool
         .write_var_row(queue, prev, data)
@@ -466,6 +470,9 @@ pub fn write_interned_var_len_field_at_row<
         return;
     };
     let id = content_source.content_id();
+    if pool.row_shows(row, id) {
+        return;
+    }
     let handle = pool.upsert_row(queue, row, id, data);
     store.sync_var_len_pool(pool_key, pool.underlying());
 
@@ -501,6 +508,9 @@ pub fn write_interned_var_len_field_with_id_at_row<
     let Some(pool) = store.interned_var_len_pool::<T>(pool_key) else {
         return;
     };
+    if pool.row_shows(row, content_id) {
+        return;
+    }
     let handle = pool.upsert_row(queue, row, content_id, data);
     // Growth moves the payload: publish the new buffer, as the named-sibling
     // path does.

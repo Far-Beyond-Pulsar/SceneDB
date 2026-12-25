@@ -1611,6 +1611,14 @@ pulsar_boundary::boundary! {
         /// Returns `false` if `id` isn't registered dirty-tracked (mirrors
         /// [`Self::write_row_bytes`]'s "unregistered = no-op" contract).
         pub fn mark_gpu_row_dirty(&self, id: ComponentId, row: u32, data: &[u8]) -> bool;
+        /// [`Self::mark_gpu_row_dirty`] for a component's own write: a column
+        /// whose bytes the write leaves as they are does not change (see
+        /// [`crate::gpu::DirtyTrackedSceneBuffer::write`]).
+        pub fn write_gpu_row(&self, id: ComponentId, row: u32, data: &[u8]) -> bool;
+        /// The component that wrote `row` left it: the next
+        /// [`Self::write_gpu_row`] of the row is a change whatever it writes.
+        /// The row's bytes stay as they are.
+        pub fn release_gpu_row(&self, id: ComponentId, row: u32);
         /// Reads `row`'s current CPU-side shadow value for a column registered
         /// via [`Self::register_dirty_tracked_gpu_buffer`] — `None` if `id`
         /// isn't registered dirty-tracked, or if `row` has never been written.

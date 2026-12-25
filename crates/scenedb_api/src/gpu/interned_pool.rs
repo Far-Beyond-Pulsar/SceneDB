@@ -230,6 +230,13 @@ impl<T: Pod + Send + Sync + 'static> InternedVarLenPool<T> {
         &self.pool
     }
 
+    /// Whether `row` references `id` already, so [`Self::upsert_row`] with it
+    /// changes neither the pool nor the row's range.
+    #[doc(hidden)] pub fn row_shows(&self, row: u32, id: HandleId) -> bool {
+        let state = self.state.read().expect("InternedVarLenPool lock poisoned");
+        !id.is_zero() && state.id_at_row(row as usize) == id
+    }
+
     /// Write `row`'s content: `new_id` is the value's current
     /// `ContentAddressed::content_id()`. Returns the [`VarLenHandle`] to
     /// store in the row-indexed handle-table column — the SAME shared
