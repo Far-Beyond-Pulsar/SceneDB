@@ -984,6 +984,11 @@ pulsar_boundary::boundary! {
         /// (`ClientAuthority`, `ClientToServer`), or when the entity is `Shared`. Returns how
         /// many changes were refused.
         pub fn apply_from_client(&self, world: &mut crate::World, schema: &ReplicationRegistry, authority: &AuthorityTable, client: ClientId) -> Result<u32, ErrorCode>;
+        /// Cut this delta into parts whose [`to_bytes`](Self::to_bytes) is at most `max_bytes`,
+        /// such as a transport's datagram size. Every part has this delta's frame numbers;
+        /// applied in order (see [`DeltaApplicator`]) they do what the whole does. One entry
+        /// larger than the budget goes alone in an oversized part: nothing is dropped.
+        pub fn split(&self, max_bytes: usize) -> Vec<Delta>;
     }
 }
 
@@ -1456,6 +1461,92 @@ pulsar_boundary::boundary! {
         /// columns actually hold (`[f32; 16]`, `InstanceInfo`, plain `f32`
         /// bounds, etc.).
         pub fn restore_to_cells(&self, cells: &mut [SpatialCell], schema: &ReplicationRegistry) -> Result<(), ErrorCode>;
+        /// Serialize for transport. All values little-endian:
+        ///
+        /// `frame: u64`
+        /// `entity_count: u32`, each: `entity: u64`, components
+        /// `cell_row_count: u32`, each: `cell_index: u64`, components
+        ///
+        /// where components are `count: u32`, each: `component_type: u32`,
+        /// `field_count: u32`, each: `len: u32`, `bytes[len]`.
+        pub fn to_bytes(&self) -> Vec<u8>;
+        /// Read [`to_bytes`](Self::to_bytes). `None` if the input is truncated.
+        pub fn from_bytes(bytes: &[u8]) -> Option<Snapshot>;
+    }
+}
+
+impl EventBatch {
+    /// The bytes of a [`Delta`] that carries only these events (see [`Delta::to_bytes`]).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Delta {
+            frame: self.frame,
+            base_frame: self.frame.wrapping_sub(1),
+            spawned: Vec::new(),
+            despawned: Vec::new(),
+            component_deltas: Vec::new(),
+            events: self.events.clone(),
+        }
+        .to_bytes()
+    }
+
+    /// Read [`to_bytes`](Self::to_bytes). `None` if the input is truncated, malformed, or
+    /// carries state.
+    pub fn from_bytes(bytes: &[u8]) -> Option<EventBatch> {
+        let delta = Delta::from_bytes(bytes)?;
+        let only_events = delta.spawned.is_empty()
+            && delta.despawned.is_empty()
+            && delta.component_deltas.is_empty();
+        only_events.then_some(EventBatch { frame: delta.frame, events: delta.events })
+    }
+}
+
+/// What a [`DeltaApplicator`] did with a delta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// It is in the world.
+    Applied,
+    /// Older than what the world holds: ignored.
+    Stale,
+    /// Frames before it were lost. Nothing was applied: restore a [`Snapshot`].
+    Missed,
+}
+
+/// The receiver's frame-order guard over [`Delta::apply`].
+///
+/// It expects a delta for every frame, empty ones included. Parts of one frame
+/// ([`Delta::split`]) carry the same frame and are all applied; a lost or reordered part is
+/// not detected, so send parts over an ordered, reliable stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeltaApplicator {
+    frame: Option<u64>,
+}
+
+impl DeltaApplicator {
+    /// The newest frame applied or restored.
+    pub fn frame(&self) -> Option<u64> {
+        self.frame
+    }
+
+    pub fn apply(&mut self, delta: &Delta, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<Applied, ErrorCode> {
+        if let Some(frame) = self.frame {
+            if delta.frame < frame {
+                return Ok(Applied::Stale);
+            }
+            if delta.base_frame > frame && delta.frame != frame {
+                return Ok(Applied::Missed);
+            }
+        }
+        delta.apply(world, schema)?;
+        self.frame = Some(delta.frame);
+        Ok(Applied::Applied)
+    }
+
+    /// Restore `snapshot` and go on from its frame. Entities the snapshot does not have are
+    /// left as they are: restore into an empty world to drop them.
+    pub fn restore(&mut self, snapshot: &Snapshot, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<(), ErrorCode> {
+        snapshot.restore_to_world(world, schema)?;
+        self.frame = Some(snapshot.frame);
+        Ok(())
     }
 }
 

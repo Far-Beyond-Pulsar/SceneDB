@@ -675,6 +675,8 @@ pub(crate) trait DeltaReplicationImpl: Sized {
         authority: &AuthorityTable,
         client: ClientId,
     ) -> Result<u32, ErrorCode>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_split(&self, max_bytes: usize) -> Vec<Delta>;
 }
 
 impl DeltaReplicationImpl for Delta {
@@ -1059,6 +1061,50 @@ impl DeltaReplicationImpl for Delta {
         Ok(refused)
     }
 
+    fn imp_split(&self, max_bytes: usize) -> Vec<Delta> {
+        // Two frame numbers and four counts.
+        const HEADER: usize = 32;
+        let empty = || Delta {
+            frame: self.frame,
+            base_frame: self.base_frame,
+            spawned: Vec::new(),
+            despawned: Vec::new(),
+            component_deltas: Vec::new(),
+            events: Vec::new(),
+        };
+        let mut parts = Vec::new();
+        let mut part = empty();
+        let mut size = HEADER;
+        macro_rules! put {
+            ($len:expr, $list:ident, $item:expr) => {{
+                let len = $len;
+                if size > HEADER && size.saturating_add(len) > max_bytes {
+                    parts.push(std::mem::replace(&mut part, empty()));
+                    size = HEADER;
+                }
+                size = size.saturating_add(len);
+                part.$list.push($item);
+            }};
+        }
+        // The order `apply` works in, so parts applied in order do what the whole would.
+        for &entity in &self.despawned {
+            put!(8, despawned, entity);
+        }
+        for spawn in &self.spawned {
+            put!(12 + spawn.1.len(), spawned, spawn.clone());
+        }
+        for cd in &self.component_deltas {
+            let len = 16 + cd.field_data.iter().map(|f| 4 + f.len()).sum::<usize>();
+            put!(len, component_deltas, cd.clone());
+        }
+        for event in &self.events {
+            let target = if event.target_client.is_some() { 8 } else { 0 };
+            put!(22 + event.payload.len() + target, events, event.clone());
+        }
+        parts.push(part);
+        parts
+    }
+
 }
 
 pub(crate) const API_REPLICATION_DELTA: pulsar_scenedb::replication::DeltaReplicationFns = pulsar_scenedb::replication::DeltaReplicationFns {
@@ -1068,6 +1114,7 @@ pub(crate) const API_REPLICATION_DELTA: pulsar_scenedb::replication::DeltaReplic
     apply: <Delta as DeltaReplicationImpl>::imp_apply,
     apply_with_scratch: <Delta as DeltaReplicationImpl>::imp_apply_with_scratch,
     apply_from_client: <Delta as DeltaReplicationImpl>::imp_apply_from_client,
+    split: <Delta as DeltaReplicationImpl>::imp_split,
 };
 
 
@@ -1877,6 +1924,10 @@ pub(crate) trait SnapshotReplicationImpl: Sized {
     fn imp_capture_cells(cells: &[SpatialCell], schema: &ReplicationRegistry, frame: u64) -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_restore_to_cells(&self, cells: &mut [SpatialCell], schema: &ReplicationRegistry) -> Result<(), ErrorCode>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_to_bytes(&self) -> Vec<u8>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_from_bytes(bytes: &[u8]) -> Option<Self>;
 }
 
 impl SnapshotReplicationImpl for Snapshot {
@@ -1945,6 +1996,16 @@ impl SnapshotReplicationImpl for Snapshot {
     /// mid-stream — a corrupt snapshot leaves the caller no better fallback
     /// to keep going with.
      fn imp_restore_to_world(&self, world: &mut crate::World, schema: &ReplicationRegistry) -> Result<(), ErrorCode> {
+        // As in `Delta::apply`: an index off the wire sizes the entity table.
+        let limit = world.replication_slot_limit;
+        let bound = (limit as usize).max(world.entity_slots.len());
+        if let Some(snap) = self.entities.iter().find(|s| s.entity.index() as usize >= bound) {
+            return Err(ErrorCode::SlotLimit {
+                index: snap.entity.index(),
+                limit,
+            });
+        }
+
         for entity_snap in &self.entities {
             let cids: Vec<ComponentId> = entity_snap.components.iter().map(|(cid, _)| *cid).collect();
             let key = ArchetypeKey::imp_new(cids);
@@ -2168,6 +2229,83 @@ impl SnapshotReplicationImpl for Snapshot {
         Ok(())
     }
 
+     fn imp_to_bytes(&self) -> Vec<u8> {
+        fn components(buf: &mut Vec<u8>, components: &[(ComponentId, Vec<Vec<u8>>)]) {
+            buf.extend_from_slice(&(components.len() as u32).to_le_bytes());
+            for (cid, fields) in components {
+                buf.extend_from_slice(&cid.0.to_le_bytes());
+                buf.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+                for field in fields {
+                    buf.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(field);
+                }
+            }
+        }
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&self.frame.to_le_bytes());
+        buf.extend_from_slice(&(self.entities.len() as u32).to_le_bytes());
+        for snap in &self.entities {
+            buf.extend_from_slice(&snap.entity.bits().to_le_bytes());
+            components(&mut buf, &snap.components);
+        }
+        buf.extend_from_slice(&(self.cell_rows.len() as u32).to_le_bytes());
+        for row in &self.cell_rows {
+            buf.extend_from_slice(&(row.cell_index as u64).to_le_bytes());
+            components(&mut buf, &row.components);
+        }
+        buf
+    }
+
+     fn imp_from_bytes(bytes: &[u8]) -> Option<Self> {
+        fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            if n > bytes.len() {
+                return None;
+            }
+            let (head, tail) = bytes.split_at(n);
+            *bytes = tail;
+            Some(head)
+        }
+        fn u32_of(bytes: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(bytes, 4)?.try_into().ok()?))
+        }
+        fn u64_of(bytes: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(take(bytes, 8)?.try_into().ok()?))
+        }
+        // Counts come off the wire: nothing is reserved past what the input could hold.
+        fn components(bytes: &mut &[u8]) -> Option<Vec<(ComponentId, Vec<Vec<u8>>)>> {
+            let count = u32_of(bytes)?;
+            let mut out = Vec::with_capacity((count as usize).min(bytes.len() / 8));
+            for _ in 0..count {
+                let cid = ComponentId(u32_of(bytes)?);
+                let field_count = u32_of(bytes)?;
+                let mut fields = Vec::with_capacity((field_count as usize).min(bytes.len() / 4));
+                for _ in 0..field_count {
+                    let len = u32_of(bytes)? as usize;
+                    fields.push(take(bytes, len)?.to_vec());
+                }
+                out.push((cid, fields));
+            }
+            Some(out)
+        }
+
+        let mut rest = bytes;
+        let frame = u64_of(&mut rest)?;
+        let entity_count = u32_of(&mut rest)?;
+        let mut entities = Vec::with_capacity((entity_count as usize).min(rest.len() / 12));
+        for _ in 0..entity_count {
+            let entity = Entity::imp_from_bits(u64_of(&mut rest)?);
+            entities.push(EntitySnapshot { entity, components: components(&mut rest)? });
+        }
+        let row_count = u32_of(&mut rest)?;
+        let mut cell_rows = Vec::with_capacity((row_count as usize).min(rest.len() / 12));
+        for _ in 0..row_count {
+            let cell_index = usize::try_from(u64_of(&mut rest)?).ok()?;
+            cell_rows.push(CellRowSnapshot { cell_index, components: components(&mut rest)? });
+        }
+        Some(Self { frame, entities, cell_rows })
+    }
+
 }
 
 pub(crate) const API_REPLICATION_SNAPSHOT: pulsar_scenedb::replication::SnapshotReplicationFns = pulsar_scenedb::replication::SnapshotReplicationFns {
@@ -2176,6 +2314,8 @@ pub(crate) const API_REPLICATION_SNAPSHOT: pulsar_scenedb::replication::Snapshot
     restore_to_world: <Snapshot as SnapshotReplicationImpl>::imp_restore_to_world,
     capture_cells: <Snapshot as SnapshotReplicationImpl>::imp_capture_cells,
     restore_to_cells: <Snapshot as SnapshotReplicationImpl>::imp_restore_to_cells,
+    to_bytes: <Snapshot as SnapshotReplicationImpl>::imp_to_bytes,
+    from_bytes: <Snapshot as SnapshotReplicationImpl>::imp_from_bytes,
 };
 
 
@@ -2982,6 +3122,91 @@ mod tests {
             .field_data
             .iter()
             .all(|f| !f.is_empty()));
+    }
+
+    #[test]
+    fn a_snapshot_reads_back_and_restores_a_world() {
+        let reg = pawn_registry();
+        let mut world = crate::World::new();
+        let e = world.spawn();
+        world.insert(e, Pawn::default());
+        let bytes = Snapshot::capture_full(&world, &reg, 9).to_bytes();
+        let read = Snapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(read.frame, 9);
+        assert_eq!(read.to_bytes(), bytes);
+        let mut other = crate::World::new();
+        read.restore_to_world(&mut other, &reg).unwrap();
+        assert!(other.get::<Pawn>(e).is_some());
+        for cut in 0..bytes.len() {
+            assert!(Snapshot::from_bytes(&bytes[..cut]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_snapshot_past_the_slot_limit_is_refused() {
+        let reg = pawn_registry();
+        let mut world = crate::World::new();
+        world.set_replication_slot_limit(4);
+        let snapshot = Snapshot {
+            frame: 1,
+            entities: vec![EntitySnapshot { entity: make_entity(1000, 0), components: Vec::new() }],
+            cell_rows: Vec::new(),
+        };
+        assert!(matches!(
+            snapshot.restore_to_world(&mut world, &reg),
+            Err(ErrorCode::SlotLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn split_parts_stay_within_the_budget_and_keep_everything() {
+        let delta = spawns(0..100);
+        let parts = delta.split(200);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|p| p.to_bytes().len() <= 200));
+        let spawned: Vec<_> = parts.iter().flat_map(|p| p.spawned.clone()).collect();
+        assert_eq!(spawned, delta.spawned);
+        assert_eq!(delta.split(usize::MAX).len(), 1);
+    }
+
+    #[test]
+    fn the_applicator_refuses_old_frames_and_reports_lost_ones() {
+        use pulsar_scenedb::replication::{Applied, DeltaApplicator};
+        let reg = pawn_registry();
+        let mut world = crate::World::new();
+        let mut applicator = DeltaApplicator::default();
+        let mut at = |frame: u64| {
+            let mut delta = spawns([]);
+            delta.frame = frame;
+            delta.base_frame = frame - 1;
+            applicator.apply(&delta, &mut world, &reg).unwrap()
+        };
+        assert_eq!(at(5), Applied::Applied);
+        assert_eq!(at(5), Applied::Applied);
+        assert_eq!(at(6), Applied::Applied);
+        assert_eq!(at(4), Applied::Stale);
+        assert_eq!(at(8), Applied::Missed);
+        assert_eq!(at(7), Applied::Applied);
+    }
+
+    #[test]
+    fn an_event_batch_reads_back_and_refuses_state() {
+        use pulsar_scenedb::replication::EventBatch;
+        let batch = EventBatch {
+            frame: 3,
+            events: vec![ReplicatedEvent {
+                entity: make_entity(1, 0),
+                component_type: ComponentId(2),
+                event_field: 0,
+                payload: vec![1, 2, 3],
+                channel: EventChannel::Unreliable,
+                target_client: Some(ClientId(9)),
+            }],
+        };
+        let read = EventBatch::from_bytes(&batch.to_bytes()).unwrap();
+        assert_eq!((read.frame, read.events.len()), (3, 1));
+        assert_eq!(read.events[0].payload, vec![1, 2, 3]);
+        assert!(EventBatch::from_bytes(&spawns([1]).to_bytes()).is_none());
     }
 
     #[test]
