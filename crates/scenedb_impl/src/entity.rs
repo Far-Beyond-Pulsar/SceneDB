@@ -50,6 +50,9 @@ pub(crate) const API_ENTITY_ENTITY_DEBUG: pulsar_scenedb::entity::EntityDebugFns
 
 
 
+/// [`EntitySlot::row`] of a slot no entity occupies.
+pub(crate) const FREE_ROW: u32 = u32::MAX;
+
 pub(crate) trait EntitySlotEntityImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn empty(generation: u32) -> Self;
@@ -60,7 +63,7 @@ impl EntitySlotEntityImpl for EntitySlot {
         Self {
             generation,
             archetype: crate::archetype::ArchetypeId::EMPTY,
-            row: 0,
+            row: FREE_ROW,
         }
     }
 

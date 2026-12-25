@@ -547,8 +547,8 @@ impl World {
             return Err(SharedMiss::Dead);
         }
         let arch = &self.archetypes[slot.archetype.0 as usize];
-        // A despawned slot keeps its old archetype and row until reused: the generation
-        // matching is not enough, the row must still belong to this very entity.
+        // A free slot can carry the generation a handle names: the generation matching is
+        // not enough, the row must still belong to this very entity.
         if arch.entities.get(slot.row as usize) != Some(&entity) {
             return Err(SharedMiss::Dead);
         }

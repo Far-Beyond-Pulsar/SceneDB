@@ -4,7 +4,7 @@ pub use pulsar_scenedb::world::*;
 use crate::imps::*;
 use crate::archetype::{Archetype, ArchetypeId, ArchetypeKey};
 use crate::component::{Column, Component, ComponentId, ErasedColumn};
-use crate::entity::{Entity, EntitySlot};
+use crate::entity::{Entity, EntitySlot, FREE_ROW};
 use crate::replication::ChangeTracker;
 use ahash::AHashMap;
 use std::mem::MaybeUninit;
@@ -228,6 +228,7 @@ impl WorldWorldImpl for World {
             assets: <crate::assets::AssetTable as crate::assets::AssetTableDefaultImpl>::imp_fwd_default_default(),
             extensions: Default::default(),
             shared_stripes: Default::default(),
+            replication_slot_limit: Self::DEFAULT_REPLICATION_SLOT_LIMIT,
         }
     }
 
@@ -983,6 +984,7 @@ impl WorldWorldImpl for World {
         }
         let slot = &mut self.entity_slots[entity.index() as usize];
         slot.generation = slot.generation.wrapping_add(1);
+        slot.row = FREE_ROW;
         let new_generation = slot.generation;
         self.free_slots.push(entity.index());
 
@@ -1059,10 +1061,11 @@ impl WorldWorldImpl for World {
     /// hasn't been recycled since the handle was created.
     #[inline]
      fn imp_is_alive(&self, entity: Entity) -> bool {
+        // A free slot can carry the very generation a handle off the wire names, so the
+        // generation alone is not enough. The row mark sits in the same slot: no extra load.
         self.entity_slots
             .get(entity.index() as usize)
-            .map(|s| s.generation == entity.generation())
-            .unwrap_or(false)
+            .is_some_and(|s| s.generation == entity.generation() && s.row != FREE_ROW)
     }
 
     /// Fast path: check whether archetype `arch_id` has a column at `cid`.
@@ -1255,12 +1258,13 @@ impl WorldWorldImpl for World {
     /// [`crate::replication::Delta::apply`] overwrites the real values
     /// afterward via `component_deltas`.
     ///
-    /// Returns `None` (leaving the archetype registered but without the
-    /// entity) if `row_ops` can't produce ops for one of `key`'s component
-    /// ids, **or** if placing `entity` would grow `entity_slots` by more
-    /// than `MAX_SLOT_GROWTH_PER_SPAWN` in this one call (see that local
-    /// constant's doc, below — a wire-supplied index near `u32::MAX` must
-    /// not be able to force a multi-gigabyte allocation).
+    /// Returns `None`, with nothing changed, if `row_ops` can't produce ops
+    /// for one of `key`'s component ids.
+    ///
+    /// The caller has bounded `entity.index()`, which comes off the wire and
+    /// sizes the slot table ([`Self::replication_slot_limit`]). The caller
+    /// also drops the slots filled here from `free_slots`, once for all its
+    /// spawns: until then that list may name occupied slots.
      fn force_spawn_in_archetype(
         &mut self,
         entity: Entity,
@@ -1270,30 +1274,11 @@ impl WorldWorldImpl for World {
         let idx = entity.index();
         let gen = entity.generation();
 
-        // `idx` is wire-supplied (`Entity::index()` off a replicated,
-        // attacker-controlled `Delta::spawned` entry) and the loop below
-        // must grow `entity_slots`/`free_slots` to at least `idx + 1` to
-        // place the entity there. Unbounded, that lets a single spawn with
-        // an index near `u32::MAX` force a huge allocation before a single
-        // real entity has been created — confirmed by fuzzing
-        // (`delta_apply`'s `oom-*` crash artifacts): a wire index of
-        // ~4.06e9 drove `entity_slots`'s `Vec<EntitySlot>` (12 bytes/elem)
-        // to a real `malloc(6_442_450_944)` — a single ~6 GiB reallocation
-        // (`Vec`'s doubling growth landing on 2^29 elements) — before any
-        // of the earlier, smaller reallocations even had a chance to fail
-        // gracefully.
-        //
-        // Bounding *this call's* growth (not the world's total size) is
-        // the right invariant: a legitimately large, long-lived world
-        // still reaches millions of entity slots over its lifetime just
-        // fine, because that growth happens incrementally — one entity at
-        // a time, across many separate `Delta`s — never as one call
-        // demanding millions of new slots at once the way a single
-        // malicious spawn does.
-        const MAX_SLOT_GROWTH_PER_SPAWN: u32 = 1 << 20; // ~1M slots, ~12 MiB of EntitySlot
-        let current_len = self.entity_slots.len() as u32;
-        if idx > current_len && idx - current_len > MAX_SLOT_GROWTH_PER_SPAWN {
-            return None;
+        // Every component is looked up before anything changes: a key off the wire may name
+        // one this world cannot build, and a half-spawned entity would corrupt it.
+        let mut ops = Vec::with_capacity(key.0.len());
+        for &cid in &key.0 {
+            ops.push(row_ops(cid)?);
         }
 
         while (self.entity_slots.len() as u32) <= idx {
@@ -1301,13 +1286,12 @@ impl WorldWorldImpl for World {
             self.entity_slots.push(EntitySlot::empty(0));
             self.free_slots.push(new_idx);
         }
-        if !self.free_slots.contains(&idx) {
+        if self.entity_slots[idx as usize].row != FREE_ROW {
             // `idx` is currently live under some other occupant — the
             // incoming delta is authoritative.
             let old_gen = self.entity_slots[idx as usize].generation;
             self.imp_despawn(Entity::new(idx, old_gen));
         }
-        self.free_slots.retain(|&s| s != idx);
         self.entity_slots[idx as usize] = EntitySlot {
             generation: gen,
             archetype: ArchetypeId::EMPTY,
@@ -1315,9 +1299,8 @@ impl WorldWorldImpl for World {
         };
 
         let arch_id = self.imp_get_or_create_archetype(key.clone());
-        for &cid in &key.0 {
+        for (&cid, ops) in key.0.iter().zip(&ops) {
             if !Self::imp_has_column_id(&self.archetypes[arch_id.0 as usize], cid) {
-                let ops = row_ops(cid)?;
                 let col = (ops.new_column)();
                 Self::imp_set_column(&mut self.archetypes[arch_id.0 as usize], cid, col);
             }
@@ -1328,10 +1311,7 @@ impl WorldWorldImpl for World {
         self.entity_slots[idx as usize].archetype = arch_id;
         self.entity_slots[idx as usize].row = row;
 
-        let n = self.archetypes[arch_id.0 as usize].active_cids.len();
-        for i in 0..n {
-            let cid = self.archetypes[arch_id.0 as usize].active_cids[i];
-            let ops = row_ops(cid)?;
+        for (&cid, ops) in key.0.iter().zip(&ops) {
             let col = Self::imp_get_erased_mut(&mut self.archetypes[arch_id.0 as usize], cid).unwrap();
             (ops.push_default)(col.as_mut());
         }
