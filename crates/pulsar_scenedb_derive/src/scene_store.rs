@@ -36,6 +36,9 @@ pub struct GpuAttr {
     /// of each content (`pulsar_scenedb::gpu::shared_pool`). Only for content
     /// that means the same in every scene.
     pub shared: bool,
+    /// `#[gpu(content_id = "...", patch)]`: a row's new content is written over its old one,
+    /// changed blocks only (`InternedVarLenPool::set_patchable`).
+    pub patch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +54,7 @@ impl Parse for GpuAttr {
         let mut heavy = false;
         let mut content_id = None;
         let mut shared = false;
+        let mut patch = false;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             match key.to_string().as_str() {
@@ -81,6 +85,9 @@ impl Parse for GpuAttr {
                 "shared" => {
                     shared = true;
                 }
+                "patch" => {
+                    patch = true;
+                }
                 "content_id" => {
                     let _: syn::Token![=] = input.parse()?;
                     let lit: syn::LitStr = input.parse()?;
@@ -90,7 +97,7 @@ impl Parse for GpuAttr {
                     return Err(syn::Error::new(
                         key.span(),
                         format!(
-                            "unknown #[gpu] option `{other}` (expected `mirror`, `buffer`, `heavy`, `content_id`, or `shared`)"
+                            "unknown #[gpu] option `{other}` (expected `mirror`, `buffer`, `heavy`, `content_id`, `shared`, or `patch`)"
                         ),
                     ))
                 }
@@ -107,6 +114,7 @@ impl Parse for GpuAttr {
             heavy,
             content_id,
             shared,
+            patch,
         })
     }
 }
@@ -303,6 +311,9 @@ pub struct FieldInfo {
     pub content_id_field: Option<Ident>,
     /// See [`GpuAttr::shared`]'s doc.
     pub shared: bool,
+    /// `#[gpu(content_id = "...", patch)]`: a row's new content is written over its old one,
+    /// changed blocks only (`InternedVarLenPool::set_patchable`).
+    pub patch: bool,
 }
 
 /// HOW a var-len field's element type lowers into its GPU pool element —
@@ -678,6 +689,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         let mut heavy = false;
         let mut content_id_field: Option<Ident> = None;
         let mut shared = false;
+        let mut patch = false;
 
         for attr in &field.attrs {
             if attr.path().is_ident("gpu") {
@@ -692,6 +704,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     heavy = gpu_attr.heavy;
                     content_id_field = gpu_attr.content_id;
                     shared = gpu_attr.shared;
+                    patch = gpu_attr.patch;
                 }
             }
         }
@@ -774,6 +787,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             var_len_elem_ty,
             content_id_field,
             shared,
+            patch,
             var_len_shape,
             either_ok_ty,
             either_err_ty,
@@ -805,6 +819,13 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             return Err(syn::Error::new_spanned(
                 &f.ident,
                 "#[gpu(shared)] is only valid on a Vec<T> #[gpu] field with a content_id",
+            ));
+        }
+        if f.patch && (!interned || f.shared) {
+            return Err(syn::Error::new_spanned(
+                &f.ident,
+                "#[gpu(patch)] is only valid on a Vec<T> #[gpu] field with a content_id and \
+                 no `shared`",
             ));
         }
     }

@@ -238,7 +238,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
             entry.source = source_of(data);
             return Ok(entry.range);
         }
-        let range = self.write_range(queue, VarLenHandle::default(), data)?;
+        let range = self.write_range(queue, VarLenHandle::default(), data, 0)?;
         interns.insert(content, SharedRange { range, holders: 1, source: source_of(data) });
         Ok(range)
     }
@@ -354,7 +354,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         data: &[T],
     ) -> Result<VarLenHandle, CapacityError> {
         let prev = self.disown(prev);
-        let handle = self.write_range(queue, prev, data)?;
+        let handle = self.write_range(queue, prev, data, 0)?;
         if self.shared.is_some() && handle.count > 0 {
             let mut owned = self.owned.lock().expect("VarLenGpuPool owned lock poisoned");
             owned.insert(handle.offset, handle.count);
@@ -362,11 +362,28 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         Ok(handle)
     }
 
+    /// [`Self::write_var_row`] into a new range of `reserved` elements, at
+    /// least `data.len()`: the handle counts the data, and the range is given
+    /// back by freeing a handle counting `reserved`. For an unshared pool.
+    pub(crate) fn write_var_row_reserved(
+        &self,
+        queue: &wgpu::Queue,
+        reserved: u32,
+        data: &[T],
+    ) -> Result<VarLenHandle, CapacityError> {
+        debug_assert!(
+            self.shared.is_none(),
+            "a shared view's ranges are tracked by their count"
+        );
+        self.write_range(queue, VarLenHandle::default(), data, reserved)
+    }
+
     fn write_range(
         &self,
         queue: &wgpu::Queue,
         prev: VarLenHandle,
         data: &[T],
+        reserved: u32,
     ) -> Result<VarLenHandle, CapacityError> {
         let align = elem_align::<T>();
         let mut guard = self.inner.write().expect("VarLenGpuPool lock poisoned");
@@ -387,7 +404,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         // stays the true, unpadded element count — callers/shaders never
         // see the padding as real data.
         let len = data.len() as u64;
-        let alloc_len = padded_alloc_len(data.len() as u32, align);
+        let alloc_len = padded_alloc_len((data.len() as u32).max(reserved), align);
         let offset = match guard.free.alloc(alloc_len, align) {
             Some(offset) => offset,
             None => {

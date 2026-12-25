@@ -756,6 +756,25 @@ pool.with_buffer(&mut |buf| { /* bind `buf` as a storage/vertex buffer */ });
 - **World-mirrored only**, same reasoning as the handle/heavy split below — `CellStorage`'s fixed-capacity, non-growable shape has no room for a freelist-backed pool. `#[gpu(layout = packed)]` is likewise incompatible (compile error) — the two are structurally opposed (one interleaved fixed record vs. one shared variable-length pool).
 - Pool growth is a real GPU-to-GPU copy the first time an allocation doesn't fit, same cost model as any other growable buffer — see [Reservation and shrinking](#gpu-native-fields-on-world-entities) if you know a batch size ahead of time.
 
+#### Patching content in place (`patch`)
+
+> New. Not yet verified by a run.
+
+A `Vec<T>` field that names its content with a sibling field (`content_id`) is interned: rows with the same id share one allocation, and a new id normally uploads the whole content into a new range. For content that is large and edited a little at a time, add `patch`:
+
+```rust
+#[gpu(mirror = Once, content_id = "asset", patch)]
+vertices: Vec<u32>,
+```
+
+`InternedVarLenPool::set_patchable()` does the same for a pool you hold; the attribute calls it at registration.
+
+- **When it applies:** the row moves to a new id and was the only holder of the old one, and the new content fits in the range. The new content is then written over the old range, and only the 1 KiB blocks (`PATCH_BLOCK_BYTES`) that differ are uploaded. The old id stops resolving.
+- **Otherwise** (another row holds the old content, or the new one does not fit) it goes to a new range. A patchable pool gives content that replaces other content spare room: an eighth of its length plus one block.
+- **Cost:** a hash per block is kept for each content, not the bytes. The writer does not say what changed.
+- **Limits:** only with `content_id`, never with `shared` (compile error). `set_patchable` has no effect on a device-shared pool.
+- `uploaded_bytes()` returns the content bytes the pool has written, to check what a patch saved.
+
 ### 6. Handle/heavy split (`#[gpu(mirror = Once, heavy)]`)
 
 For a handle whose REAL GPU payload is large and derived — expensive or wasteful to recompute and reupload every frame, but cheap to keep as a small CPU-side index:
@@ -982,6 +1001,43 @@ assert_eq!(removals, vec![(e, component_id::<Health>())]);
 ```
 
 Deliberately not folded into `Delta`/`component_deltas`: touching a schema-driven, network-facing wire format for a signal that's purely local and in-process would be the wrong layer for it. `drain_component_removals` doesn't touch `spawned`/`despawned`/`component_deltas`/`events` at all, so a caller that only cares about removals doesn't have to drain (and discard) everything else to get them, and vice versa — the two lists are independently drainable. This is what lets a downstream consumer give a component type a real removal *lifecycle hook* (Pulsar-Native's `pulsar_world_registry` crate is one such consumer — see that project's docs) without `World`/SceneDB ever needing to know a "component lifecycle" concept exists beyond `Entity` + `ComponentId`.
+
+### How far a delta can grow the receiver: `set_replication_slot_limit`
+
+> New. Not yet verified by a run.
+
+A spawn lands at the sender's entity index, so the receiver's entity table grows to the highest index it is sent, at about 16 bytes a slot. The receiving world sets the most it accepts:
+
+```rust
+world.set_replication_slot_limit(1 << 26);
+```
+
+- The default is `World::DEFAULT_REPLICATION_SLOT_LIMIT`, 16,777,216 slots (at most about 256 MiB).
+- A delta naming an index past it returns `ErrorCode::SlotLimit { index, limit }` and applies nothing.
+- There is no limit on gaps: a client joining a long-running server takes its state in one delta.
+- Indices are recycled, so set it above the most entities the server holds at once.
+
+### A refused delta changes nothing: `Delta::apply`
+
+> New. Not yet verified by a run.
+
+`Delta::apply` checks the whole delta before it writes. A spawn past the slot limit (`ErrorCode::SlotLimit`), a spawn naming a component the receiver's schema does not register (`ErrorCode::InvalidData`) or malformed field bytes return `Err` with the world untouched. A change to a dead entity, or to a field with no local registration, is skipped without an error. This does not cover `apply_from_client` (below).
+
+### Applying a delta from a client: `apply_from_client`
+
+> New. Not yet verified by a run.
+
+`Delta::apply` trusts its sender and is for a peer whose word is law, such as the server. A server that receives a delta from a client calls `apply_from_client` instead, which checks every change against an `AuthorityTable`:
+
+```rust
+let refused = delta.apply_from_client(&mut world, &registry, &authority, client)?;
+```
+
+- Spawns and despawns are refused.
+- A field's owner is its field owner in the table if it has one, otherwise the entity's owner. An entity with no recorded owner belongs to the server.
+- **Server-owned:** refused. **Owned by this client:** written only if the schema leaves the field to the owner (`ClientAuthority` or `ClientToServer`). **Owned by another client:** refused. **`Shared`:** every client may write it.
+- Events are not applied by this call.
+- The result counts the refused changes (spawns, despawns and fields). A refusal does not stop the rest. A decode or write error returns `Err`, and fields written before it stay written.
 
 ### Replicating a world to many players: cells
 
