@@ -391,7 +391,8 @@ pub fn generate_gpu_column_set(
 
     // Packed write body: `Once` marks dirty only on the first insert (skips
     // entirely on a later update, matching the non-packed Once behavior
-    // exactly) and never again; `DirtyTracked` marks dirty on every insert.
+    // exactly) and never again; `DirtyTracked` marks dirty on the first insert and on
+    // every later one that changes the bytes (`SceneGpuStore::write_gpu_row`).
     // Both then flush identically via `World::flush_gpu_mirror` --
     // `packed_is_once` was validated uniform across every #[gpu] field on
     // this struct above.
@@ -404,8 +405,7 @@ pub fn generate_gpu_column_set(
         }
     } else {
         quote! {
-            let _ = is_new_insert; // DirtyTracked packed columns re-mark on every insert, first or not
-            store.mark_gpu_row_dirty(id, row, bytes);
+            store.write_gpu_row(id, row, bytes);
         }
     };
 

@@ -17,6 +17,23 @@ impl DirtyMask {
         self.capacity
     }
 
+    /// Takes `row`'s mark away.
+    #[inline]
+    #[doc(hidden)] pub fn unmark(&self, row: u32) {
+        self.words[row as usize / 64].fetch_and(!(1 << (row % 64)), Ordering::Relaxed);
+    }
+
+    /// A mask of `capacity` rows with this one's marks (those that fit).
+    #[doc(hidden)] pub fn resized(&self, capacity: u32) -> Self {
+        let resized = Self::new(capacity);
+        self.for_each_marked(|row| {
+            if row < capacity {
+                resized.mark(row);
+            }
+        });
+        resized
+    }
+
     /// Calls `f(row)` for every marked row, in ascending order, skipping
     /// all-zero 64-bit words entirely (one atomic load + comparison per
     /// *empty* word, instead of 64 individual bit checks) — `O(capacity/64

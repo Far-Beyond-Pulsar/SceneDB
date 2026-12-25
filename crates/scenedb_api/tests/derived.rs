@@ -324,8 +324,8 @@ fn a_mapped_result_is_the_built_bytes_and_is_built_once() {
     assert_eq!(builds.load(Ordering::SeqCst), 1);
     assert_eq!(&*built, &payload[..]);
     assert_eq!(&*read, &payload[..]);
-    assert_eq!(built.is_mapped(), cfg!(windows));
-    assert_eq!(read.is_mapped(), cfg!(windows));
+    assert!(built.is_mapped());
+    assert!(read.is_mapped());
     assert_eq!(read.as_ptr() as usize % 32, 0);
 
     // The heap reader takes the same file, and pruning may delete it under the mapping.

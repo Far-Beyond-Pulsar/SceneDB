@@ -124,6 +124,9 @@ impl<T: Copy> ShadowRow<T> {
     #[doc(hidden)] pub buf: DynamicGpuBuffer<T>,
     #[doc(hidden)] pub shadow: Vec<ShadowRow<T>>,
     #[doc(hidden)] pub dirty: DirtyMask,
+    /// The rows whose value a component wrote ([`DirtyTrackedSceneBuffer::write`])
+    /// and that were not cleared since: only there is an equal value no change.
+    #[doc(hidden)] pub held: DirtyMask,
     /// The rows the last non-empty flush wrote, as `[count, row0, row1, ..]`
     /// (see [`FlushedRows`]); kept so GPU consumers can visit only those rows.
     #[doc(hidden)] pub flushed: DynamicGpuBuffer<u32>,
@@ -135,6 +138,21 @@ impl<T: Copy> ShadowRow<T> {
 }
 
 impl<T: Pod> DirtyTrackedState<T> {
+    /// Records `row`'s value; `held` says whether a component holds the row
+    /// with it, or it is a row given up (or a value nobody compares).
+    #[inline]
+    fn put(&self, row: u32, value: T, held: bool) {
+        self.shadow[row as usize].set(value);
+        if held != self.held.is_marked(row) {
+            if held {
+                self.held.mark(row);
+            } else {
+                self.held.unmark(row);
+            }
+        }
+        self.mark(row);
+    }
+
     #[inline]
     fn mark(&self, row: u32) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -179,13 +197,8 @@ pub struct FlushedRows {
     // SAFETY: `T: Pod`'s own safety contract (`page.rs`) guarantees
     // all-zero bytes are a valid `T`.
     state.shadow.resize_with(new_len, || ShadowRow::new(unsafe { std::mem::zeroed::<T>() }));
-    let new_dirty = DirtyMask::new(new_len as u32);
-    for r in 0..state.dirty.capacity() {
-        if state.dirty.is_marked(r) {
-            new_dirty.mark(r);
-        }
-    }
-    state.dirty = new_dirty;
+    state.dirty = state.dirty.resized(new_len as u32);
+    state.held = state.held.resized(new_len as u32);
 }
 
 /// Uploads `dirty_rows` (already sorted ascending, already coalesced by the
@@ -231,6 +244,12 @@ pub trait DirtyTrackedGpuBufferDispatch: Send + Sync {
     /// in which case only the CPU-side shadow/mask grow; the GPU buffer
     /// itself grows lazily, at the next [`Self::flush`].
     fn mark_dirty_bytes(&self, row: u32, data: &[u8]);
+
+    /// See [`DirtyTrackedSceneBuffer::write`].
+    fn write_bytes(&self, row: u32, data: &[u8]);
+
+    /// See [`DirtyTrackedSceneBuffer::release`].
+    fn release_row(&self, row: u32);
 
     /// Uploads every row marked dirty since the last flush, coalesced into
     /// as few `queue.write_buffer` calls as adjacency allows. Grows the GPU
@@ -291,12 +310,12 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
         // all-zero bytes are a valid `T` -- the same invariant `CellStorage`
         // itself relies on for freshly-allocated, not-yet-written rows.
         let shadow = (0..initial_capacity).map(|_| ShadowRow::new(unsafe { std::mem::zeroed::<T>() })).collect();
-        let dirty = DirtyMask::new(initial_capacity);
         Self {
             state: RwLock::new(DirtyTrackedState {
                 buf,
                 shadow,
-                dirty,
+                dirty: DirtyMask::new(initial_capacity),
+                held: DirtyMask::new(initial_capacity),
                 // Capacity 1, not 0 -- a zero-sized wgpu buffer is invalid (`size`
                 // must be > 0). Grows to whatever a flush actually needs, same as
                 // every other lazily-grown buffer in this crate.
@@ -325,11 +344,39 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
     /// another thread already grew far enough while this one was waiting
     /// for it.
     pub fn mark_dirty(&self, row: u32, value: T) {
+        self.put(row, value, false);
+    }
+
+    /// [`Self::mark_dirty`] for a component's own write: the value the row
+    /// already holds from the last such write is not a change. Nothing is
+    /// marked then, so neither the flush, its row list nor the column's
+    /// content generation says that the row moved. The first write after
+    /// the row was cleared ([`Self::mark_dirty`]) or left ([`Self::release`])
+    /// always marks, also when the bytes are the ones the row was left with:
+    /// a component that arrives is a change.
+    pub fn write(&self, row: u32, value: T) {
+        self.put(row, value, true);
+    }
+
+    /// The component that wrote `row` left it; its bytes stay.
+    pub fn release(&self, row: u32) {
+        let state = self.state.read().expect("DirtyTrackedSceneBuffer lock poisoned");
+        if row < state.held.capacity() {
+            state.held.unmark(row);
+        }
+    }
+
+    #[inline]
+    fn put(&self, row: u32, value: T, held: bool) {
         {
             let state = self.state.read().expect("DirtyTrackedSceneBuffer lock poisoned");
-            if (row as usize) < state.shadow.len() {
-                state.shadow[row as usize].set(value);
-                state.mark(row);
+            if let Some(shadow) = state.shadow.get(row as usize) {
+                let unchanged = held
+                    && state.held.is_marked(row)
+                    && super::as_bytes(&[shadow.get()]) == super::as_bytes(&[value]);
+                if !unchanged {
+                    state.put(row, value, held);
+                }
                 return;
             }
         }
@@ -341,8 +388,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
             }
             grow_shadow_to(&mut state, new_len);
         }
-        state.shadow[row as usize].set(value);
-        state.mark(row);
+        state.put(row, value, held);
     }
 
     /// Grows the CPU-side shadow (and `DirtyMask`) to cover `capacity` right
@@ -380,13 +426,8 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
         }
         state.shadow.truncate(target);
         state.shadow.shrink_to_fit();
-        let new_dirty = DirtyMask::new(target as u32);
-        for r in 0..(target as u32).min(state.dirty.capacity()) {
-            if state.dirty.is_marked(r) {
-                new_dirty.mark(r);
-            }
-        }
-        state.dirty = new_dirty;
+        state.dirty = state.dirty.resized(target as u32);
+        state.held = state.held.resized(target as u32);
         state.buf.shrink_to_fit(&self.device, queue, highest_live_row, slack_factor)
     }
 
@@ -509,13 +550,25 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
     }
 }
 
+/// One element from its bytes.
+fn element<T: Pod>(data: &[u8]) -> T {
+    assert_eq!(data.len(), std::mem::size_of::<T>(), "byte slice length must equal one element");
+    // SAFETY: `T: Pod`, and `data` is exactly one element's worth of bytes
+    // (asserted above) -- a valid, unaligned read of `T` by value.
+    unsafe { std::ptr::read_unaligned(data.as_ptr() as *const T) }
+}
+
 impl<T: Pod + Send + Sync + 'static> DirtyTrackedGpuBufferDispatch for DirtyTrackedSceneBuffer<T> {
     fn mark_dirty_bytes(&self, row: u32, data: &[u8]) {
-        assert_eq!(data.len(), std::mem::size_of::<T>(), "byte slice length must equal one element");
-        // SAFETY: `T: Pod`, and `data` is exactly one element's worth of
-        // bytes (asserted above) -- a valid, aligned read of `T` by value.
-        let value: T = unsafe { std::ptr::read_unaligned(data.as_ptr() as *const T) };
-        self.mark_dirty(row, value);
+        self.mark_dirty(row, element(data));
+    }
+
+    fn write_bytes(&self, row: u32, data: &[u8]) {
+        self.write(row, element(data));
+    }
+
+    fn release_row(&self, row: u32) {
+        self.release(row);
     }
 
     fn flush(&self, queue: &wgpu::Queue, batch: &mut ScatterBatch) -> SyncStats {

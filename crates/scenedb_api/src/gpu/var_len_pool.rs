@@ -362,6 +362,30 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         Ok(handle)
     }
 
+    /// Whether `handle`'s allocation holds exactly `data`, as far as the pool
+    /// knows: it compares with the bytes staged for the tiers, so a pool that
+    /// stages none, or spilled them to disk, answers no.
+    #[doc(hidden)] pub fn holds(&self, handle: VarLenHandle, data: &[T]) -> bool {
+        if handle.count as usize != data.len() {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let guard = self.inner.read().expect("VarLenGpuPool lock poisoned");
+        let PoolTierState::On { engine, recs, .. } = &guard.tier else { return false };
+        let Some(rec) = recs.get(&u64::from(handle.offset)) else { return false };
+        if rec.count != handle.count || rec.spilled || rec.staging == NO_SLOT {
+            return false;
+        }
+        const WINDOW: usize = 1024;
+        let mut staged = [0u8; WINDOW];
+        super::as_bytes(data).chunks(WINDOW).enumerate().all(|(i, bytes)| {
+            let window = &mut staged[..bytes.len()];
+            engine.copy_ram_window(rec.staging, (i * WINDOW) as u64, window) && window == bytes
+        })
+    }
+
     /// [`Self::write_var_row`] into a new range of `reserved` elements, at
     /// least `data.len()`: the handle counts the data, and the range is given
     /// back by freeing a handle counting `reserved`. For an unshared pool.
@@ -479,8 +503,10 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
     /// `offset`/length pair known to fit inside an allocation they already
     /// hold the matching `VarLenHandle` for.
     pub fn write_at_offset(&self, queue: &wgpu::Queue, offset: u32, data: &[T]) {
-        let guard = self.inner.read().expect("VarLenGpuPool lock poisoned");
+        let mut guard = self.inner.write().expect("VarLenGpuPool lock poisoned");
         guard.buf.write_padded(queue, offset, data);
+        let reuse = Self::tier_detach_for_reuse(&mut guard.tier, u64::from(offset));
+        Self::tier_insert_record(&mut guard.tier, u64::from(offset), data.len() as u32, data, reuse);
     }
 
     /// Says that about `elements` more are about to be written (a level's
