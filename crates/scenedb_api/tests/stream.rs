@@ -1722,3 +1722,29 @@ fn a_source_that_comes_back_before_its_orders_are_done_is_served() {
     host.settle();
     assert_eq!(host.places(), (16..=24).collect::<Vec<_>>());
 }
+
+#[test]
+fn frames_after_a_removed_one_are_not_mixed_up() {
+    let mut host = Host::with(&row(0..5));
+    let old = FrameKey(2);
+    host.grid
+        .set_frame(old, Some(LEVEL), Pose::default())
+        .unwrap();
+    host.grid.add_chunks(&[chunk_in(old, 0, [500, 0, 0], 10.0)]);
+    host.settle();
+    host.grid.remove_frame(old);
+    host.settle();
+
+    let (planet, ship) = (FrameKey(3), FrameKey(4));
+    let far = Pose {
+        position: [1_000.0, 0.0, 0.0],
+        ..Pose::default()
+    };
+    host.grid.set_frame(planet, Some(LEVEL), far).unwrap();
+    host.grid.set_frame(ship, Some(planet), far).unwrap();
+    let chunks = [planet, ship].map(|frame| chunk_in(frame, 0, [0; 3], 10.0));
+    host.grid.add_chunks(&chunks);
+    host.look_from([2_005.0, 5.0, 5.0]);
+    host.settle();
+    assert_eq!(host.active(), BTreeSet::from([chunks[1].id]));
+}

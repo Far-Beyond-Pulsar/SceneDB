@@ -181,8 +181,11 @@ impl Frames {
 
     /// The last chunk of a removed frame is gone.
     pub fn forget(&mut self, frame: u32) {
-        self.index.remove(&self.list[frame as usize].key);
-        self.list[frame as usize].layers.clear();
+        let of = &mut self.list[frame as usize];
+        self.index.remove(&of.key);
+        of.layers.clear();
+        // It may be named twice as gone. Forgotten twice, two frames would get its place.
+        of.dying = false;
         self.free.push(frame);
     }
 
