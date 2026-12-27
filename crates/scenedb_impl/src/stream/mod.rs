@@ -243,6 +243,7 @@ struct Scratch {
     views: Vec<search::View>,
     seen: Vec<(u32, space::V3, space::V3)>,
     needs: Vec<(u32, Need)>,
+    first: Vec<First>,
     distance: Vec<f64>,
     order: Vec<(f64, u32)>,
     furthest: Vec<(f64, u32)>,

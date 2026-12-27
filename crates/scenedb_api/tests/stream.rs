@@ -2,7 +2,7 @@
 //! enough to work out by hand or by going through every chunk.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1356,6 +1356,56 @@ fn what_was_read_for_a_body_that_left_comes_in_for_a_source() {
     host.settle();
     assert_eq!(host.places(), [0]);
     assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
+}
+
+#[test]
+fn the_ground_of_a_body_that_left_is_not_needed_at_once() {
+    let ground = solid(chunk([0; 3]));
+    for is_read_before in [true, false] {
+        let mut host = Host::with(&[ground]);
+        host.grid.set_bodies(&[lying()]);
+        host.look_from([5.0; 3]);
+        host.now += Duration::from_secs(1);
+        let read = host.grid.next(host.now).unwrap();
+        assert_eq!(read, Order::Prepare(ground.id));
+        // The source has nothing else to ask for.
+        assert_eq!(host.grid.next(host.now), None);
+        let outcome = host.carry_out(read);
+        if is_read_before {
+            host.grid.report(read, outcome, Duration::ZERO);
+        }
+        assert!(host.grid.needs_ground());
+        host.grid.set_bodies(&[]);
+        assert!(!host.grid.needs_ground(), "only the source wants it");
+        if !is_read_before {
+            host.grid.report(read, outcome, Duration::ZERO);
+        }
+        host.settle();
+        assert_eq!(host.places(), [0], "read before: {is_read_before}");
+    }
+}
+
+#[test]
+fn a_body_that_moves_about_asks_for_its_ground_once() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut host = Host::with(&[solid(chunk([0; 3]))]);
+    let of_check = asked.clone();
+    host.grid.set_ready_check(
+        SCENERY,
+        Box::new(move |_| {
+            of_check.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
+    for n in 0..20 {
+        // Far enough each time that its ground is looked for again.
+        let mut body = lying();
+        body.position[0] = if n % 2 == 0 { 1.0 } else { 9.0 };
+        host.grid.set_bodies(&[body]);
+        asked.store(0, Ordering::Relaxed);
+        host.step(usize::MAX);
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "step {n}");
+    }
 }
 
 #[test]
