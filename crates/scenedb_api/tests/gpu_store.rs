@@ -6,7 +6,7 @@ extern crate scenedb_api as pulsar_scenedb;
 use pulsar_scenedb::gpu::EngineGpuContext;
 use pulsar_scenedb::gpu::SceneBuffer;
 use pulsar_scenedb::gpu::DirtyMask;
-use pulsar_scenedb::gpu::{CellCoord, CellSlot, FrameDriver, RegionClassConfig, SceneGpuConfig, SceneGpuStore, SimulateA};
+use pulsar_scenedb::gpu::{CellSlot, FrameDriver, RegionClassConfig, SceneGpuConfig, SceneGpuStore, SimulateA};
 use pulsar_scenedb::{CellStorage, CellType, InstanceInfo, TypeToken};
 use std::sync::Arc;
 
