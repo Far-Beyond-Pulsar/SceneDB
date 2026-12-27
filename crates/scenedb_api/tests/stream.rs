@@ -619,7 +619,9 @@ fn a_turning_planet_far_out_in_a_galaxy_is_exact_to_two_millimetres() {
 fn who_stands_on_a_moving_planet_is_settled() {
     let mut host = galaxy();
     let ground = ground();
-    host.grid.add_chunks(&[ground]);
+    // The planet flies past nothing of what is around the star.
+    host.grid
+        .add_chunks(&[ground, chunk_in(STAR, 0, [0; 3], 10.0)]);
     // Others that are far away, and some content between them.
     for n in 0..500_u64 {
         let far = Pose {
