@@ -119,7 +119,8 @@ struct ChannelState {
     scale: f64,
     /// Nothing more fits until something moves.
     full: bool,
-    /// The next loose chunk does not fit. None is prepared before something left or moved.
+    /// The next loose chunk does not fit. None is prepared before something left, moved, stays after all or was
+    /// read.
     waits: bool,
     /// While it `waits`: a source is inside that chunk, and what leaves does not make room enough.
     stuck: bool,

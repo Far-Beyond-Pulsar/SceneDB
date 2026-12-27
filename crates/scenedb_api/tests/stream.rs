@@ -1160,6 +1160,52 @@ fn an_area_whose_chunk_never_fits_is_not_loading() {
     assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
 }
 
+#[test]
+fn what_nobody_waits_for_any_more_does_not_cut_the_range() {
+    for is_solid in [true, false] {
+        let mut old = chunk([0; 3]);
+        old.solid = is_solid.then_some(old.bounds);
+        let mut host = Host::with(&[old, chunk([500, 0, 0]), chunk([1_000, 0, 0])]);
+        host.bytes = 10;
+        host.grid.set_channel(SCENERY, limited(10));
+        // One was read before, so the grid knows what a chunk takes.
+        host.look_from([5_005.0, 5.0, 5.0]);
+        host.settle();
+        host.look_from([1e5; 3]);
+        host.settle();
+        assert_eq!(host.places(), []);
+
+        host.look_from([5.0; 3]);
+        host.now += Duration::from_millis(100);
+        let read = host.grid.next(host.now).unwrap();
+        assert_eq!(read, Order::Prepare(old.id));
+        // The source goes elsewhere while it is read, near the next one and not inside it.
+        host.look_from([9_990.0, 5.0, 5.0]);
+        assert_eq!(host.grid.next(host.now), None, "all room is kept");
+        let outcome = host.carry_out(read);
+        host.grid.report(read, outcome, Duration::ZERO);
+        host.settle();
+        assert_eq!(host.places(), [1_000], "solid: {is_solid}");
+    }
+}
+
+#[test]
+fn a_chunk_that_does_not_fit_keeps_no_other_source_waiting() {
+    // Two rows, each with a chunk its source is inside and the next one: the first source's is further.
+    let far = |x| chunk([1_000 + x, 0, 0]);
+    let mut host = Host::with(&[chunk([0; 3]), chunk([6, 0, 0]), far(0), far(5)]);
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(20));
+    host.look_from([5.0; 3]);
+    let other = at(LEVEL, [10_005.0, 5.0, 5.0]);
+    host.grid.set_source(SourceKey(1), Some(other));
+    host.settle();
+    assert_eq!(host.places(), [0, 1_000]);
+    for key in [SourceKey(0), SourceKey(1)] {
+        assert_eq!(host.grid.area(key), Area::Ready, "{key:?}");
+    }
+}
+
 // --- Tags, checks and fixed chunks ----------------------------------------------------------------------------
 
 #[test]
@@ -1833,6 +1879,14 @@ fn whatever_happens_nothing_is_lost_or_kept() {
         }
         host.settle();
         host.active();
+        // Nobody waits for something that does not come.
+        for key in 0..3 {
+            let area = host.grid.area(SourceKey(key));
+            assert!(
+                !matches!(area, Area::Loading { .. }),
+                "seed {seed}, source {key}: {area:?}"
+            );
+        }
         // Whoever comes now is still served.
         let mut new = solid(chunk([50, 0, 50]));
         new.id.tag = Tag(9);

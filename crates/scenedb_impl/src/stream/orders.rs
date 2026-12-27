@@ -33,7 +33,8 @@ pub(super) struct Open {
     given: bool,
     source: Option<SourceKey>,
     at: u64,
-    reserved: u64,
+    /// Bytes that room is kept for while it is prepared.
+    pub reserved: u64,
 }
 
 impl Open {
@@ -479,6 +480,8 @@ impl Grid {
             Kind::Prepare => {
                 let of = self.channels.at(id.channel.0);
                 of.reserved -= reserved;
+                // It takes something else than what room was kept for, or stays though it was to leave.
+                of.waits = false;
                 let took = Duration::from_nanos(self.now - at).as_secs_f64();
                 of.usual += (took - of.usual) * LATEST;
                 match bytes {
@@ -497,8 +500,6 @@ impl Grid {
                         }
                     }
                     None => {
-                        // What was kept room for is free again.
-                        of.waits = false;
                         self.fail(chunk);
                         self.unlist_loaded(chunk);
                     }
