@@ -224,7 +224,8 @@ struct Grid {
     step: u64,
     /// Something changed since [`Grid::next`] had nothing to give.
     work: bool,
-    /// A ready check said no in this step, or a range may grow in the next one.
+    /// A ready check said no in this step, a range may grow in the next one, or a chunk whose room was waited for
+    /// stays.
     again: bool,
     /// What is wanted has to be gone through again.
     rescan: bool,

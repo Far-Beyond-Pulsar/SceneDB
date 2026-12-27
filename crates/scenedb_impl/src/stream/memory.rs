@@ -98,7 +98,9 @@ impl Grid {
             if node.channel != channel {
                 continue;
             }
-            let leaves = node.has(OPEN) && self.open[&chunk].takes_out();
+            // What is solid does not leave for memory, but once nobody wants it, it leaves in time.
+            let leaves = node.has(OPEN) && self.open[&chunk].takes_out()
+                || node.holders == 0 && !node.is_loose();
             if leaves || matches!(node.stage, Stage::Leaving | Stage::Release) {
                 over -= i128::from(node.bytes);
             } else if node.is_loose() && !node.has(OPEN) {

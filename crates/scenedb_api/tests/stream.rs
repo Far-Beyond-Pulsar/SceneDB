@@ -1093,6 +1093,52 @@ fn solid_chunks_never_leave_for_memory() {
     assert_eq!(host.active().len(), all, "what is loose left");
 }
 
+#[test]
+fn what_is_solid_makes_room_once_it_was_left() {
+    let mut chunks: Vec<Chunk> = row(0..20).into_iter().map(solid).collect();
+    chunks.extend(row(1_000..1_020));
+    let mut host = Host::with(&chunks);
+    host.bytes = 10;
+    let config = ChannelConfig {
+        range: 35.0,
+        ..limited(90)
+    };
+    host.grid.set_channel(SCENERY, config);
+    host.look_from([55.0, 5.0, 5.0]);
+    host.settle();
+    assert_eq!(host.places(), (1..=9).collect::<Vec<_>>());
+    // It fits only when all of that is gone, which takes a while.
+    host.look_from([10_055.0, 5.0, 5.0]);
+    host.settle();
+    assert_eq!(host.places(), (1_001..=1_009).collect::<Vec<_>>());
+    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
+    assert!(host.most <= 90, "{}", host.most);
+}
+
+#[test]
+fn a_chunk_does_not_wait_for_the_room_of_one_that_stays() {
+    let ground = solid(chunk([0; 3]));
+    let mut host = Host::with(&[ground, chunk([1_000, 0, 0]), chunk([1_001, 0, 0])]);
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(20));
+    host.look_from([5.0; 3]);
+    host.settle();
+    assert_eq!(host.places(), [0]);
+    host.look_from([10_005.0, 5.0, 5.0]);
+    host.step(usize::MAX);
+    assert_eq!(host.places(), [0, 1_000]);
+    assert_eq!(
+        host.grid.area(SourceKey(0)),
+        Area::Loading { left: 1 },
+        "it waits until the ground has left"
+    );
+    // The ground is needed after all, and nothing else moves.
+    host.grid.set_bodies(&[lying()]);
+    host.settle();
+    assert_eq!(host.places(), [0, 1_000]);
+    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
+}
+
 // --- Tags, checks and fixed chunks ----------------------------------------------------------------------------
 
 #[test]

@@ -148,7 +148,7 @@ pub struct ChannelConfig {
     /// How long a chunk is active at least once nothing wants it.
     pub min_stay: Duration,
     /// Most bytes in memory; `u64::MAX` for no limit. Chunks with something solid and fixed ones count, but
-    /// never leave for it.
+    /// never leave for it. While some that nobody wants have yet to leave, their bytes may be on top of it.
     pub memory: u64,
 }
 

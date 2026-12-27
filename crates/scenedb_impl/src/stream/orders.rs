@@ -382,7 +382,7 @@ impl Grid {
                 continue;
             }
             if !self.goes_inactive(node) {
-                self.nodes[chunk as usize].stage = Stage::None;
+                self.stay(chunk);
                 continue;
             }
             let at = self.may_leave(node);
@@ -404,7 +404,7 @@ impl Grid {
                 continue;
             }
             if !self.goes_inactive(node) {
-                self.nodes[chunk as usize].stage = Stage::None;
+                self.stay(chunk);
                 self.say(chunk, ChunkEventKind::Active);
                 continue;
             }
@@ -420,9 +420,17 @@ impl Grid {
             if self.goes_out(node) {
                 return Some(self.give(chunk, Kind::Release, None));
             }
-            self.nodes[chunk as usize].stage = Stage::None;
+            self.stay(chunk);
         }
         None
+    }
+
+    /// A chunk that was to leave is wanted again. Whoever waits for its room has to look for other room.
+    fn stay(&mut self, chunk: u32) {
+        let node = &mut self.nodes[chunk as usize];
+        node.stage = Stage::None;
+        let of = self.channels.at(node.channel);
+        self.again |= std::mem::take(&mut of.waits);
     }
 
     pub(super) fn take_report(&mut self, order: Order, outcome: Outcome, spent: Duration) {
@@ -509,8 +517,10 @@ impl Grid {
                 let before = self.nodes[chunk as usize].bytes;
                 self.set_bytes(chunk, before, bytes.unwrap_or(before));
                 self.become_ready(chunk);
-                // Wanted again since it began to leave.
-                self.rescan |= self.is_wanting(chunk);
+                if self.is_wanting(chunk) {
+                    self.rescan = true;
+                    self.stay(chunk);
+                }
             }
             Kind::Release => {
                 let of = self.channels.at(id.channel.0);
