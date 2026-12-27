@@ -350,6 +350,7 @@ pub trait StreamGridOps: Send + Sync {
     fn set_bodies(&mut self, bodies: &[Body]);
     fn set_tag(&mut self, tag: Tag, limit: ChunkState, keep: Keep);
     fn has_work(&self) -> bool;
+    fn needs_ground(&self) -> bool;
     fn next(&mut self, now: Duration) -> Option<Order>;
     fn report(&mut self, order: Order, outcome: Outcome, spent: Duration);
     fn state(&self, chunk: ChunkId) -> Option<ChunkState>;
@@ -458,6 +459,13 @@ impl StreamGrid {
     /// it is also true while a chunk waits for its time to leave or for a ready check.
     pub fn has_work(&self) -> bool {
         self.0.has_work()
+    }
+
+    /// Whether a body needs a chunk at once that is not active yet. [`next`](Self::next) gives those first, so a host
+    /// that must not let a body fall goes on, over its budget, until this is false or there is no order and nothing
+    /// being prepared. Cheap: it looks at no body.
+    pub fn needs_ground(&self) -> bool {
+        self.0.needs_ground()
     }
 
     /// The next thing to do at `now`, or nothing for now. An order is given once, and again after

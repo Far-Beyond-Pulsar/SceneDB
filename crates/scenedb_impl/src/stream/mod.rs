@@ -807,6 +807,11 @@ impl StreamGridOps for Grid {
             || self.somebody_moved()
     }
 
+    fn needs_ground(&self) -> bool {
+        let mut first = self.first.iter();
+        first.any(|first| first.need == Need::Now && self.is_wanting(first.chunk))
+    }
+
     fn next(&mut self, now: Duration) -> Option<Order> {
         self.next_order(now)
     }
