@@ -295,6 +295,7 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
             tier_engine: Arc::new(super::tier::TierEngine::new()),
             tier_pools: RwLock::new(HashMap::new()),
             tier_interned: RwLock::new(HashMap::new()),
+            retiring_pools: RwLock::new(Vec::new()),
             slot_mirror: SceneBuffer::new(ctx.device(), "scenedb-slot-mirror", row_offset),
             generations: GenerationBuffer::imp_new(ctx.device(), slot_offset),
             // Per-cell metadata stride is 8 bytes (design §4.1: f32 alpha +
@@ -2154,6 +2155,12 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
      fn flush_batch(&self, queue: &wgpu::Queue, mut batch: super::scatter_write::ScatterBatch) -> SyncStats {
         profiling::profile_scope_loc!("SceneGpuStore::flush_gpu_mirror");
         let mut total = SyncStats { ranges: 0, bytes: 0 };
+        // Ranges freed before the handle tables go up may be written again once
+        // they are queued, and not before (`var_len_pool`).
+        let retiring = self.retiring_pools.read().expect("SceneGpuStore retiring_pools lock poisoned");
+        for pool in retiring.iter() {
+            pool.mark_retired();
+        }
         for (&id, buf) in self.dirty_tracked_gpu_buffers.read().expect("SceneGpuStore dirty_tracked_gpu_buffers lock poisoned").iter() {
             let stats = buf.flush(queue, &mut batch);
             if stats.ranges > 0 {
@@ -2163,6 +2170,10 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
             total.bytes += stats.bytes;
         }
         self.scatter.imp_submit(&self.device, queue, &batch);
+        for pool in retiring.iter() {
+            pool.release_marked();
+        }
+        drop(retiring);
         let _tier = self.imp_flush_tier_transitions(queue);
         total
     }

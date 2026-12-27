@@ -55,11 +55,12 @@
 //!   onto new bytes; the old id stops resolving. A content that does not fit
 //!   gets a new range with room to grow. The writer says nothing about what
 //!   changed: a hash per block is kept, not the bytes.
-//! - **Deterministic drop**: refcount 1→0 frees the range back to the
-//!   underlying pool's freelist IMMEDIATELY, synchronously, inside whichever
-//!   `upsert_row`/`release_row` call caused it — no deferred GC pass, no
-//!   epoch to wait out. The freed range becomes available to the very next
-//!   allocation.
+//! - **Deterministic drop**: refcount 1→0 frees the range to the underlying
+//!   pool inside whichever `upsert_row`/`release_row` call caused it, and the
+//!   id stops resolving at once. When the range can be written again is the
+//!   pool's rule (`var_len_pool`, "When a freed range can be written again"):
+//!   at once, or after the store's next flush when the uploaded handle tables
+//!   may still name it.
 //! - **Generation guard, presence-based**: [`InternedVarLenPool::resolve`]
 //!   returns `None` once an id's refcount reaches zero. `HandleId`s are
 //!   never reassigned to different content in this design (see the
