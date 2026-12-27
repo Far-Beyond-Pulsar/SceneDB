@@ -127,12 +127,6 @@ pub(crate) static API: pulsar_scenedb::boundary::Api = pulsar_scenedb::boundary:
         #[cfg(feature = "gpu")]
     gpu_generation_generationbuffer: crate::gpu::generation::API_GPU_GENERATION_GENERATIONBUFFER,
         #[cfg(feature = "gpu")]
-    gpu_grid_domain: crate::gpu::grid::API_GPU_GRID_DOMAIN,
-        #[cfg(feature = "gpu")]
-    gpu_grid_streaminggrid: crate::gpu::grid::API_GPU_GRID_STREAMINGGRID,
-        #[cfg(feature = "gpu")]
-    gpu_grid_free: crate::gpu::grid::API_GPU_GRID_FREE,
-        #[cfg(feature = "gpu")]
     gpu_harvest_harveststaging: crate::gpu::harvest::API_GPU_HARVEST_HARVESTSTAGING,
         #[cfg(feature = "gpu")]
     gpu_harvest_harvestlease: crate::gpu::harvest::API_GPU_HARVEST_HARVESTLEASE,

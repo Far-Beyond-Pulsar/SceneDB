@@ -65,18 +65,6 @@ pub use dynamic_buffer::DynamicGpuBuffer;
 pub use growable_scene_buffer::GrowableGpuBufferDispatch;
 pub use growable_scene_buffer::GrowableSceneBuffer;
 pub use generation::GenerationBuffer;
-pub use grid::execute_transitions;
-pub use grid::execute_transitions_with_ram;
-pub use grid::BudgetError;
-pub use grid::CellCoord;
-pub use grid::Domain;
-pub use grid::GridConfig;
-pub use grid::RamHooks;
-pub use grid::StreamingBudget;
-pub use grid::StreamingGrid;
-pub use grid::Transition;
-pub use grid::TransitionStats;
-pub use grid::WarmTierConfig;
 pub use harvest::revalidate_run;
 pub use harvest::HarvestLease;
 pub use harvest::HarvestPipeline;
@@ -179,8 +167,6 @@ pub use crate::spatial::InstanceInfo;
 #[doc(hidden)] pub mod growable_scene_buffer;
 
 #[doc(hidden)] pub mod generation;
-
-#[doc(hidden)] pub mod grid;
 
 #[doc(hidden)] pub mod harvest;
 

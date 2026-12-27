@@ -100,13 +100,8 @@ pub const SLOT_MIRROR_BUFFER_KEY: BufferKey = BufferKey::of("builtin_slot_mirror
 
 pub const CELL_METADATA_BUFFER_KEY: BufferKey = BufferKey::of("builtin_cell_metadata");
 
-/// The 8-byte per-cell metadata record `StreamingGrid::write_cell_metadata`
-/// packs directly by hand (`f32` alpha + `u32` domain code) — defined here
-/// purely so [`CELL_METADATA_BUFFER_KEY`] can be registered as a proper `T:
-/// Pod` row buffer instead of an opaque byte-range resource. Not a new wire
-/// format: `write_cell_metadata` still writes the same two `to_le_bytes()`
-/// calls it always did: this type documents that layout for the registry,
-/// it does not change it.
+/// The 8-byte record per cell in the buffer of [`CELL_METADATA_BUFFER_KEY`].
+/// Nothing in this crate writes it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, pulsar_reflection::Reflectable)]
 pub struct CellMetadataRow {

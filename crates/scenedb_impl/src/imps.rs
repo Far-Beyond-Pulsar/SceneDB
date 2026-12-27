@@ -114,10 +114,6 @@ pub(crate) use crate::gpu::freelist::RangeListGpuFreelistImpl;
 #[cfg(feature = "gpu")]
 pub(crate) use crate::gpu::generation::GenerationBufferGpuGenerationImpl;
 #[cfg(feature = "gpu")]
-pub(crate) use crate::gpu::grid::DomainGpuGridImpl;
-#[cfg(feature = "gpu")]
-pub(crate) use crate::gpu::grid::StreamingGridGpuGridImpl;
-#[cfg(feature = "gpu")]
 pub(crate) use crate::gpu::harvest::HarvestStagingGpuHarvestImpl;
 #[cfg(feature = "gpu")]
 pub(crate) use crate::gpu::harvest::HarvestLeaseGpuHarvestImpl;

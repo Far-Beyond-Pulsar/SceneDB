@@ -1,5 +1,5 @@
 //! Stress storms (perf-val Task 6, `docs/superpowers/plans/2026-07-17-scenedb20-perf-validation.md`
-//! "### Task 6"): four load-bearing protective claims from
+//! "### Task 6"): three load-bearing protective claims from
 //! `.superpowers/sdd/stress-recon-perf-contract.md`, exercised under sustained
 //! load rather than the single-frame precedent each already has elsewhere in
 //! this crate. Real surfaceless wgpu device where a store is involved (same
@@ -8,10 +8,6 @@
 //! --features gpu --test stress_gpu -- --test-threads=1` (GPU tests in this
 //! crate are never run concurrently against one adapter).
 //!
-//! 1. **Hysteresis thrash-guard** (contract #27, `src/gpu/grid.rs`'s Test 11
-//!    band machine): 600 simulated frames of camera jitter confined inside
-//!    the hysteresis band -> zero domain transitions/region-allocs, then a
-//!    wider-than-band oscillation -> real transitions (non-vacuous guard).
 //! 2. **Eviction/recycle storm** (`src/gpu/scene_store.rs`'s `RegionPool`):
 //!    64 logical cells over a 16-cell residency budget, round-robin
 //!    promote/demote x500 -> region-pool footprint plateaus, VRAM survives
@@ -28,25 +24,6 @@
 //!
 //! ## Documented interpretation calls (spec text under-determined; recorded
 //! honestly rather than silently resolved)
-//!
-//! **Storm 1, "crossing the unpadded threshold" guard:** for the specific
-//! Outer<->Margin geometry this storm reuses from `grid.rs`'s own Test 11
-//! fixture (cell (5,0), base x in [500,600], cell_width 100 / margin_radius
-//! 150 / pad_fraction 0.10 / hysteresis 20), the "unpadded" margin-promote
-//! edge is 340 (grid.rs's own comment names this number), which sits ABOVE
-//! the padded promote edge (330), which itself sits above the hysteresis band
-//! under test ([310,330)). A jitter "strictly inside the hysteresis band" can
-//! therefore never numerically reach 340 — the two requirements are
-//! geometrically incompatible for this fixture. Rather than silently picking
-//! a reading, this storm proves the more directly relevant edge instead: the
-//! hysteresis-delayed DEMOTE FLOOR (310) that the jitter's own floor (312)
-//! sits only 2 units above is a REAL, live, crossable decision boundary for
-//! this exact config (a probe at 309 does demote). That closes the actual gap
-//! the guard exists for — a jitter parked far from any real edge would
-//! trivially show zero transitions without proving anything about hysteresis.
-//! The unpadded-vs-padded threshold relationship (340 > 330) is asserted too,
-//! as the literal textual nod to "unpadded threshold", though it plays a
-//! supporting role, not the load-bearing one, in this storm's guard.
 //!
 //! **Storm 3, "request -> lease-actually-dropped" latency:** revocation in
 //! this crate is advisory-flag semantics (M2b-b Test 10, `gpu_harvest.rs`):
@@ -80,9 +57,7 @@
 extern crate scenedb_api as pulsar_scenedb;
 
 use pulsar_scenedb::gpu::{
-    execute_transitions, revalidate_run, CellCoord, CellId, CellSlot, Domain, EngineGpuContext,
-    FrameDriver, GridConfig, HarvestPipeline, HarvestStaging, MeshClass, RegionClassConfig,
-    SceneGpuConfig, SceneGpuStore, StreamingBudget, StreamingGrid, View,
+    revalidate_run, CellId, CellSlot, EngineGpuContext, FrameDriver, HarvestPipeline, HarvestStaging, MeshClass, RegionClassConfig, SceneGpuConfig, SceneGpuStore, View,
 };
 use pulsar_scenedb::{Aabb, Handle, LeaseMask, LivenessSnapshot, Scratchpad, SpatialCell, NULL_ROW};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -133,13 +108,6 @@ fn as_f32s(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
-/// Observer AABB centered at `x`, half-width 10 — mirrors `grid.rs`'s own
-/// Test 11 fixture helper exactly (same numbers, for continuity with the
-/// documented 310/330 derivation).
-fn observer_at(x: f32) -> Aabb {
-    Aabb { min: [x - 10.0, -10.0, -10.0], max: [x + 10.0, 10.0, 10.0] }
-}
-
 /// `(min, mean, p50, p95, p99, max)` in nanoseconds, from an UNSORTED sample.
 fn latency_histogram(samples: &mut [u128]) -> (u128, f64, u128, u128, u128, u128) {
     samples.sort_unstable();
@@ -151,159 +119,6 @@ fn latency_histogram(samples: &mut [u128]) -> (u128, f64, u128, u128, u128, u128
     let sum: u128 = samples.iter().sum();
     let mean = sum as f64 / n as f64;
     (samples[0], mean, pct(0.50), pct(0.95), pct(0.99), samples[n - 1])
-}
-
-// ============================================================================
-// Storm 1 — Hysteresis thrash-guard (contract #27)
-// ============================================================================
-
-#[test]
-fn storm1_hysteresis_thrash_guard_under_60hz_equivalent_jitter() {
-    // Reuse grid.rs's own Test 11 fixture numbers verbatim: cell (5,0), base
-    // x in [500,600]; cell_width 100, margin_radius 150, pad_fraction 0.10
-    // (Δpad = 10), hysteresis 20 -> padded promote edge 330, demote-hold
-    // floor 310 (band [310,330)), unpadded/naive promote edge 340 (module
-    // doc: "the UNPADDED threshold 340").
-    const PADDED_PROMOTE: f32 = 330.0;
-    const DEMOTE_FLOOR: f32 = 310.0;
-    const UNPADDED_PROMOTE: f32 = 340.0;
-    const BAND_WIDTH: f32 = PADDED_PROMOTE - DEMOTE_FLOOR; // 20.0
-
-    let cfg = GridConfig { cell_width: 100.0, margin_radius: 150.0, pad_fraction: 0.10, hysteresis: 20.0, warm: None };
-    let budget = StreamingBudget {
-        vram_hlod_budget: u64::MAX,
-        vram_geometry_budget: u64::MAX,
-        max_materialized_cells: 16,
-        proxy_mesh_bytes: 1,
-        mean_cell_geometry_bytes: 1,
-        ram_budget: u64::MAX,
-        max_ram_cached_cells: 16,
-    };
-    let classes = [RegionClassConfig { capacity: 64, max_resident_cells: 4 }];
-    let far = CellCoord { x: 5, z: 0 };
-
-    // ---- GUARD: prove this is not a vacuous jitter -------------------------
-    // (a) the unpadded/naive threshold genuinely sits above the padded one —
-    // Δpad is doing real work here, not a no-op:
-    assert!(
-        UNPADDED_PROMOTE > PADDED_PROMOTE,
-        "GUARD: Δpad must genuinely advance the boundary (unpadded {UNPADDED_PROMOTE} > padded {PADDED_PROMOTE}), \
-         or the whole hysteresis-padding claim is moot for this config"
-    );
-    // (b) the demote floor (310) — the edge this storm's jitter actually
-    // hugs (jitter floor 312 sits only 2 units above it) — is a REAL, live,
-    // crossable boundary for this exact config, not some unreachable number.
-    // Disposable grid so the main run below starts from clean state.
-    {
-        let mut probe = StreamingGrid::new(cfg, budget, &classes).unwrap();
-        probe.materialize(far);
-        probe.classify(&[observer_at(480.0)]); // decisive settle: Outer -> Margin
-        let ts = probe.take_transitions();
-        assert_eq!(ts.len(), 1);
-        probe.commit_transition(ts[0]);
-        assert_eq!(probe.domain(far), Some(Domain::Margin));
-        probe.classify(&[observer_at(DEMOTE_FLOOR - 1.0)]); // 309: 1 unit below the floor
-        let ts2 = probe.take_transitions();
-        assert_eq!(
-            ts2.len(),
-            1,
-            "GUARD: a probe 1 unit below the demote floor (309) must demote — \
-             otherwise this jitter's floor (312) proves nothing about hysteresis"
-        );
-        assert_eq!(ts2[0].to, Domain::Outer);
-    }
-
-    // ---- Real run: grid + store + execute_transitions ----------------------
-    let ctx = test_context();
-    let mut store = SceneGpuStore::new(
-        &ctx,
-        SceneGpuConfig {
-            classes: vec![RegionClassConfig { capacity: 64, max_resident_cells: 4 }],
-            tombstone_headroom: 8,
-            max_cells_metadata: 16,
-        },
-    );
-    let mut grid = StreamingGrid::new(cfg, budget, &classes).unwrap();
-    grid.materialize(far);
-    let mut cells: HashMap<CellCoord, SpatialCell> = HashMap::new();
-    cells.insert(far, SpatialCell::with_transform(64).unwrap());
-    let mut frames = FrameDriver::new();
-
-    // Settle: decisive move into Margin (matches grid.rs's own precedent).
-    grid.classify(&[observer_at(480.0)]);
-    let sim = frames.begin();
-    let b = sim.end().end().end();
-    let (retired, _) = b.retire(&mut store, &mut []);
-    let serial = store.tracker().next_serial();
-    let settle_stats = execute_transitions(&mut grid, &mut store, &mut cells, &|_| 0, serial, &retired);
-    assert_eq!(settle_stats.promoted, 1, "settle: exactly one Outer->Margin promotion");
-    assert_eq!(settle_stats.demoted, 0);
-    retired.compact(&mut store, &mut []).sync(&mut store, &mut []);
-    assert_eq!(grid.domain(far), Some(Domain::Margin), "cell resident before the jitter phase begins");
-
-    // ---- Phase 1: 600 frames of in-band jitter, amplitude strictly INSIDE
-    // the hysteresis band [310,330) — same waveform as grid.rs's Test 11
-    // (center in {312,314,...,328}, cycling every 9 steps). Zero transitions
-    // expected AFTER settle. Counted via `StreamingGrid::take_transitions`
-    // (the grid's own transition-drain API), every single frame — not a
-    // once-at-the-end check.
-    //
-    // Since `execute_transitions` acts ONLY on drained transitions (module
-    // contract, grid.rs), an empty drain on every one of these 600 frames is
-    // definitionally equivalent to zero promotions/evictions/region-allocs —
-    // wiring the full store/execute_transitions machinery through every
-    // frame here would be redundant with that guarantee (phase 2 below does
-    // exercise it, to show the contrast).
-    let mut phase1_transitions = 0u32;
-    for i in 0..600u32 {
-        let center = 320.0 + ((i % 9) as f32 - 4.0) * 2.0; // in [312, 328]
-        assert!(
-            (312.0..=328.0).contains(&center) && center < PADDED_PROMOTE && center > DEMOTE_FLOOR,
-            "frame {i}: jitter center {center} escaped the intended in-band range"
-        );
-        grid.classify(&[observer_at(center)]);
-        let ts = grid.take_transitions();
-        phase1_transitions += ts.len() as u32;
-        assert!(ts.is_empty(), "frame {i} (center {center}): unexpected transition inside the hysteresis band");
-    }
-    assert_eq!(phase1_transitions, 0);
-    assert_eq!(grid.domain(far), Some(Domain::Margin), "held Margin through all 600 in-band frames");
-
-    // ---- Phase 2: amplitude > band width (50 > 20) DOES produce
-    // transitions — proves phase 1's zero-transition assert isn't vacuous.
-    let phase2_values = [295.0f32, 345.0f32]; // range 50, straddling both 310 and 330
-    let phase2_amplitude = phase2_values[1] - phase2_values[0];
-    assert!(phase2_amplitude > BAND_WIDTH, "phase 2 amplitude ({phase2_amplitude}) must exceed the band width ({BAND_WIDTH})");
-    let mut total_promoted = 0u32;
-    let mut total_demoted = 0u32;
-    for i in 0..40usize {
-        let center = phase2_values[i % 2];
-        grid.classify(&[observer_at(center)]);
-        let sim = frames.begin();
-        let b = sim.end().end().end();
-        let (retired, _) = b.retire(&mut store, &mut []);
-        let serial = store.tracker().next_serial();
-        let stats = execute_transitions(&mut grid, &mut store, &mut cells, &|_| 0, serial, &retired);
-        store.tracker().force_complete(serial); // test hook: recycle promptly, matching the M2b-b eviction-timing precedent
-        total_promoted += stats.promoted;
-        total_demoted += stats.demoted;
-        retired.compact(&mut store, &mut []).sync(&mut store, &mut []);
-    }
-    assert!(
-        total_promoted + total_demoted > 0,
-        "GUARD: amplitude > band width must produce real transitions — the phase-1 zero-transition \
-         assert would otherwise be checking a config that never transitions regardless of amplitude"
-    );
-
-    println!(
-        "[storm1 hysteresis] phase1: 600 in-band frames (center in [312,328], band [310,330)) -> {phase1_transitions} transitions (expect 0)"
-    );
-    println!(
-        "[storm1 hysteresis] phase2: 40 frames, amplitude {phase2_amplitude} > band width {BAND_WIDTH} -> promoted={total_promoted} demoted={total_demoted} (expect >0)"
-    );
-    println!(
-        "[storm1 hysteresis] guard: unpadded threshold {UNPADDED_PROMOTE} > padded threshold {PADDED_PROMOTE}; demote floor {DEMOTE_FLOOR} proven live via a -1 unit probe"
-    );
 }
 
 // ============================================================================

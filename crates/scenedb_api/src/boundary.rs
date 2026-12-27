@@ -130,12 +130,6 @@ pulsar_boundary::load! {
         #[cfg(feature = "gpu")]
         pub gpu_generation_generationbuffer: crate::gpu::generation::GenerationBufferGpuGenerationFns,
         #[cfg(feature = "gpu")]
-        pub gpu_grid_domain: crate::gpu::grid::DomainGpuGridFns,
-        #[cfg(feature = "gpu")]
-        pub gpu_grid_streaminggrid: crate::gpu::grid::StreamingGridGpuGridFns,
-        #[cfg(feature = "gpu")]
-        pub gpu_grid_free: crate::gpu::grid::GpuGridFreeFns,
-        #[cfg(feature = "gpu")]
         pub gpu_harvest_harveststaging: crate::gpu::harvest::HarvestStagingGpuHarvestFns,
         #[cfg(feature = "gpu")]
         pub gpu_harvest_harvestlease: crate::gpu::harvest::HarvestLeaseGpuHarvestFns,
