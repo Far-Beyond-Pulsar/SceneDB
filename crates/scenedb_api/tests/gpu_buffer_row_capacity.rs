@@ -91,3 +91,69 @@ fn content_generation_tracks_uploaded_writes_only() {
     world.flush_gpu_mirror(ctx.queue());
     assert!(generation() > after_insert, "an in-place edit must bump the generation");
 }
+
+/// A drawn instance: what moves with it, what does not, and its sections.
+#[derive(SceneStore, Clone)]
+struct Drawn {
+    #[gpu(buffer = "drawn_bounds")]
+    bounds: [f32; 4],
+    #[gpu(buffer = "drawn_flags")]
+    flags: u32,
+    #[gpu(buffer = "drawn_sections")]
+    sections: Vec<u32>,
+}
+
+/// A write that leaves a column's bytes as they are is no change of that
+/// column, however the component was written.
+#[test]
+fn a_column_written_with_the_same_bytes_does_not_change() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&Default::default())).expect("device");
+    let ctx = EngineGpuContext::new(Arc::new(device), Arc::new(queue));
+    let store = Arc::new(SceneGpuStore::new(
+        &ctx,
+        SceneGpuConfig { classes: vec![], tombstone_headroom: 0, max_cells_metadata: 0 },
+    ));
+    let mut world = World::new();
+    world.attach_gpu_mirror(GpuMirrorHandle::new(store.clone(), ctx.queue().clone()));
+    let keys = ["drawn_bounds", "drawn_flags", "drawn_sections", "drawn_sections::handles"].map(BufferKey::of);
+    let generations = |world: &mut World| {
+        world.flush_gpu_mirror(ctx.queue());
+        keys.map(|key| store.resolve_buffer_handle(key).expect("registered").content_generation)
+    };
+
+    // More than one window of the pool's comparison.
+    let sections: Vec<u32> = (0..1000).collect();
+    let e = world.spawn();
+    world.insert(e, Drawn { bounds: [1.0; 4], flags: 7, sections: sections.clone() });
+    let first = generations(&mut world);
+
+    world.get_mut::<Drawn>(e).unwrap().bounds[0] = 2.0;
+    let moved = generations(&mut world);
+    assert_ne!(moved[0], first[0], "the bounds moved");
+    assert_eq!(moved[1..], first[1..], "nothing else did");
+
+    world.insert(e, Drawn { bounds: [2.0, 1.0, 1.0, 1.0], flags: 7, sections });
+    assert_eq!(generations(&mut world), moved, "the same value again");
+
+    world.get_mut::<Drawn>(e).unwrap().sections[999] = 5;
+    let resectioned = generations(&mut world);
+    assert_eq!(resectioned[..2], moved[..2]);
+    assert_ne!(resectioned[2], moved[2], "one element of the last window changed");
+
+    world.get_mut::<Drawn>(e).unwrap().sections.pop();
+    let shorter = generations(&mut world);
+    assert_ne!(shorter[2..], resectioned[2..]);
+
+    // The row of a removed instance starts over.
+    world.despawn(e);
+    let e = world.spawn();
+    world.insert(e, Drawn { bounds: [2.0, 1.0, 1.0, 1.0], flags: 7, sections: vec![1] });
+    let cleared = generations(&mut world);
+    assert!((0..4).all(|i| cleared[i] != shorter[i]), "{shorter:?} {cleared:?}");
+}

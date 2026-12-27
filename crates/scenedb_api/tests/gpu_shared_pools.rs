@@ -134,6 +134,58 @@ fn read(gpu: &Gpu, store: &SceneGpuStore, key: BufferKey, range: VarLenHandle) -
         .collect()
 }
 
+#[derive(Clone, Debug, SceneStore)]
+struct OwnMesh {
+    asset: AssetKey,
+    #[gpu(buffer = "own2853_vertices", mirror = Once, content_id = "asset")]
+    vertices: Vec<u32>,
+}
+
+fn own_mesh(id: u128, vertices: &[u32]) -> OwnMesh {
+    OwnMesh {
+        asset: AssetKey(HandleId(id)),
+        vertices: vertices.to_vec(),
+    }
+}
+
+/// Pulsar-Native#2853: handles reach the GPU at the flush and payloads at once,
+/// so what a row held at the last flush must not be written over before the
+/// next one, in a pool of the store's own or a device-shared one.
+#[test]
+fn a_range_the_uploaded_handles_name_is_not_written_before_the_next_flush() {
+    let gpu = test_device();
+    let (mut world, store) = scene(&gpu);
+    let own_key = BufferKey::of("own2853_vertices");
+    let own_range = |entity: Entity| {
+        OwnMesh::vertices_gpu_handle(&store, entity.index()).expect("row written")
+    };
+
+    let a = place(&mut world, 1, &[10, 11, 12]);
+    let own_a = world.spawn();
+    world.insert(own_a, own_mesh(1, &[10, 11, 12]));
+    world.flush_gpu_mirror(&gpu.1).unwrap();
+    let (old, own_old) = (range(&store, a), own_range(own_a));
+
+    // A tick beside the frame under way: A changes, then B is written.
+    world.insert(a, mesh(2, &[20, 21, 22]));
+    let b = place(&mut world, 3, &[30, 31, 32]);
+    world.insert(own_a, own_mesh(2, &[20, 21, 22]));
+    let own_b = world.spawn();
+    world.insert(own_b, own_mesh(3, &[30, 31, 32]));
+    assert_ne!(range(&store, b).offset, old.offset);
+    assert_ne!(own_range(own_b).offset, own_old.offset);
+    assert_eq!(read(&gpu, &store, vertex_key(), old), vec![10, 11, 12]);
+    assert_eq!(read(&gpu, &store, own_key, own_old), vec![10, 11, 12]);
+
+    // The flushed handles no longer name the old ranges: they are free again.
+    world.flush_gpu_mirror(&gpu.1).unwrap();
+    let c = place(&mut world, 4, &[40, 41, 42]);
+    let own_c = world.spawn();
+    world.insert(own_c, own_mesh(4, &[40, 41, 42]));
+    assert_eq!(range(&store, c).offset, old.offset);
+    assert_eq!(own_range(own_c).offset, own_old.offset);
+}
+
 #[test]
 fn two_scenes_on_one_device_hold_one_copy() {
     let gpu = test_device();

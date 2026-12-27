@@ -387,7 +387,9 @@ fn case_4_drop_at_zero_mid_flight_cancels_commit_with_no_orphaned_ranges() {
     assert!(store.tier_audit().is_empty(), "freed record left nothing behind");
     assert_eq!(store.tier_vram_used(), 0, "no orphaned VRAM ranges");
     // Freelist consequence: the freed range is fully reusable — a fresh
-    // write lands at the same first-fit offset.
+    // write lands at the same first-fit offset, once the flush took the
+    // handle that named it off the GPU.
+    world.flush_gpu_mirror(ctx.queue()).unwrap();
     let h2 = {
         let e2 = world.spawn();
         world.insert(e2, Blob { data: vec![9u32; 4] });
@@ -401,8 +403,8 @@ fn case_4_drop_at_zero_mid_flight_cancels_commit_with_no_orphaned_ranges() {
     // selector no longer matches the live tenant's identity (count half of
     // the check) and must be cancelled, never applied to the new tenant.
     let e3 = world.spawn();
+    // Not flushed: only a range no uploaded handle names is recycled at once.
     world.insert(e3, Blob { data: vec![11u32; 4] });
-    world.flush_gpu_mirror(ctx.queue()).unwrap();
     let h3 = blob_handle(&store, e3.index());
     let sel3 = pool_sel("Blob::data", h3);
     store.touch_tier(sel3, TierSpan::Whole, Tier::Vram).unwrap();

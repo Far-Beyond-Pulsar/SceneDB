@@ -23,6 +23,17 @@
 //! `world_mirror.rs`'s despawn hook, the only other caller of
 //! [`VarLenGpuPool::free_handle`] besides this module's own re-write path.
 //!
+//! # When a freed range can be written again
+//!
+//! A pool of a [`super::SceneGpuStore`] is named by handle tables that reach
+//! the GPU only at the store's flush, while its payload is written at once. So
+//! a range the uploaded tables may still name is not given back when it is
+//! freed but after the next flush, which writes tables that no longer name it
+//! (Pulsar-Native#2853: otherwise a frame under way reads another row's
+//! content). A range taken since the last flush is in no uploaded table and is
+//! given back at once, so no more waits than was live at that flush. A pool on
+//! its own, outside a store, gives everything back at once.
+//!
 //! No new `#[gpu(...)]` attribute syntax: a `Vec<T>`-typed `#[gpu]` field is
 //! detected by its Rust type alone (`pulsar_scenedb_derive`'s codegen) and
 //! routed through this pool automatically. Every OTHER `#[gpu]` field
@@ -60,6 +71,8 @@ use crate::page::Pod;
 use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -77,6 +90,63 @@ pub struct VarLenHandle {
 }
 
 unsafe impl Pod for VarLenHandle {}
+
+/// What a free gave up that an uploaded handle table may still name.
+#[derive(Clone, Copy)]
+enum Retired {
+    /// A range of this pool's free list.
+    Range(VarLenHandle),
+    /// This view's hold on a device-shared content.
+    Content { id: HandleId, fingerprint: u64, count: u32 },
+}
+
+/// The frees a pool holds back until its store's flush (the module doc's
+/// "When a freed range can be written again").
+#[derive(Default)]
+struct Deferral {
+    /// A store flushes this pool.
+    on: bool,
+    /// Offsets taken since the last flush: in no uploaded table.
+    fresh: HashSet<u32>,
+    retired: VecDeque<Retired>,
+    /// How many of `retired` the flush under way gives back.
+    marked: usize,
+}
+
+/// A store's view of one of its var-len pools around a flush.
+#[doc(hidden)]
+pub trait RetiringPool: Send + Sync {
+    /// Before the flush uploads the handle tables: what was freed up to here
+    /// is in none of the tables it writes.
+    fn mark_retired(&self);
+    /// After the upload is queued: gives back what was marked.
+    fn release_marked(&self);
+}
+
+impl<T: Pod + Send + Sync + 'static> RetiringPool for VarLenGpuPool<T> {
+    fn mark_retired(&self) {
+        let mut deferral = self.deferral();
+        deferral.marked = deferral.retired.len();
+        deferral.fresh.clear();
+    }
+
+    fn release_marked(&self) {
+        loop {
+            // One at a time, the lock released before the pool's are taken.
+            let retired = {
+                let mut deferral = self.deferral();
+                if deferral.marked == 0 {
+                    return;
+                }
+                deferral.marked -= 1;
+                deferral.retired.pop_front()
+            };
+            if let Some(retired) = retired {
+                self.give_back(retired);
+            }
+        }
+    }
+}
 
 #[doc(hidden)] pub struct Inner<T: Pod> {
     #[doc(hidden)] pub buf: DynamicGpuBuffer<T>,
@@ -151,6 +221,7 @@ pub struct VarLenGpuPool<T: Pod> {
     /// A view's own allocations (offset to element count), returned when it
     /// drops. Empty for an unshared pool, whose buffer goes with it.
     #[doc(hidden)] pub owned: Mutex<HashMap<u32, u32>>,
+    deferral: Mutex<Deferral>,
 }
 
 // On the buffer's owner, not on a pool: a device-shared pool is reported once,
@@ -195,6 +266,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
             inner: Arc::new(RwLock::new(Inner { buf, free, expected: 0, tier: PoolTierState::Off })),
             shared: None,
             owned: Mutex::new(HashMap::new()),
+            deferral: Default::default(),
         }
     }
 
@@ -205,6 +277,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
             inner: Arc::clone(&shared.inner),
             shared: Some(shared),
             owned: Mutex::new(HashMap::new()),
+            deferral: Default::default(),
         }
     }
 
@@ -236,6 +309,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         if let Some(entry) = interns.get_mut(&content) {
             entry.holders += 1;
             entry.source = source_of(data);
+            self.note_taken(entry.range.offset);
             return Ok(entry.range);
         }
         let range = self.write_range(queue, VarLenHandle::default(), data, 0)?;
@@ -362,6 +436,30 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         Ok(handle)
     }
 
+    /// Whether `handle`'s allocation holds exactly `data`, as far as the pool
+    /// knows: it compares with the bytes staged for the tiers, so a pool that
+    /// stages none, or spilled them to disk, answers no.
+    #[doc(hidden)] pub fn holds(&self, handle: VarLenHandle, data: &[T]) -> bool {
+        if handle.count as usize != data.len() {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let guard = self.inner.read().expect("VarLenGpuPool lock poisoned");
+        let PoolTierState::On { engine, recs, .. } = &guard.tier else { return false };
+        let Some(rec) = recs.get(&u64::from(handle.offset)) else { return false };
+        if rec.count != handle.count || rec.spilled || rec.staging == NO_SLOT {
+            return false;
+        }
+        const WINDOW: usize = 1024;
+        let mut staged = [0u8; WINDOW];
+        super::as_bytes(data).chunks(WINDOW).enumerate().all(|(i, bytes)| {
+            let window = &mut staged[..bytes.len()];
+            engine.copy_ram_window(rec.staging, (i * WINDOW) as u64, window) && window == bytes
+        })
+    }
+
     /// [`Self::write_var_row`] into a new range of `reserved` elements, at
     /// least `data.len()`: the handle counts the data, and the range is given
     /// back by freeing a handle counting `reserved`. For an unshared pool.
@@ -387,7 +485,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
     ) -> Result<VarLenHandle, CapacityError> {
         let align = elem_align::<T>();
         let mut guard = self.inner.write().expect("VarLenGpuPool lock poisoned");
-        if prev.count > 0 {
+        if prev.count > 0 && !self.retire(Retired::Range(prev), prev.offset) {
             guard.free.free(prev.offset as u64, padded_alloc_len(prev.count, align));
         }
         if data.is_empty() {
@@ -442,6 +540,7 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
             None
         };
 
+        self.note_taken(offset as u32);
         guard.buf.write_padded(queue, offset as u32, data);
         Self::tier_insert_record(&mut guard.tier, offset, len as u32, data, reuse);
         Ok(VarLenHandle { offset: offset as u32, count: len as u32 })
@@ -460,7 +559,9 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         }
         let align = elem_align::<T>();
         let mut guard = self.inner.write().expect("VarLenGpuPool lock poisoned");
-        guard.free.free(handle.offset as u64, padded_alloc_len(handle.count, align));
+        if !self.retire(Retired::Range(handle), handle.offset) {
+            guard.free.free(handle.offset as u64, padded_alloc_len(handle.count, align));
+        }
         Self::tier_record_free(&mut guard.tier, handle.offset as u64);
     }
 
@@ -479,8 +580,10 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
     /// `offset`/length pair known to fit inside an allocation they already
     /// hold the matching `VarLenHandle` for.
     pub fn write_at_offset(&self, queue: &wgpu::Queue, offset: u32, data: &[T]) {
-        let guard = self.inner.read().expect("VarLenGpuPool lock poisoned");
+        let mut guard = self.inner.write().expect("VarLenGpuPool lock poisoned");
         guard.buf.write_padded(queue, offset, data);
+        let reuse = Self::tier_detach_for_reuse(&mut guard.tier, u64::from(offset));
+        Self::tier_insert_record(&mut guard.tier, u64::from(offset), data.len() as u32, data, reuse);
     }
 
     /// Says that about `elements` more are about to be written (a level's
@@ -538,12 +641,68 @@ impl<T: Pod> VarLenGpuPool<T> {
         target.epoch = inner.buf.epoch();
     }
 
+    /// Holds frees back until [`RetiringPool::release_marked`]: for a pool a
+    /// store flushes.
+    #[doc(hidden)] pub fn defer_frees(&self) {
+        self.deferral().on = true;
+    }
+
+    fn deferral(&self) -> std::sync::MutexGuard<'_, Deferral> {
+        self.deferral.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note_taken(&self, offset: u32) {
+        let mut deferral = self.deferral();
+        if deferral.on {
+            deferral.fresh.insert(offset);
+        }
+    }
+
+    /// Keeps `retired`, whose range starts at `offset`, for the next flush.
+    /// `false`: nothing uploaded names it, the caller gives it back now.
+    fn retire(&self, retired: Retired, offset: u32) -> bool {
+        let mut deferral = self.deferral();
+        if !deferral.on || deferral.fresh.remove(&offset) {
+            return false;
+        }
+        deferral.retired.push_back(retired);
+        true
+    }
+
+    fn give_back(&self, retired: Retired) {
+        match retired {
+            Retired::Range(range) => {
+                let align = elem_align::<T>();
+                let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+                guard.free.free(range.offset as u64, padded_alloc_len(range.count, align));
+            }
+            Retired::Content { id, fingerprint, count } => {
+                self.drop_holder((id, fingerprint, count));
+            }
+        }
+    }
+
     /// Drops one store's reference on shared content, freeing the range with
-    /// the last. A shared pool has no tier records to drop with it.
+    /// the last (after this store's next flush, when it has uploaded the
+    /// range). A shared pool has no tier records to drop with it.
     #[doc(hidden)] pub fn release_interned(&self, id: HandleId, fingerprint: u64, count: u32) {
         let Some(shared) = &self.shared else { return };
-        let mut interns = shared.interns.lock().unwrap_or_else(PoisonError::into_inner);
         let content = (id, fingerprint, count);
+        let offset = shared
+            .interns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&content)
+            .map(|entry| entry.range.offset);
+        let Some(offset) = offset else { return };
+        if count == 0 || !self.retire(Retired::Content { id, fingerprint, count }, offset) {
+            self.drop_holder(content);
+        }
+    }
+
+    fn drop_holder(&self, content: (HandleId, u64, u32)) {
+        let Some(shared) = &self.shared else { return };
+        let mut interns = shared.interns.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = interns.get_mut(&content) else { return };
         entry.holders = entry.holders.saturating_sub(1);
         entry.source = (0, 0);
@@ -566,6 +725,11 @@ impl<T: Pod> Drop for VarLenGpuPool<T> {
     fn drop(&mut self) {
         if self.shared.is_none() {
             return;
+        }
+        // No frame of this store is left to read them.
+        let retired = std::mem::take(&mut self.deferral.get_mut().unwrap_or_else(PoisonError::into_inner).retired);
+        for retired in retired {
+            self.give_back(retired);
         }
         let owned = self.owned.get_mut().unwrap_or_else(PoisonError::into_inner);
         if owned.is_empty() {

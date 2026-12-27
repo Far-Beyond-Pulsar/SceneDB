@@ -453,6 +453,9 @@ pub struct SceneGpuStore {
     /// practice does. See `crate::gpu::interned_pool`'s module doc for the
     /// mechanism this backs.
     #[doc(hidden)] pub interned_var_len_pools: RwLock<HashMap<BufferKey, Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Every var-len pool of this store: each holds freed ranges back until
+    /// the flush ([`super::var_len_pool`]).
+    #[doc(hidden)] pub retiring_pools: RwLock<Vec<Arc<dyn super::var_len_pool::RetiringPool>>>,
     /// Tiered-storage substrate (SceneDB#61): the shared engine (clock,
     /// arenas, pending queue, budgets, fetch registry) plus the type-erased
     /// per-class registries flush mediates through. Always present — until
@@ -1179,6 +1182,7 @@ impl SceneGpuStore {
                 .insert(key, Arc::clone(&pool) as Arc<dyn super::tier::TieredPoolHooks>);
         }
         pools.insert(key, Arc::clone(&pool) as Arc<dyn std::any::Any + Send + Sync>);
+        self.track_retiring(&pool);
         pool
     }
 
@@ -1220,7 +1224,19 @@ impl SceneGpuStore {
             .unwrap_or_else(|error| panic!("failed to register var-len GPU pool {key:?}: {error}"));
         let pool = Arc::new(crate::gpu::VarLenGpuPool::view(shared));
         pools.insert(key, Arc::clone(&pool) as Arc<dyn std::any::Any + Send + Sync>);
+        self.track_retiring(&pool);
         pool
+    }
+
+    fn track_retiring<T: Pod + Send + Sync + 'static>(
+        &self,
+        pool: &Arc<crate::gpu::VarLenGpuPool<T>>,
+    ) {
+        pool.defer_frees();
+        self.retiring_pools
+            .write()
+            .expect("SceneGpuStore retiring_pools lock poisoned")
+            .push(Arc::clone(pool) as Arc<dyn crate::gpu::var_len_pool::RetiringPool>);
     }
 
     /// The buffer a var-len pool is made with.
@@ -1611,6 +1627,14 @@ pulsar_boundary::boundary! {
         /// Returns `false` if `id` isn't registered dirty-tracked (mirrors
         /// [`Self::write_row_bytes`]'s "unregistered = no-op" contract).
         pub fn mark_gpu_row_dirty(&self, id: ComponentId, row: u32, data: &[u8]) -> bool;
+        /// [`Self::mark_gpu_row_dirty`] for a component's own write: a column
+        /// whose bytes the write leaves as they are does not change (see
+        /// [`crate::gpu::DirtyTrackedSceneBuffer::write`]).
+        pub fn write_gpu_row(&self, id: ComponentId, row: u32, data: &[u8]) -> bool;
+        /// The component that wrote `row` left it: the next
+        /// [`Self::write_gpu_row`] of the row is a change whatever it writes.
+        /// The row's bytes stay as they are.
+        pub fn release_gpu_row(&self, id: ComponentId, row: u32);
         /// Reads `row`'s current CPU-side shadow value for a column registered
         /// via [`Self::register_dirty_tracked_gpu_buffer`] — `None` if `id`
         /// isn't registered dirty-tracked, or if `row` has never been written.

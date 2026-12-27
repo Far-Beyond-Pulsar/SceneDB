@@ -506,7 +506,7 @@ pub fn generate_var_len_bearing_type(
                     ::std::slice::from_raw_parts(field_ptr, ::std::mem::size_of::<#ty>())
                 };
                 let id = ::pulsar_scenedb::component::component_id::<#wrapper>();
-                store.mark_gpu_row_dirty(id, row, bytes);
+                store.write_gpu_row(id, row, bytes);
             };
             Ok(match f.mirror_mode {
                 MirrorModeAttr::Once => quote! {
@@ -520,8 +520,8 @@ pub fn generate_var_len_bearing_type(
         .collect::<syn::Result<Vec<TokenStream>>>()?;
 
     // Despawn/remove release dispatch -- one arm per var-len field (plain
-    // or interned; scalar `#[gpu]` fields have no pool allocation to free,
-    // so they contribute nothing here). Emitted only when at least one
+    // or interned), and one per scalar `#[gpu]` field, which has no pool
+    // allocation to free but gives its row up. Emitted only when at least one
     // var-len field exists, which is always true on this codegen path (it's
     // why this path was chosen at all) -- so this registration is
     // unconditional for every var-len-bearing struct, matching
@@ -530,9 +530,13 @@ pub fn generate_var_len_bearing_type(
     // reaches `generate_var_len_bearing_type` in the first place).
     let release_arms: Vec<TokenStream> = gpu_fields
         .iter()
-        .filter(|f| f.is_var_len)
         .flat_map(|f| {
             let wrapper = f.gpu_wrapper.as_ref().expect("gpu field has a wrapper ident");
+            if !f.is_var_len {
+                return vec![quote! {
+                    store.release_gpu_row(::pulsar_scenedb::component::component_id::<#wrapper>(), row);
+                }];
+            }
             let elem_ty = f.var_len_elem_ty.as_ref().expect("is_var_len implies var_len_elem_ty");
             let field_name = f.ident.to_string();
             let key = f.buffer_key.clone().unwrap_or_else(|| format!("{name}::{field_name}"));
