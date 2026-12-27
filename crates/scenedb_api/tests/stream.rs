@@ -619,7 +619,9 @@ fn a_turning_planet_far_out_in_a_galaxy_is_exact_to_two_millimetres() {
 fn who_stands_on_a_moving_planet_is_settled() {
     let mut host = galaxy();
     let ground = ground();
-    host.grid.add_chunks(&[ground]);
+    // The planet flies past nothing of what is around the star.
+    host.grid
+        .add_chunks(&[ground, chunk_in(STAR, 0, [0; 3], 10.0)]);
     // Others that are far away, and some content between them.
     for n in 0..500_u64 {
         let far = Pose {
@@ -1216,9 +1218,20 @@ fn the_ground_of_bodies_comes_first_and_stays() {
         velocity: [speed, 0.0, 0.0],
         radius: 1.0,
     };
+    assert!(!host.grid.needs_ground());
     host.grid
         .set_bodies(&[body(10_005.0, 0.0), body(f64::NAN, 0.0)]);
-    host.step(2);
+    assert!(
+        host.grid.needs_ground(),
+        "known before any order is asked for"
+    );
+    host.step(1);
+    assert!(
+        host.grid.needs_ground(),
+        "it is decoded and not in the world"
+    );
+    host.step(1);
+    assert!(!host.grid.needs_ground());
     assert_eq!(host.places(), [1_000], "before anything a source wants");
     host.settle();
     assert_eq!(
@@ -1301,6 +1314,7 @@ fn a_chunk_that_fails_is_not_tried_again_until_it_was_left() {
     let mut missing = Vec::new();
     host.grid.missing_ground(&body, 0.1, &mut missing);
     assert_eq!(missing, [bad.id], "the body is held");
+    assert!(!host.grid.needs_ground(), "nobody waits for what failed");
     assert_eq!(
         host.orders
             .iter()

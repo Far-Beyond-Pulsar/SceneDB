@@ -7,7 +7,8 @@
 use ahash::AHashMap;
 
 use super::space::{
-    centre, checked, contains, down, grown, half_diagonal, length, place_up, sub, union, up, V3,
+    centre, checked, contains, down, grown, half_diagonal, length, place_up, sub, touches, union,
+    up, V3,
 };
 use super::tiles::{Level, NONE};
 use super::{Box3, FrameError, FrameKey, Pose};
@@ -344,6 +345,13 @@ impl Frames {
         }
     }
 
+    /// Whether something at `at` could reach a chunk of `of` itself, `more` further than ranges go.
+    fn is_near(&self, of: &Frame, at: V3, more: f64) -> bool {
+        let reach = of.longest * self.scale.max(1.0) + more;
+        of.content
+            .is_some_and(|content| touches(&grown(&content, reach), &Box3 { min: at, max: at }))
+    }
+
     /// This frame and those below it, but `from`.
     fn spread(
         &self,
@@ -355,13 +363,15 @@ impl Frames {
         each: &mut dyn FnMut(u32, V3, V3) -> bool,
     ) -> bool {
         let of = &self.list[frame as usize];
-        if of.chunks > 0 && !of.dying && !each(frame, at, velocity) {
+        let far = length(velocity) * seconds + margin;
+        // What passes a frame far from its chunks sees none of them, however fast it goes by.
+        if of.chunks > 0 && !of.dying && self.is_near(of, at, far) && !each(frame, at, velocity) {
             return false;
         }
         if of.near.grids.is_empty() {
             return true;
         }
-        let more = (length(velocity) + of.near.fastest) * seconds + margin;
+        let more = far + of.near.fastest * seconds;
         for (size, grid) in &of.near.grids {
             let side = f64::from(*size).exp2();
             // A reach sticks out of its cell by half a side at most.
