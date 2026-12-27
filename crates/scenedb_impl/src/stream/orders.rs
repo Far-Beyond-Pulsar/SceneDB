@@ -483,11 +483,7 @@ impl Grid {
                         self.set_bytes(chunk, 0, bytes);
                         match source {
                             Some(source) if self.is_wanting(chunk) => self.wait(source, chunk),
-                            // The one that asked is gone. Others may want it.
-                            None => {
-                                self.rescan |=
-                                    asked_by.is_some() && self.nodes[chunk as usize].holders > 0
-                            }
+                            None => self.rescan |= self.is_passed_over(chunk, asked_by.is_some()),
                             _ => {}
                         }
                     }
@@ -529,6 +525,13 @@ impl Grid {
             }
         }
         self.settle(chunk);
+    }
+
+    /// Whether somebody holds a chunk that was prepared, and it is in no list: the source or body it was prepared
+    /// for is gone, and a search leaves out what is being prepared.
+    fn is_passed_over(&self, chunk: u32, for_a_source: bool) -> bool {
+        self.nodes[chunk as usize].holders > 0
+            && (for_a_source || !self.first.iter().any(|first| first.chunk == chunk))
     }
 
     fn become_ready(&mut self, chunk: u32) {

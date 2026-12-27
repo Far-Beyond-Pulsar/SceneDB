@@ -1261,6 +1261,36 @@ fn the_ground_of_bodies_comes_first_and_stays() {
     assert!(host.places().iter().all(|x| *x < 1_000));
 }
 
+/// Something of 1 m that lies on the chunk at 0.
+fn lying() -> Body {
+    Body {
+        frame: LEVEL,
+        position: [5.0, 15.0, 5.0],
+        velocity: [0.0; 3],
+        radius: 1.0,
+    }
+}
+
+#[test]
+fn what_was_read_for_a_body_that_left_comes_in_for_a_source() {
+    let ground = solid(chunk([0; 3]));
+    let mut host = Host::with(&[ground]);
+    host.grid.set_bodies(&[lying()]);
+    host.now += Duration::from_secs(1);
+    let read = host.grid.next(host.now).unwrap();
+    assert_eq!(read, Order::Prepare(ground.id));
+    host.grid.set_bodies(&[]);
+    assert_eq!(host.grid.next(host.now), None);
+    // The source comes while it is still being read.
+    host.look_from([5.0; 3]);
+    assert_eq!(host.grid.next(host.now), None);
+    let outcome = host.carry_out(read);
+    host.grid.report(read, outcome, Duration::ZERO);
+    host.settle();
+    assert_eq!(host.places(), [0]);
+    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
+}
+
 #[test]
 fn a_body_in_space_finds_the_ground_of_a_planet_that_comes() {
     let mut host = galaxy();
