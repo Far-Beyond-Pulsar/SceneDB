@@ -2,7 +2,7 @@
 //! enough to work out by hand or by going through every chunk.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,203 +10,8 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use scenedb_api::change_journal::ChangeRead;
 use scenedb_api::stream::*;
 
-type V3 = [f64; 3];
-
-const LEVEL: FrameKey = FrameKey(1);
-const SCENERY: Channel = Channel(0);
-const EVERYWHERE: Box3 = Box3 {
-    min: [f64::NEG_INFINITY; 3],
-    max: [f64::INFINITY; 3],
-};
-
-fn at(frame: FrameKey, position: V3) -> Source {
-    Source {
-        frame,
-        position,
-        velocity: [0.0; 3],
-        range_scale: 1.0,
-        priority: 0,
-        channels: u64::MAX,
-    }
-}
-
-fn chunk_in(frame: FrameKey, size: i8, place: [i64; 3], cell_size: f64) -> Chunk {
-    let side = cell_size * f64::from(size).exp2();
-    Chunk {
-        id: ChunkId {
-            frame,
-            channel: SCENERY,
-            tag: Tag(0),
-            size,
-            place,
-        },
-        bounds: Box3 {
-            min: place.map(|n| n as f64 * side),
-            max: place.map(|n| (n + 1) as f64 * side),
-        },
-        solid: None,
-        baseline: 0,
-    }
-}
-
-/// A chunk of 10 m, of the level.
-fn chunk(place: [i64; 3]) -> Chunk {
-    chunk_in(LEVEL, 0, place, 10.0)
-}
-
-fn solid(mut chunk: Chunk) -> Chunk {
-    chunk.solid = Some(chunk.bounds);
-    chunk
-}
-
-/// Chunks of 10 m in a row along x.
-fn row(places: std::ops::Range<i64>) -> Vec<Chunk> {
-    places.map(|x| chunk([x, 0, 0])).collect()
-}
-
-fn id_of(order: Order) -> ChunkId {
-    match order {
-        Order::Prepare(id) | Order::Activate(id) | Order::Deactivate(id) | Order::Release(id) => id,
-    }
-}
-
-/// Carries out the orders of a grid at once, and checks that each fits what came before.
-struct Host {
-    grid: StreamGrid,
-    now: Duration,
-    /// What the host has of each chunk.
-    has: BTreeMap<ChunkId, ChunkState>,
-    orders: Vec<Order>,
-    fails: BTreeSet<ChunkId>,
-    bytes: u64,
-    /// The most memory that was used after an order.
-    most: u64,
-    cursor: EventCursor,
-}
-
-impl Host {
-    /// Cells of 10 m, a range of 35 m, leaving at 1.2 times that.
-    fn new() -> Self {
-        let mut grid = StreamGrid::new();
-        let config = ChannelConfig {
-            cell_size: 10.0,
-            range: 35.0,
-            leave_at: 1.2,
-            ..Default::default()
-        };
-        grid.set_channel(SCENERY, config);
-        let cursor = grid.open_events();
-        Host {
-            grid,
-            now: Duration::ZERO,
-            has: BTreeMap::new(),
-            orders: Vec::new(),
-            fails: BTreeSet::new(),
-            bytes: 1,
-            most: 0,
-            cursor,
-        }
-    }
-
-    fn with(chunks: &[Chunk]) -> Self {
-        let mut host = Self::new();
-        host.grid.add_chunks(chunks);
-        host
-    }
-
-    fn carry_out(&mut self, order: Order) -> Outcome {
-        let id = id_of(order);
-        let has = self.has.entry(id).or_default();
-        let (from, to) = match order {
-            Order::Prepare(_) => (ChunkState::Out, ChunkState::Ready),
-            Order::Activate(_) => (ChunkState::Ready, ChunkState::Active),
-            Order::Deactivate(_) => (ChunkState::Active, ChunkState::Ready),
-            Order::Release(_) => (ChunkState::Ready, ChunkState::Out),
-        };
-        assert_eq!(*has, from, "{order:?}");
-        self.orders.push(order);
-        if self.fails.contains(&id) && to > from {
-            return Outcome::Failed;
-        }
-        *has = to;
-        Outcome::Done { bytes: self.bytes }
-    }
-
-    /// One step with at most `orders` orders.
-    fn step(&mut self, orders: usize) {
-        self.now += Duration::from_millis(100);
-        for _ in 0..orders {
-            let Some(order) = self.grid.next(self.now) else {
-                return;
-            };
-            let outcome = self.carry_out(order);
-            self.grid.report(order, outcome, Duration::from_micros(100));
-            self.most = self.most.max(self.grid.memory(SCENERY));
-        }
-    }
-
-    /// Steps until there is nothing left to do.
-    fn settle(&mut self) {
-        for _ in 0..2_000 {
-            if !self.grid.has_work() {
-                assert_eq!(
-                    self.grid.next(self.now),
-                    None,
-                    "a grid without work has nothing to give"
-                );
-                return;
-            }
-            self.step(usize::MAX);
-        }
-        panic!("the grid does not come to rest");
-    }
-
-    fn look_from(&mut self, position: V3) {
-        self.grid
-            .set_source(SourceKey(0), Some(at(LEVEL, position)));
-    }
-
-    fn active(&self) -> BTreeSet<ChunkId> {
-        let active = self
-            .has
-            .iter()
-            .filter(|(_, state)| **state == ChunkState::Active);
-        let active: BTreeSet<ChunkId> = active.map(|(id, _)| *id).collect();
-        let mut said = BTreeSet::new();
-        self.grid.visit_loaded(&mut |id, state| {
-            if state == ChunkState::Active {
-                said.insert(id);
-            }
-        });
-        assert_eq!(
-            active, said,
-            "the host has something else than the grid says"
-        );
-        active
-    }
-
-    /// The places along x of what is active.
-    fn places(&self) -> Vec<i64> {
-        self.active().iter().map(|id| id.place[0]).collect()
-    }
-
-    fn events(&mut self) -> Vec<ChunkEvent> {
-        let mut events = Vec::new();
-        assert_eq!(
-            self.grid.read_events(&mut self.cursor, &mut events),
-            ChangeRead::Complete
-        );
-        events
-    }
-
-    fn kinds(&mut self, id: ChunkId) -> Vec<ChunkEventKind> {
-        self.events()
-            .iter()
-            .filter(|event| event.chunk == id)
-            .map(|event| event.kind)
-            .collect()
-    }
-}
+mod stream_host;
+use stream_host::*;
 
 // --- What should be loaded, worked out without the grid -------------------------------------------------------
 
@@ -774,6 +579,37 @@ fn a_frame_changes_its_parent_and_goes() {
     assert_eq!(host.active(), BTreeSet::from([deck.id]));
 }
 
+#[test]
+fn a_body_in_space_finds_the_ground_of_a_planet_that_comes() {
+    let mut host = galaxy();
+    let ground = solid(ground());
+    host.grid.add_chunks(&[ground]);
+    let pose = planet(500.0);
+    let touch = plus(
+        pose.position,
+        times(matrix(pose.rotation), ground.bounds.max),
+        1.0,
+    );
+    // It floats where the ground will be in 0.4 s.
+    let body = Body {
+        frame: STAR,
+        position: touch,
+        velocity: [0.0; 3],
+        radius: 2.0,
+    };
+    host.grid
+        .set_frame(PLANET, Some(STAR), planet(499.6))
+        .unwrap();
+    let mut missing = Vec::new();
+    host.grid.missing_ground(&body, 0.1, &mut missing);
+    assert_eq!(missing, []);
+    host.grid.missing_ground(&body, 0.5, &mut missing);
+    assert_eq!(missing, [ground.id]);
+    host.grid.set_bodies(&[body]);
+    host.settle();
+    assert_eq!(host.active(), BTreeSet::from([ground.id]));
+}
+
 // --- Whose turn it is -----------------------------------------------------------------------------------------
 
 #[test]
@@ -980,232 +816,6 @@ fn removed_chunks_leave_by_orders() {
     assert_eq!(host.grid.memory(SCENERY), 0);
 }
 
-// --- Memory ---------------------------------------------------------------------------------------------------
-
-fn field(half: i64) -> Vec<Chunk> {
-    (-half..half)
-        .flat_map(|x| (-half..half).map(move |z| chunk([x, 0, z])))
-        .collect()
-}
-
-fn limited(memory: u64) -> ChannelConfig {
-    let usual = ChannelConfig {
-        cell_size: 10.0,
-        range: 100.0,
-        leave_at: 1.2,
-        ..Default::default()
-    };
-    ChannelConfig { memory, ..usual }
-}
-
-#[test]
-fn a_channel_stays_within_its_memory_and_comes_to_rest() {
-    let mut host = Host::with(&field(30));
-    host.bytes = 10;
-    host.grid.set_channel(SCENERY, limited(1_000));
-    host.look_from([5.0; 3]);
-    host.settle();
-    let active = host.active();
-    assert!((60..=100).contains(&active.len()), "{}", active.len());
-    // Those that are there are the nearest ones.
-    let far = |id: &ChunkId| id.place[0].pow(2) + id.place[2].pow(2);
-    let furthest = active.iter().map(far).max().unwrap();
-    let missing = field(30)
-        .iter()
-        .map(|chunk| chunk.id)
-        .filter(|id| !active.contains(id))
-        .map(|id| far(&id))
-        .min();
-    assert!(f64::from(missing.unwrap() as i32).sqrt() > f64::from(furthest as i32).sqrt() / 1.35);
-    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
-    let orders = host.orders.len();
-    for _ in 0..100 {
-        host.step(usize::MAX);
-    }
-    assert_eq!(host.orders.len(), orders, "a grid at rest changes nothing");
-    // In flight too.
-    for n in 0..400 {
-        host.look_from([f64::from(n % 200) * 2.0 - 200.0, 5.0, 5.0]);
-        host.step(50);
-    }
-    host.settle();
-    assert!(host.most <= 1_000, "{}", host.most);
-    assert!(host.active().len() >= 60, "{}", host.active().len());
-
-    // With more memory the whole range comes back.
-    host.grid.set_channel(SCENERY, limited(u64::MAX));
-    host.settle();
-    let mut free = Host::with(&field(30));
-    free.grid.set_channel(SCENERY, limited(u64::MAX));
-    free.look_from([f64::from(199) * 2.0 - 200.0, 5.0, 5.0]);
-    free.settle();
-    assert!(free.active().is_subset(&host.active()));
-    // And with less, what is there leaves.
-    host.grid.set_channel(SCENERY, limited(300));
-    host.settle();
-    assert!(host.grid.memory(SCENERY) <= 300);
-}
-
-#[test]
-fn a_range_that_memory_cut_grows_back() {
-    let mut host = Host::with(&field(30));
-    // Heavy chunks on the left, light ones on the right.
-    host.grid.set_channel(SCENERY, limited(1_000));
-    let run = |host: &mut Host, x: f64| {
-        host.look_from([x, 5.0, 5.0]);
-        for _ in 0..300 {
-            host.now += Duration::from_millis(100);
-            while let Some(order) = host.grid.next(host.now) {
-                host.bytes = if id_of(order).place[0] < 0 { 50 } else { 1 };
-                let outcome = host.carry_out(order);
-                host.grid.report(order, outcome, Duration::ZERO);
-            }
-        }
-        host.active().len()
-    };
-    let heavy = run(&mut host, -150.0);
-    let light = run(&mut host, 150.0);
-    assert!(heavy <= 20 && light > 250, "{heavy} {light}");
-}
-
-#[test]
-fn solid_chunks_never_leave_for_memory() {
-    let chunks: Vec<Chunk> = field(12)
-        .into_iter()
-        .map(|chunk| {
-            if chunk.id.place[0] < 0 {
-                solid(chunk)
-            } else {
-                chunk
-            }
-        })
-        .collect();
-    let mut host = Host::with(&chunks);
-    host.look_from([0.0, 5.0, 0.0]);
-    host.grid.set_channel(SCENERY, limited(u64::MAX));
-    host.settle();
-    let solid_ones = |host: &Host| host.active().iter().filter(|id| id.place[0] < 0).count();
-    let all = solid_ones(&host);
-    assert!(all > 100);
-    host.grid.set_channel(SCENERY, limited(20));
-    host.settle();
-    assert_eq!(solid_ones(&host), all);
-    assert_eq!(host.active().len(), all, "what is loose left");
-}
-
-#[test]
-fn what_is_solid_makes_room_once_it_was_left() {
-    let mut chunks: Vec<Chunk> = row(0..20).into_iter().map(solid).collect();
-    chunks.extend(row(1_000..1_020));
-    let mut host = Host::with(&chunks);
-    host.bytes = 10;
-    let config = ChannelConfig {
-        range: 35.0,
-        ..limited(90)
-    };
-    host.grid.set_channel(SCENERY, config);
-    host.look_from([55.0, 5.0, 5.0]);
-    host.settle();
-    assert_eq!(host.places(), (1..=9).collect::<Vec<_>>());
-    // It fits only when all of that is gone, which takes a while.
-    host.look_from([10_055.0, 5.0, 5.0]);
-    host.settle();
-    assert_eq!(host.places(), (1_001..=1_009).collect::<Vec<_>>());
-    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
-    assert!(host.most <= 90, "{}", host.most);
-}
-
-#[test]
-fn a_chunk_does_not_wait_for_the_room_of_one_that_stays() {
-    let ground = solid(chunk([0; 3]));
-    let mut host = Host::with(&[ground, chunk([1_000, 0, 0]), chunk([1_001, 0, 0])]);
-    host.bytes = 10;
-    host.grid.set_channel(SCENERY, limited(20));
-    host.look_from([5.0; 3]);
-    host.settle();
-    assert_eq!(host.places(), [0]);
-    host.look_from([10_005.0, 5.0, 5.0]);
-    host.step(usize::MAX);
-    assert_eq!(host.places(), [0, 1_000]);
-    assert_eq!(
-        host.grid.area(SourceKey(0)),
-        Area::Loading { left: 1 },
-        "it waits until the ground has left"
-    );
-    // The ground is needed after all, and nothing else moves.
-    host.grid.set_bodies(&[lying()]);
-    host.settle();
-    assert_eq!(host.places(), [0, 1_000]);
-    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
-}
-
-#[test]
-fn an_area_whose_chunk_never_fits_is_not_loading() {
-    let ground = solid(chunk([0; 3]));
-    let mut host = Host::with(&[ground]);
-    host.bytes = 10;
-    host.grid.set_channel(SCENERY, limited(10));
-    host.look_from([5.0; 3]);
-    host.settle();
-    // The ground takes all there is, and the source is inside this one.
-    let mut house = chunk([0; 3]);
-    house.id.tag = Tag(1);
-    host.grid.add_chunks(&[house]);
-    host.settle();
-    assert_eq!(host.active(), BTreeSet::from([ground.id]));
-    assert_eq!(host.grid.area(SourceKey(0)), Area::Failed { chunks: 1 });
-    host.grid.set_channel(SCENERY, limited(20));
-    host.settle();
-    assert_eq!(host.active(), BTreeSet::from([ground.id, house.id]));
-    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
-}
-
-#[test]
-fn what_nobody_waits_for_any_more_does_not_cut_the_range() {
-    for is_solid in [true, false] {
-        let mut old = chunk([0; 3]);
-        old.solid = is_solid.then_some(old.bounds);
-        let mut host = Host::with(&[old, chunk([500, 0, 0]), chunk([1_000, 0, 0])]);
-        host.bytes = 10;
-        host.grid.set_channel(SCENERY, limited(10));
-        // One was read before, so the grid knows what a chunk takes.
-        host.look_from([5_005.0, 5.0, 5.0]);
-        host.settle();
-        host.look_from([1e5; 3]);
-        host.settle();
-        assert_eq!(host.places(), []);
-
-        host.look_from([5.0; 3]);
-        host.now += Duration::from_millis(100);
-        let read = host.grid.next(host.now).unwrap();
-        assert_eq!(read, Order::Prepare(old.id));
-        // The source goes elsewhere while it is read, near the next one and not inside it.
-        host.look_from([9_990.0, 5.0, 5.0]);
-        assert_eq!(host.grid.next(host.now), None, "all room is kept");
-        let outcome = host.carry_out(read);
-        host.grid.report(read, outcome, Duration::ZERO);
-        host.settle();
-        assert_eq!(host.places(), [1_000], "solid: {is_solid}");
-    }
-}
-
-#[test]
-fn a_chunk_that_does_not_fit_keeps_no_other_source_waiting() {
-    // Two rows, each with a chunk its source is inside and the next one: the first source's is further.
-    let far = |x| chunk([1_000 + x, 0, 0]);
-    let mut host = Host::with(&[chunk([0; 3]), chunk([6, 0, 0]), far(0), far(5)]);
-    host.bytes = 10;
-    host.grid.set_channel(SCENERY, limited(20));
-    host.look_from([5.0; 3]);
-    let other = at(LEVEL, [10_005.0, 5.0, 5.0]);
-    host.grid.set_source(SourceKey(1), Some(other));
-    host.settle();
-    assert_eq!(host.places(), [0, 1_000]);
-    for key in [SourceKey(0), SourceKey(1)] {
-        assert_eq!(host.grid.area(key), Area::Ready, "{key:?}");
-    }
-}
-
 // --- Tags, checks and fixed chunks ----------------------------------------------------------------------------
 
 #[test]
@@ -1314,175 +924,6 @@ fn a_ready_check_holds_a_chunk_back_and_no_other() {
     open.store(true, Ordering::Relaxed);
     host.settle();
     assert_eq!(host.active().len(), 40);
-}
-
-// --- Bodies ---------------------------------------------------------------------------------------------------
-
-#[test]
-fn the_ground_of_bodies_comes_first_and_stays() {
-    let mut chunks = row(0..200);
-    chunks.push(solid(chunk([1_000, 0, 0])));
-    chunks.push(solid(chunk([1_005, 0, 0])));
-    let mut host = Host::with(&chunks);
-    host.look_from([500.0, 5.0, 5.0]);
-    let body = |x: f64, speed: f64| Body {
-        frame: LEVEL,
-        position: [x, 15.0, 5.0],
-        velocity: [speed, 0.0, 0.0],
-        radius: 1.0,
-    };
-    assert!(!host.grid.needs_ground());
-    host.grid
-        .set_bodies(&[body(10_005.0, 0.0), body(f64::NAN, 0.0)]);
-    assert!(
-        host.grid.needs_ground(),
-        "known before any order is asked for"
-    );
-    host.step(1);
-    assert!(
-        host.grid.needs_ground(),
-        "it is decoded and not in the world"
-    );
-    host.step(1);
-    assert!(!host.grid.needs_ground());
-    assert_eq!(host.places(), [1_000], "before anything a source wants");
-    host.settle();
-    assert_eq!(
-        host.places()
-            .iter()
-            .filter(|x| **x >= 1_000)
-            .collect::<Vec<_>>(),
-        [&1_000]
-    );
-    // It comes near the next one in a second and a half.
-    let mut missing = Vec::new();
-    let walker = Body {
-        position: [10_020.0, 5.0, 5.0],
-        ..body(0.0, 20.0)
-    };
-    host.grid.missing_ground(&walker, 1.0, &mut missing);
-    assert_eq!(missing, []);
-    host.grid.missing_ground(&walker, 1.6, &mut missing);
-    assert_eq!(missing, [chunk([1_005, 0, 0]).id]);
-    host.grid.set_bodies(&[walker]);
-    host.settle();
-    missing.clear();
-    host.grid.missing_ground(&walker, 1.6, &mut missing);
-    assert_eq!(missing, []);
-    host.grid.set_bodies(&[]);
-    host.settle();
-    assert!(host.places().iter().all(|x| *x < 1_000));
-}
-
-/// Something of 1 m that lies on the chunk at 0.
-fn lying() -> Body {
-    Body {
-        frame: LEVEL,
-        position: [5.0, 15.0, 5.0],
-        velocity: [0.0; 3],
-        radius: 1.0,
-    }
-}
-
-#[test]
-fn what_was_read_for_a_body_that_left_comes_in_for_a_source() {
-    let ground = solid(chunk([0; 3]));
-    let mut host = Host::with(&[ground]);
-    host.grid.set_bodies(&[lying()]);
-    host.now += Duration::from_secs(1);
-    let read = host.grid.next(host.now).unwrap();
-    assert_eq!(read, Order::Prepare(ground.id));
-    host.grid.set_bodies(&[]);
-    assert_eq!(host.grid.next(host.now), None);
-    // The source comes while it is still being read.
-    host.look_from([5.0; 3]);
-    assert_eq!(host.grid.next(host.now), None);
-    let outcome = host.carry_out(read);
-    host.grid.report(read, outcome, Duration::ZERO);
-    host.settle();
-    assert_eq!(host.places(), [0]);
-    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
-}
-
-#[test]
-fn the_ground_of_a_body_that_left_is_not_needed_at_once() {
-    let ground = solid(chunk([0; 3]));
-    for is_read_before in [true, false] {
-        let mut host = Host::with(&[ground]);
-        host.grid.set_bodies(&[lying()]);
-        host.look_from([5.0; 3]);
-        host.now += Duration::from_secs(1);
-        let read = host.grid.next(host.now).unwrap();
-        assert_eq!(read, Order::Prepare(ground.id));
-        // The source has nothing else to ask for.
-        assert_eq!(host.grid.next(host.now), None);
-        let outcome = host.carry_out(read);
-        if is_read_before {
-            host.grid.report(read, outcome, Duration::ZERO);
-        }
-        assert!(host.grid.needs_ground());
-        host.grid.set_bodies(&[]);
-        assert!(!host.grid.needs_ground(), "only the source wants it");
-        if !is_read_before {
-            host.grid.report(read, outcome, Duration::ZERO);
-        }
-        host.settle();
-        assert_eq!(host.places(), [0], "read before: {is_read_before}");
-    }
-}
-
-#[test]
-fn a_body_that_moves_about_asks_for_its_ground_once() {
-    let asked = Arc::new(AtomicUsize::new(0));
-    let mut host = Host::with(&[solid(chunk([0; 3]))]);
-    let of_check = asked.clone();
-    host.grid.set_ready_check(
-        SCENERY,
-        Box::new(move |_| {
-            of_check.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    );
-    for n in 0..20 {
-        // Far enough each time that its ground is looked for again.
-        let mut body = lying();
-        body.position[0] = if n % 2 == 0 { 1.0 } else { 9.0 };
-        host.grid.set_bodies(&[body]);
-        asked.store(0, Ordering::Relaxed);
-        host.step(usize::MAX);
-        assert_eq!(asked.load(Ordering::Relaxed), 1, "step {n}");
-    }
-}
-
-#[test]
-fn a_body_in_space_finds_the_ground_of_a_planet_that_comes() {
-    let mut host = galaxy();
-    let ground = solid(ground());
-    host.grid.add_chunks(&[ground]);
-    let pose = planet(500.0);
-    let touch = plus(
-        pose.position,
-        times(matrix(pose.rotation), ground.bounds.max),
-        1.0,
-    );
-    // It floats where the ground will be in 0.4 s.
-    let body = Body {
-        frame: STAR,
-        position: touch,
-        velocity: [0.0; 3],
-        radius: 2.0,
-    };
-    host.grid
-        .set_frame(PLANET, Some(STAR), planet(499.6))
-        .unwrap();
-    let mut missing = Vec::new();
-    host.grid.missing_ground(&body, 0.1, &mut missing);
-    assert_eq!(missing, []);
-    host.grid.missing_ground(&body, 0.5, &mut missing);
-    assert_eq!(missing, [ground.id]);
-    host.grid.set_bodies(&[body]);
-    host.settle();
-    assert_eq!(host.active(), BTreeSet::from([ground.id]));
 }
 
 // --- Failures, events and records -----------------------------------------------------------------------------
