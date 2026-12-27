@@ -258,6 +258,38 @@ grid.unpin(CellCoord { x: 5, z: 3 });
 // Back to concentric rules.
 ```
 
+### Streaming chunks around sources: `stream`
+
+`stream::StreamGrid` decides which chunks of a world are out, ready or active around any number of sources, in nested 64-bit coordinate frames. It needs no GPU and holds no content: the host pulls orders, carries them out and reports. (The streaming grid above is about GPU residency of cells and is separate.)
+
+```rust
+use pulsar_scenedb::stream::*;
+
+let mut grid = StreamGrid::new();
+let (level, planet) = (FrameKey(1), FrameKey(2));
+grid.set_channel(Channel(0), ChannelConfig { cell_size: 64.0, range: 256.0, ..Default::default() });
+grid.set_frame(level, None, Pose::default())?;
+grid.set_frame(planet, Some(level), planet_pose)?;
+grid.add_chunks(&chunks);
+
+// Every tick: poses first, then sources and bodies.
+grid.set_source(SourceKey(player), Some(source));
+grid.set_bodies(&bodies);
+if grid.has_work() {
+    while let Some(order) = grid.next(now) {
+        // `Prepare` goes to a worker and is reported when it is done; the others are done here.
+        let outcome = carry_out(order);
+        grid.report(order, outcome, spent);
+        if out_of_time() { break; }
+    }
+}
+```
+
+- **Cost.** A search looks up the tiles near a source and nothing else, and a grid at rest answers `has_work` from a few flags. `cargo bench -p scenedb_api --bench stream_grid` measures both.
+- **Bodies.** The solid chunks around `Body`s come before everything else and never leave for memory. `missing_ground` says what a body must not be stepped across yet.
+- **Leaving** is an event at least one step before a chunk is taken out. Events are a ring with a cursor for each reader.
+- **Records** hold what play changed of a chunk, as bytes, with a version and one writer (`set_authority`).
+
 ### The archetype ECS: `World`
 
 Spawn entities, attach components, query. Nothing here is GPU-aware unless a component has `#[gpu]` fields and a mirror is attached — see [GPU-native fields on `World` entities](#gpu-native-fields-on-world-entities).
@@ -1500,6 +1532,7 @@ Reallocation preserves existing bytes via a `copy_buffer_to_buffer`, and bumps `
 | ECS | CPU | `World`, `Bundle`, `WorldQuery`, `QueryIter`, `QueryItemsIter` | Archetype storage, edge-cached migration, bundle spawn/insert, typed queries |
 | Spatial | CPU | `SpatialCell`, `Aabb`, `Frustum` | Six bounds columns, AABB + frustum queries, scalar + SIMD |
 | Streaming | CPU | `StreamingGrid`, `CellCoord`, `Domain`, `GridConfig` | Concentric classification, hysteresis, cross-fade, persistent pinning |
+| **Chunk streaming** | CPU | `stream::{StreamGrid, Chunk, Source, Body, Order}` | Which chunks are out, ready or active around many sources, in nested 64-bit frames; memory limits, tags, events, records with one writer |
 | GPU store | GPU | `SceneGpuStore`, `GpuBufferRegistry`, `RegionPool`, `SceneBuffer`, `CellGpuState` | Region-partitioned SSBOs, one keyed registry for every buffer, delta-sync, generation validation, device loss rebuild |
 | GPU field mirroring | GPU | `MirrorMode`, `GpuColumnSet`, `GrowableSceneBuffer`, `VarLenGpuPool`, `GpuUploadSource`, `DynamicGpuBuffer` | The seven `#[gpu(...)]` upload routes — see [GPU sync & upload modes](#gpu-sync--upload-modes) |
 | Harvest | CPU→GPU | `HarvestPipeline`, `HarvestStaging`, `View`, `MeshClass` | Per-view spatial queries, DEI compact, per-class token routing, upload to VRAM |
