@@ -479,10 +479,22 @@ fn case_5_stale_resolve_after_demotion_errors_loudly_never_aliases() {
     world2.insert(e2, Blob { data: vec![5u32; 4] });
     world2.flush_gpu_mirror(ctx.queue()).unwrap();
     let h_old = blob_handle(&store2, e2.index());
-    // Rewrite with a different length: same region, different count.
+    let stale_sel = TierSelector::PoolSlot { pool: BufferKey::of("Blob::data"), handle: h_old };
+    // Rewrite with a different length. The old region is held until this flush,
+    // so the new value is elsewhere and nothing is at the old place.
     world2.insert(e2, Blob { data: vec![6u32; 8] });
     world2.flush_gpu_mirror(ctx.queue()).unwrap();
-    let stale_sel = TierSelector::PoolSlot { pool: BufferKey::of("Blob::data"), handle: h_old };
+    assert_eq!(
+        store2.touch_tier(stale_sel, TierSpan::Whole, Tier::Vram),
+        Err(TierError::UnknownResource),
+        "a freed handle names nothing until its region is taken again"
+    );
+    // Now another tenant takes it: same region, different count.
+    let e3 = world2.spawn();
+    world2.insert(e3, Blob { data: vec![7u32; 3] });
+    world2.flush_gpu_mirror(ctx.queue()).unwrap();
+    let h_new = blob_handle(&store2, e3.index());
+    assert_eq!(h_new.offset, h_old.offset, "recycled to the same slot for this probe");
     assert_eq!(
         store2.touch_tier(stale_sel, TierSpan::Whole, Tier::Vram),
         Err(TierError::StaleHandle),
