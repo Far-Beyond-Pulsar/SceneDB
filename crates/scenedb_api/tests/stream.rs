@@ -1672,6 +1672,15 @@ fn whatever_happens_nothing_is_lost_or_kept() {
         }
         host.settle();
         host.active();
+        // Whoever comes now is still served.
+        let mut new = solid(chunk([50, 0, 50]));
+        new.id.tag = Tag(9);
+        host.grid.add_chunks(&[new]);
+        host.grid
+            .set_source(SourceKey(9), Some(at(LEVEL, [505.0, 5.0, 505.0])));
+        host.settle();
+        assert!(host.active().contains(&new.id), "seed {seed}");
+        host.grid.set_source(SourceKey(9), None);
         // Without anybody only fixed chunks stay.
         host.grid.set_bodies(&[]);
         (0..3).for_each(|key| host.grid.set_source(SourceKey(key), None));
@@ -1692,4 +1701,24 @@ fn whatever_happens_nothing_is_lost_or_kept() {
         );
         assert_eq!(host.grid.memory(SCENERY), 0, "seed {seed}");
     }
+}
+
+#[test]
+fn a_source_that_comes_back_before_its_orders_are_done_is_served() {
+    let mut host = Host::with(&row(0..40));
+    host.look_from([5.0, 5.0, 5.0]);
+    let mut open = Vec::new();
+    host.now += Duration::from_millis(100);
+    while let Some(order) = host.grid.next(host.now) {
+        open.push(order);
+    }
+    assert!(open.len() > 1);
+    host.grid.set_source(SourceKey(0), None);
+    host.look_from([205.0, 5.0, 5.0]);
+    for order in open {
+        let outcome = host.carry_out(order);
+        host.grid.report(order, outcome, Duration::ZERO);
+    }
+    host.settle();
+    assert_eq!(host.places(), (16..=24).collect::<Vec<_>>());
 }

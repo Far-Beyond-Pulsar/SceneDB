@@ -159,13 +159,16 @@ impl Grid {
         }
         let Some(&at) = self.source_index.get(&key) else {
             self.source_index.insert(key, self.sources.len() as u32);
+            // One of this name that was removed may have asked for some that are not reported yet.
+            let open = self.open.values();
+            let preparing = open.filter(|open| open.prepares_for(key)).count();
             self.sources.push(Seeker {
                 key,
                 source,
                 moved: true,
                 views: Vec::new(),
                 waiting: Vec::new(),
-                preparing: 0,
+                preparing: preparing as u32,
                 served: self.served,
                 idle: true,
             });

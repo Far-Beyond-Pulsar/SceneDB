@@ -40,6 +40,11 @@ impl Open {
     pub fn takes_out(&self) -> bool {
         matches!(self.kind, Kind::Deactivate | Kind::Release)
     }
+
+    /// Whether the source `key` has its chunk prepared.
+    pub fn prepares_for(&self, key: SourceKey) -> bool {
+        self.kind == Kind::Prepare && self.source == Some(key)
+    }
 }
 
 /// A chunk that waits for its turn.
