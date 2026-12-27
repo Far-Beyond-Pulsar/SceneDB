@@ -116,29 +116,35 @@ fn re_insert_with_a_different_length_frees_the_old_slot_and_a_later_entity_reuse
     let mut world = World::new();
     world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::clone(&store), Arc::clone(ctx.queue())));
 
+    let handle = |entity: pulsar_scenedb::Entity| {
+        VarLenTestComponent::values_gpu_handle(&store, entity.index()).expect("row written")
+    };
+    let read = |range: VarLenHandle| -> Vec<u32> {
+        let end = (range.offset + range.count) as u64 * 4;
+        pool_bytes(&store, &ctx, end)[range.offset as usize * 4..]
+            .chunks(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+
     // Entity A: 4 elements at offset 0.
     let a = world.spawn();
     world.insert(a, VarLenTestComponent { values: vec![1, 2, 3, 4], tag: 0 });
     world.flush_gpu_mirror(ctx.queue()).expect("mirror attached");
 
-    // Shrink A to 2 elements -- must free [0,4) and re-allocate [0,2),
-    // leaving [2,4) free again.
+    // Shrink A to 2 elements: the uploaded handle still names [0,4), so the
+    // new ones go past it, and the flush that moves the handle frees it.
     world.insert(a, VarLenTestComponent { values: vec![9, 9], tag: 0 });
+    assert_eq!(handle(a), VarLenHandle { offset: 4, count: 2 });
     world.flush_gpu_mirror(ctx.queue()).expect("mirror attached");
+    assert_eq!(read(handle(a)), vec![9, 9]);
 
-    let bytes = pool_bytes(&store, &ctx, 4 * 4);
-    let got: Vec<u32> = bytes.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
-    assert_eq!(&got[0..2], &[9, 9], "A's shrunk value must be at offset 0");
-
-    // A fresh entity B must reuse the [2,4) hole A's shrink just freed, not
-    // append past the still-only-2-elements-used pool.
+    // A fresh entity B reuses the freed hole instead of growing the pool.
     let b = world.spawn();
     world.insert(b, VarLenTestComponent { values: vec![7, 7], tag: 0 });
     world.flush_gpu_mirror(ctx.queue()).expect("mirror attached");
-
-    let bytes = pool_bytes(&store, &ctx, 4 * 4);
-    let got: Vec<u32> = bytes.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
-    assert_eq!(got, vec![9, 9, 7, 7], "B must reuse A's freed [2,4) hole, not grow the pool");
+    assert_eq!(handle(b), VarLenHandle { offset: 0, count: 2 });
+    assert_eq!(read(handle(b)), vec![7, 7]);
 }
 
 #[test]
