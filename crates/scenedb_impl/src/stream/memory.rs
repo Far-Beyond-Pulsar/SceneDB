@@ -7,11 +7,12 @@
 
 use super::*;
 
-/// The range grows back while less than this share of the memory is used.
+/// The range grows back while less than this share of the memory is used. A guess: some has to stay free, or the
+/// range would be cut again at once.
 const GROWS_BELOW: f64 = 7.0 / 8.0;
-/// By how much, a step.
+/// By how much, a step. A guess: from [`LEAST`] to the whole range in about thirty steps.
 const GROWS_BY: f64 = 1.1;
-/// The least it grows back to.
+/// The least it grows back to, because nothing times [`GROWS_BY`] stays nothing. The value is a guess.
 const LEAST: f64 = 0.05;
 /// Just inside or outside.
 const UNDER: f64 = 1.0 - 1e-9;

@@ -55,6 +55,7 @@ use std::time::Duration;
 use crate::change_journal::ChangeRead;
 
 /// Events that are kept for readers. One who falls further behind has to look at everything again.
+/// A guess: several chunks are said to come or go in a step, so it holds many steps, in less than 1 MB.
 pub const EVENT_CAPACITY: usize = 1 << 14;
 /// The largest number of a channel a source can ask for, plus one.
 pub const MAX_CHANNELS: u8 = 64;

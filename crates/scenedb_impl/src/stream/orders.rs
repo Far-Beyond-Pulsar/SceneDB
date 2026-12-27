@@ -6,15 +6,16 @@
 
 use super::*;
 
-/// Chunks being prepared, or ready and waiting for their turn, for one source.
+/// Chunks being prepared, or ready and waiting for their turn, for one source. A guess: enough to keep a disk busy,
+/// and few enough that a source that turns around does not wait for what it left.
 const AHEAD: usize = 8;
-/// Chunks being prepared for all sources.
+/// Chunks being prepared for all sources. A guess: as many as eight sources ask for.
 const PREPARING: u32 = 64;
-/// Orders for sources between two that take something out.
+/// Orders for sources between two that take something out. A guess: what comes in matters more than what leaves.
 const RUN: u32 = 4;
 /// Seconds an order counts at least, so that sources take turns while nothing was reported yet.
 const LEAST: f64 = 10e-6;
-/// What a new value weighs in an average of late.
+/// What a new value weighs in an average of late. A guess: one that is far off does not count for much.
 const LATEST: f64 = 0.2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

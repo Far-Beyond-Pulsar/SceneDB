@@ -8,19 +8,22 @@ use super::space::{dot, grown, is_finite, sub, Path, V3};
 use super::tiles::NONE;
 use super::{Body, Box3, Channels, Node};
 
-/// The seconds of a body's motion for which its ground is brought in ahead.
+/// The seconds of a body's motion for which its ground is brought in ahead. A guess at what reading a chunk takes at
+/// worst.
 pub(super) const AHEAD_SECONDS: f64 = 2.0;
-/// The seconds for which it comes before everything else.
+/// The seconds for which it comes before everything else. A guess: a few steps of a host that is slow.
 const NOW_SECONDS: f64 = 0.5;
-/// This much further around a body is looked at, for what pushes it all of a sudden.
+/// This much further around a body is looked at, for what pushes it all of a sudden. A guess, in the frame's units.
 const AROUND: f64 = 4.0;
-/// A body may be this far off the way it was going before its chunks are looked for again.
+/// A body may be this far off the way it was going before its chunks are looked for again. A guess: more makes
+/// looks fewer and brings in more around each body.
 const SLACK: f64 = 2.0;
-/// The seconds it may go on that way before they are.
+/// The seconds it may go on that way before they are. A guess, as for [`SLACK`].
 const GOES_ON_SECONDS: f64 = 0.25;
 /// Its multiples are spread evenly between whole numbers.
 const GOLDEN: f64 = 0.618_033_988_749_895;
 /// A body lets go of a chunk this share of a smallest cell further off, so one at the edge does not come and go.
+/// The share is a guess.
 const LEAVE_BEYOND: f64 = 0.25;
 
 /// How much a chunk is needed.
