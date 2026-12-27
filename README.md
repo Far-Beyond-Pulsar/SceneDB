@@ -51,7 +51,7 @@ On top of paged storage, the **archetype ECS** (`World`) groups entities by comp
 
 The **spatial layer** wraps a page with six dedicated `f32` columns (AABB min/max per axis). Queries scan the column arrays directly — no per-entity iteration, no hot-path allocation — accelerated by AVX2 (x86) and NEON (ARM) SIMD kernels that a scalar reference implementation must match bit-for-bit. AABB and frustum queries are both supported.
 
-The **streaming grid** classifies cells into Outer/Margin/Inner domains — SceneDB's concentric VRAM-residency rings — from a distance model with hysteresis bands that damp boundary jitter, against a *slice* of observer AABBs — multiple players with overlapping load areas work correctly, a cell promotes if any player is close enough and demotes only once all have left. Cells can also be pinned to a domain directly, bypassing distance rules entirely; pinned and distance-classified cells coexist on the same grid. `Outer` is not on the GPU at all — SceneDB still tracks the cell's coordinate/bounds, but nothing is registered with `SceneGpuStore`. Crossing `Outer → Margin` is what actually uploads the cell (`SceneGpuStore::register_cell`); `Margin ↔ Inner` is a cheaper flag flip on top of that — both are GPU-resident, distinguished by detail tier (proxy/HLOD vs. full geometry, per `StreamingBudget`'s `vram_hlod_budget`/`vram_geometry_budget` split), not by whether the cell is on the GPU at all. There is currently no separate system-RAM residency tier in between — see the note on the FAQ's "asset streaming" answer below for the closest related open question.
+The **streaming grid** (`stream::StreamGrid`) decides which chunks of a world are out, ready or active around any number of sources, in nested 64-bit coordinate frames. It holds no content and needs no GPU: the host pulls orders and carries them out.
 
 On the **GPU side**, a `SceneGpuStore` holds region-partitioned SSBOs shared across every registered cell, delta-synced so only changed rows upload. A generation buffer and slot mirror live in VRAM for GPU-side handle validation, with bulk rebuild after device loss. The harvest pipeline runs per-view spatial queries (one staging array per view, no shared state) and routes hits into mesh-class buckets for indirect draw dispatch. Every GPU resource — row buffers, texture arrays, asset registries — resolves through one keyed `GpuBufferRegistry`; see [Performance](#performance) and the GPU integration section below for how little of this a caller ever touches directly.
 
@@ -68,8 +68,8 @@ flowchart LR
         Q[SIMD Queries<br/>AVX2 / NEON / Scalar]
     end
     subgraph STREAM[Streaming]
-        G[StreamingGrid<br/>Outer/Margin/Inner]
-        PERS[Persistent Pins<br/>bypass concentric rules]
+        G[StreamGrid<br/>out / ready / active]
+        HOST[Host<br/>carries out its orders]
     end
     subgraph GPU[GPU — Layer 2]
         REG[GpuBufferRegistry<br/>one keyed lookup, every buffer]
@@ -94,8 +94,7 @@ flowchart LR
     W --> P
     Q --> H
     P --> M --> REG
-    G --> M
-    PERS --> G
+    G --> HOST --> M
     SIM --> CT --> HAR
     SIM --> HAR --> B --> SIM
     CT --> SCHEMA --> RS --> EV
@@ -213,54 +212,9 @@ let hit_count = cell.query_aabb(
 // results[0] == 0 (the handle's row passed the query)
 ```
 
-### Streaming grid
-
-Set up a streaming grid and let it classify cells against players.
-
-```rust
-use pulsar_scenedb::gpu::grid::{StreamingGrid, GridConfig, CellCoord, Domain, StreamingBudget};
-
-let mut grid = StreamingGrid::new(
-    GridConfig {
-        cell_width: 100.0,
-        margin_radius: 150.0,
-        pad_fraction: 0.10,
-        hysteresis: 20.0,
-    },
-    StreamingBudget {
-        vram_hlod_budget: 256_000_000,
-        vram_geometry_budget: 1_000_000_000,
-        max_materialized_cells: 1024,
-        proxy_mesh_bytes: 4096,
-        mean_cell_geometry_bytes: 1_048_576,
-    },
-    &[], // inner region classes
-).unwrap();
-
-grid.materialize(CellCoord { x: 0, z: 0 });
-
-// Two players at different positions — overlapping load areas.
-grid.classify(&[
-    Aabb { min: [-10.0, -10.0, -10.0], max: [10.0, 10.0, 10.0] },
-    Aabb { min: [490.0, -10.0, -10.0], max: [510.0, 10.0, 10.0] },
-]);
-
-let transitions = grid.take_transitions();
-// Cells near either player will promote.
-```
-
-Pin a cell to keep it loaded regardless of where players are.
-
-```rust
-grid.pin(CellCoord { x: 5, z: 3 }, Domain::Inner);
-// This cell stays Inner even if every player is on the other side of the map.
-grid.unpin(CellCoord { x: 5, z: 3 });
-// Back to concentric rules.
-```
-
 ### Streaming chunks around sources: `stream`
 
-`stream::StreamGrid` decides which chunks of a world are out, ready or active around any number of sources, in nested 64-bit coordinate frames. It needs no GPU and holds no content: the host pulls orders, carries them out and reports. (The streaming grid above is about GPU residency of cells and is separate.)
+`stream::StreamGrid` decides which chunks of a world are out, ready or active around any number of sources, in nested 64-bit coordinate frames. It needs no GPU and holds no content: the host pulls orders, carries them out and reports.
 
 ```rust
 use pulsar_scenedb::stream::*;
@@ -1531,7 +1485,6 @@ Reallocation preserves existing bytes via a `copy_buffer_to_buffer`, and bumps `
 | Storage | CPU | `CellStorage`, `Page`, `PageLayout`, `LivenessMask` | SoA pages, alloc/free, swap-and-pop compaction, handle→row indirection |
 | ECS | CPU | `World`, `Bundle`, `WorldQuery`, `QueryIter`, `QueryItemsIter` | Archetype storage, edge-cached migration, bundle spawn/insert, typed queries |
 | Spatial | CPU | `SpatialCell`, `Aabb`, `Frustum` | Six bounds columns, AABB + frustum queries, scalar + SIMD |
-| Streaming | CPU | `StreamingGrid`, `CellCoord`, `Domain`, `GridConfig` | Concentric classification, hysteresis, cross-fade, persistent pinning |
 | **Chunk streaming** | CPU | `stream::{StreamGrid, Chunk, Source, Body, Order}` | Which chunks are out, ready or active around many sources, in nested 64-bit frames; memory limits, tags, events, records with one writer |
 | GPU store | GPU | `SceneGpuStore`, `GpuBufferRegistry`, `RegionPool`, `SceneBuffer`, `CellGpuState` | Region-partitioned SSBOs, one keyed registry for every buffer, delta-sync, generation validation, device loss rebuild |
 | GPU field mirroring | GPU | `MirrorMode`, `GpuColumnSet`, `GrowableSceneBuffer`, `VarLenGpuPool`, `GpuUploadSource`, `DynamicGpuBuffer` | The seven `#[gpu(...)]` upload routes — see [GPU sync & upload modes](#gpu-sync--upload-modes) |
@@ -1567,7 +1520,7 @@ The frame phase machine is the synchronization backbone. Within Simulate, system
 
 **What synchronization exists between phases?**
 
-Compile-time witnesses. `SimulateWitness`, `HarvestPhase`, and `RetiredPhase` are zero-sized types that functions require as arguments. You can't call `write_transform` without a `SimulateWitness`, can't call `snapshot_liveness` without a `HarvestPhase`, and can't call `compact` or `execute_transitions` without a `RetiredPhase`. The driver (`phase`, continued by `gpu::phase`) produces and consumes these in order — acquire, simulate, harvest, boundary, repeat. No runtime checks, no lock contention, no phase-order bugs.
+Compile-time witnesses. `SimulateWitness`, `HarvestPhase`, and `RetiredPhase` are zero-sized types that functions require as arguments. You can't call `write_transform` without a `SimulateWitness`, can't call `snapshot_liveness` without a `HarvestPhase`, and can't call `compact` without a `RetiredPhase`. The driver (`phase`, continued by `gpu::phase`) produces and consumes these in order — acquire, simulate, harvest, boundary, repeat. No runtime checks, no lock contention, no phase-order bugs.
 
 **How do the replication primitives relate to the frame phase machine?**
 
@@ -1581,10 +1534,8 @@ No. SceneDB produces `Delta` (state) and `EventBatch` (RPC) byte payloads and sp
 
 Depends which kind. Two different things share the name "streaming" here:
 
-- **Local VRAM residency** — which cells are actually uploaded to the GPU right now, based on distance to players — is fully owned by SceneDB: the [streaming grid](#streaming-grid)'s Outer/Margin/Inner domains, described in Architecture above. This has not gone anywhere.
+- **What of a world is loaded** around the players is decided by the [streaming grid](#streaming-chunks-around-sources-stream). The host loads and unloads it; registering a cell with `SceneGpuStore` is what puts it on the GPU.
 - **Network asset delivery** — sending the raw bytes of a mesh/texture/buffer to a remote client over the wire — is NOT owned by SceneDB. A `GpuHandle`-mode replicated field only ever carries an 8-byte handle index; SceneDB says "entity 42's mesh changed to handle 17 at frame 128," and resolving handle 17 into actual vertex data on the receiving end is the engine's asset streaming system's job, same as loading any other asset from disk/cache.
-
-What SceneDB does *not* currently have is a system-RAM tier in between — an `Outer` cell today is either GPU-resident (`Margin`/`Inner`) or not registered with the GPU at all, with no explicit "warmed into system RAM, ready for a cheap VRAM promotion" middle state. Tracked as [#43](https://github.com/Far-Beyond-Pulsar/SceneDB/issues/43).
 
 **Can I use SceneDB replication for a multi-user editor?**
 

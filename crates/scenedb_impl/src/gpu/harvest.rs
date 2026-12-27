@@ -134,7 +134,7 @@ impl HarvestPipelineGpuHarvestImpl for HarvestPipeline {
     /// simulate-phase snapshot.
     ///
     /// **C3/C4 freshness contract:** `region_base` must be re-resolved in the
-    /// ISSUING frame via `grid.gpu_id(coord)` → `store.row_region_base(id)` —
+    /// ISSUING frame with `store.row_region_base(id)` —
     /// never cached across a frame boundary. Transitions execute only at
     /// boundaries (C3), so a base resolved this frame is stable through
     /// Harvest; a base cached across a boundary that evicted and re-promoted
@@ -372,7 +372,7 @@ impl HarvestPipelineGpuHarvestImpl for HarvestPipeline {
     /// this function.
     ///
     /// **C3/C4 freshness contract:** each `region_base` in `cells` must be
-    /// re-resolved in the ISSUING frame via `grid.gpu_id(coord)` →
+    /// re-resolved in the ISSUING frame with
     /// `store.row_region_base(id)` — never cached across a frame boundary.
     /// Transitions execute only at boundaries (C3), so a base resolved this
     /// frame is stable through Harvest; a base cached across a boundary that

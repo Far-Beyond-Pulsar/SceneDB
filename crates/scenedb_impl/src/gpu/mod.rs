@@ -25,7 +25,6 @@ pub mod dynamic_buffer;
 pub mod freelist;
 pub mod growable_scene_buffer;
 pub mod generation;
-pub mod grid;
 pub mod harvest;
 pub mod interned_pool;
 pub mod phase;
@@ -90,10 +89,6 @@ pub use dirty_tracked_scene_buffer::{DirtyTrackedGpuBufferDispatch, DirtyTracked
 pub use dynamic_buffer::{CapacityError, DynamicGpuBuffer};
 pub use growable_scene_buffer::{GrowableGpuBufferDispatch, GrowableSceneBuffer};
 pub use generation::GenerationBuffer;
-pub use grid::{
-    execute_transitions, execute_transitions_with_ram, BudgetError, CellCoord, Domain, GridConfig,
-    RamHooks, StreamingBudget, StreamingGrid, Transition, TransitionStats, WarmTierConfig,
-};
 pub use harvest::{
     revalidate_run, HarvestLease, HarvestPipeline, HarvestStaging, HarvestStats, MeshClass, View,
 };

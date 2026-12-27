@@ -41,15 +41,11 @@
 //! pin-by-serial retirement) complete — verified headless by Tests 3, 6 (host),
 //! and 14. M2b-α (region-partitioned `SceneGpuStore`, asset store, phase
 //! machine, compile-time correctness gates) complete — verified by Tests 3, 6,
-//! 14 extended suites and compile_fail doc-tests. M2b-β (streaming grid
-//! domains/hysteresis/cross-fade/budget, region-recycle promotion/eviction
+//! 14 extended suites and compile_fail doc-tests. M2b-β (region-recycle promotion/eviction
 //! with serial-pinned eviction and recycled-region tail scrub, no-alloc
 //! `query_*_in` harvest seams, `HarvestPipeline`/DEI dense compaction, lease
 //! timeout/revocation) **complete** — verified by Test 10 (lease
-//! timeout/revocation), Test 11 (`StreamingGrid` domains/hysteresis/budget —
-//! carried as inline `#[cfg(test)]` modules under the `gpu` feature, not a
-//! `tests/` integration binary; its command is `cargo test -p pulsar_scenedb
-//! --features gpu --lib`, README's test-command matrix), Test 12 (DEI scalar
+//! timeout/revocation), Test 12 (DEI scalar
 //! + AVX2 bit-identity), the D2-tail carry-forward (recycled-region
 //! generation scrub), and eviction serial-pinning, on top of the α suites
 //! above. M3-α (wgpu-30 alignment, `SceneDbBinding` seam) **complete** —

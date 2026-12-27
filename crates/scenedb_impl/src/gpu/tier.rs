@@ -105,8 +105,7 @@
 //!   reserved at configure time and recycle).
 //! - **Flush**: linear in queued transitions + one global LRU candidate
 //!   sort when budgets overflow (bulk boundary operation, deliberately NOT
-//!   allocation-free — it is the batch path, mirroring how
-//!   `execute_transitions` treats its own boundary work).
+//!   allocation-free — it is the batch path).
 //! - **Memory**: RAM staging ≈ one copy per dynamic pool payload (rows ride
 //!   shadows; statics ride nothing); disk arena grows only under spill;
 //!   VRAM accounting tracks exactly the ranges the engine placed.
