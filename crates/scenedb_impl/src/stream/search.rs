@@ -399,8 +399,7 @@ impl Grid {
         self.list_first();
     }
 
-    /// Go through what comes before the sources' chunks for what has to come yet: each chunk once, as the one that
-    /// needs it most does.
+    /// Go through what comes before the sources' chunks for what has to come yet.
     fn list_first(&mut self) {
         self.first.clear();
         for at in 0..self.fixed.len() {
@@ -412,6 +411,11 @@ impl Grid {
                 self.ask_first(chunk, need);
             }
         }
+        self.sort_first();
+    }
+
+    /// Leave each chunk in the list once, as the one that needs it most asks for it.
+    fn sort_first(&mut self) {
         self.first
             .sort_unstable_by_key(|first| (first.chunk, first.need));
         self.first.dedup_by_key(|first| first.chunk);
@@ -489,11 +493,14 @@ impl Grid {
                     self.ask_first(chunk, need);
                 }
             }
+            // One that is pushed about over the same ground costs no new list.
+            changed |= before != known.needs;
             self.known[at] = known;
             self.scratch.needs = before;
-            changed = true;
         }
-        if changed && is_listed {
+        if !is_listed {
+            self.sort_first();
+        } else if changed {
             self.list_first_again();
         }
     }
