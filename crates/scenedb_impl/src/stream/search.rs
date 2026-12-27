@@ -477,7 +477,13 @@ impl Grid {
             if node.has(FAILED) {
                 failed += 1;
             } else if node.state < self.limit(node) {
-                left += 1;
+                let of = self.channels.get(node.channel);
+                let is_out = node.state == ChunkState::Out && !node.has(OPEN);
+                if is_out && node.is_loose() && of.waits && of.stuck {
+                    failed += 1;
+                } else {
+                    left += 1;
+                }
             }
         };
         for near in of.views.iter().flat_map(|view| &view.near) {

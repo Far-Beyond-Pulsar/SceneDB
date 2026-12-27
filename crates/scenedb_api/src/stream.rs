@@ -231,14 +231,13 @@ pub enum Area {
     /// The source is not known, or the grid has not looked at where it is now.
     Unknown,
     /// This many chunks are still to come.
-    Loading {
-        left: u32,
-    },
+    Loading { left: u32 },
+    /// Everything within the range is there. With a memory limit the range may have been cut: what did not fit
+    /// is not counted.
     Ready,
-    /// Everything is there but the chunks that failed.
-    Failed {
-        chunks: u32,
-    },
+    /// Everything is there but the chunks that failed, and those the source is inside that do not fit into the
+    /// memory limit. The latter are tried again when something leaves or moves.
+    Failed { chunks: u32 },
 }
 
 /// What becomes of the records of a tag that is lowered.

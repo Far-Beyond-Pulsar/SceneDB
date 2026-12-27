@@ -60,14 +60,16 @@ impl Grid {
         if of.used.saturating_add(of.reserved).saturating_add(bytes) <= of.config.memory {
             return true;
         }
-        self.make_room(channel, bytes, Some(distance));
-        self.channels.at(channel).waits = true;
+        let fits = self.make_room(channel, bytes, Some(distance));
+        let of = self.channels.at(channel);
+        // No range is short enough to leave out what a source is in.
+        (of.waits, of.stuck) = (true, !fits && distance == 0.0);
         false
     }
 
     /// Let loose chunks leave until `more` bytes fit, but none that is about as near as `distance`. If they still
-    /// do not, the range ends before `distance`.
-    fn make_room(&mut self, channel: u8, more: u64, distance: Option<f64>) {
+    /// do not, the range ends before `distance`. Whether they fit once all that leaves has left.
+    fn make_room(&mut self, channel: u8, more: u64, distance: Option<f64>) -> bool {
         let of = self.channels.get(channel);
         let (scale, leave_at) = (of.scale, of.config.leave_at);
         let mut over = i128::from(of.used) + i128::from(of.reserved) + i128::from(more)
@@ -152,6 +154,7 @@ impl Grid {
             of.full = true;
             self.cut_range(channel);
         }
+        over <= 0
     }
 
     /// Send one chunk out for memory, and give its bytes.

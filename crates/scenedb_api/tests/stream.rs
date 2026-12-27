@@ -1139,6 +1139,27 @@ fn a_chunk_does_not_wait_for_the_room_of_one_that_stays() {
     assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
 }
 
+#[test]
+fn an_area_whose_chunk_never_fits_is_not_loading() {
+    let ground = solid(chunk([0; 3]));
+    let mut host = Host::with(&[ground]);
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(10));
+    host.look_from([5.0; 3]);
+    host.settle();
+    // The ground takes all there is, and the source is inside this one.
+    let mut house = chunk([0; 3]);
+    house.id.tag = Tag(1);
+    host.grid.add_chunks(&[house]);
+    host.settle();
+    assert_eq!(host.active(), BTreeSet::from([ground.id]));
+    assert_eq!(host.grid.area(SourceKey(0)), Area::Failed { chunks: 1 });
+    host.grid.set_channel(SCENERY, limited(20));
+    host.settle();
+    assert_eq!(host.active(), BTreeSet::from([ground.id, house.id]));
+    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
+}
+
 // --- Tags, checks and fixed chunks ----------------------------------------------------------------------------
 
 #[test]
