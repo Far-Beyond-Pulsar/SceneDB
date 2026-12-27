@@ -203,7 +203,7 @@ fn what_nobody_waits_for_any_more_does_not_cut_the_range() {
         host.settle();
         host.look_from([1e5; 3]);
         host.settle();
-        assert_eq!(host.places(), []);
+        assert!(host.places().is_empty(), "{:?}", host.places());
 
         host.look_from([5.0; 3]);
         host.now += Duration::from_millis(100);
@@ -222,7 +222,7 @@ fn what_nobody_waits_for_any_more_does_not_cut_the_range() {
 #[test]
 fn a_chunk_that_does_not_fit_keeps_no_other_source_waiting() {
     // Two rows, each with a chunk its source is inside and the next one: the first source's is further.
-    let far = |x| chunk([1_000 + x, 0, 0]);
+    let far = |x: i64| chunk([1_000 + x, 0, 0]);
     let mut host = Host::with(&[chunk([0; 3]), chunk([6, 0, 0]), far(0), far(5)]);
     host.bytes = 10;
     host.grid.set_channel(SCENERY, limited(20));
