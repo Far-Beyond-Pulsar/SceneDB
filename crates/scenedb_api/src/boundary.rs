@@ -79,6 +79,7 @@ pulsar_boundary::load! {
         pub snapshot_livenesssnapshot: crate::snapshot::LivenessSnapshotSnapshotFns,
         pub snapshot_revocationflag: crate::snapshot::RevocationFlagSnapshotFns,
         pub spatial_spatialcell: crate::spatial::SpatialCellSpatialFns,
+        pub stream_free: crate::stream::StreamFreeFns,
         #[cfg(feature = "reflection")]
         pub subsystem_subsystemregistry: crate::subsystem::SubsystemRegistrySubsystemFns,
         #[cfg(feature = "reflection")]

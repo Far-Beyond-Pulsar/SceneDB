@@ -276,6 +276,10 @@ harness = false
 name = "cells"
 harness = false
 
+[[bench]]
+name = "stream_grid"
+harness = false
+
 
 [[test]]
 name = "shared_gpu_mirror"

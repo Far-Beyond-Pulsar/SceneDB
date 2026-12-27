@@ -76,6 +76,7 @@ pub(crate) static API: pulsar_scenedb::boundary::Api = pulsar_scenedb::boundary:
     snapshot_livenesssnapshot: crate::snapshot::API_SNAPSHOT_LIVENESSSNAPSHOT,
     snapshot_revocationflag: crate::snapshot::API_SNAPSHOT_REVOCATIONFLAG,
     spatial_spatialcell: crate::spatial::API_SPATIAL_SPATIALCELL,
+    stream_free: crate::stream::API_STREAM_FREE,
     #[cfg(feature = "reflection")]
     subsystem_subsystemregistry: crate::subsystem::API_SUBSYSTEM_SUBSYSTEMREGISTRY,
     #[cfg(feature = "reflection")]

@@ -147,6 +147,7 @@ pub mod schedule;
 pub mod simd;
 pub mod snapshot;
 pub mod spatial;
+pub mod stream;
 pub mod time;
 pub mod token;
 pub mod world;
