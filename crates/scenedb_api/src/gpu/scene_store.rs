@@ -1446,6 +1446,10 @@ pulsar_boundary::boundary! {
         /// (see [`FlushedRows`]). `None` unless `key` is a dirty-tracked column
         /// that has flushed.
         pub fn flushed_rows(&self, key: BufferKey) -> Option<FlushedRows>;
+        /// Gives `visit` the current values of `rows` of `key`'s column, as bytes, in
+        /// order and up to its last row: the CPU-side shadow, no GPU access. False when
+        /// `key` is no dirty-tracked column. `visit` must not write to the column.
+        pub fn visit_rows(&self, key: BufferKey, rows: std::ops::Range<u32>, visit: &mut dyn FnMut(u32, &[u8])) -> bool;
         /// The `BufferKey` a `ComponentId` was registered under, if any — lets
         /// callers learn which shared (or auto-generated) buffer a column aliases,
         /// and lets [`Self::register_cell`] deduplicate warm-up across aliases.

@@ -126,6 +126,8 @@ pub(crate) trait SceneGpuStoreGpuSceneStoreImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_flushed_rows(&self, key: BufferKey) -> Option<FlushedRows>;
     #[allow(dead_code, clippy::all)]
+    fn imp_visit_rows(&self, key: BufferKey, rows: std::ops::Range<u32>, visit: &mut dyn FnMut(u32, &[u8])) -> bool;
+    #[allow(dead_code, clippy::all)]
     fn imp_buffer_key_for(&self, id: ComponentId) -> Option<BufferKey>;
     #[allow(dead_code, clippy::all)]
     fn imp_mark_column_dirty(&self, id: CellId, component_id: ComponentId, row: u32);
@@ -476,6 +478,19 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
         match &owners.get(&key)?.kind {
             SharedKind::DirtyTracked(b) => b.flushed_rows(),
             _ => None,
+        }
+    }
+
+    /// Gives `visit` the current values of `rows` of `key`'s column (see
+    /// `SceneGpuStore::visit_rows`).
+     fn imp_visit_rows(&self, key: BufferKey, rows: std::ops::Range<u32>, visit: &mut dyn FnMut(u32, &[u8])) -> bool {
+        let owners = self.owners.read().expect("SceneGpuStore owners lock poisoned");
+        match owners.get(&key).map(|owner| &owner.kind) {
+            Some(SharedKind::DirtyTracked(b)) => {
+                b.visit_rows(rows, visit);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -2325,6 +2340,7 @@ pub(crate) const API_GPU_SCENE_STORE_SCENEGPUSTORE: pulsar_scenedb::gpu::scene_s
     resolve_buffer: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_resolve_buffer,
     resolve_buffer_handle: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_resolve_buffer_handle,
     flushed_rows: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_flushed_rows,
+    visit_rows: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_visit_rows,
     buffer_key_for: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_buffer_key_for,
     mark_column_dirty: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_mark_column_dirty,
     generation_write_count: <SceneGpuStore as SceneGpuStoreGpuSceneStoreImpl>::imp_generation_write_count,

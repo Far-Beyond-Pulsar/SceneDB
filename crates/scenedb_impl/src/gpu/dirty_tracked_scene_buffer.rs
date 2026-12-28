@@ -376,6 +376,7 @@ mod tests {
         let words = readback(&device, &queue, &first.buffer, 4 * 4);
         let words: Vec<u32> = words.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
         assert_eq!(words, vec![3, 3, 17, 40]);
+        assert_eq!(first.rows.as_deref(), Some(&[3, 17, 40][..]), "the CPU has the same list");
 
         // An empty flush changes nothing; the next real one replaces the list.
         flush(&buf, &device, &queue);
@@ -387,6 +388,23 @@ mod tests {
         let words = readback(&device, &queue, &second.buffer, 2 * 4);
         let words: Vec<u32> = words.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
         assert_eq!(words, vec![1, 9]);
+        assert_eq!(second.rows.as_deref(), Some(&[9][..]));
+        assert_eq!(first.rows.as_deref(), Some(&[3, 17, 40][..]), "a list held on to stays that flush's");
+    }
+
+    #[test]
+    fn rows_are_visited_in_order_up_to_the_end() {
+        use super::super::dirty_tracked_scene_buffer::DirtyTrackedGpuBufferDispatch;
+        let (device, _queue) = test_device();
+        let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(device, "test", 4);
+        for row in 0..4 {
+            buf.mark_dirty(row, 10 + row);
+        }
+        let mut seen = Vec::new();
+        buf.visit_rows(1..9, &mut |row, bytes| {
+            seen.push((row, u32::from_ne_bytes(bytes.try_into().unwrap())));
+        });
+        assert_eq!(seen, vec![(1, 11), (2, 12), (3, 13)], "what a flush has yet to upload included");
     }
 
     #[test]

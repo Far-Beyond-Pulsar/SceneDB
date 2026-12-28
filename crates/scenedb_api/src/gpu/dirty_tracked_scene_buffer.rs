@@ -130,7 +130,8 @@ impl<T: Copy> ShadowRow<T> {
     /// The rows the last non-empty flush wrote, as `[count, row0, row1, ..]`
     /// (see [`FlushedRows`]); kept so GPU consumers can visit only those rows.
     #[doc(hidden)] pub flushed: DynamicGpuBuffer<u32>,
-    #[doc(hidden)] pub flushed_count: u32,
+    /// The same rows on the CPU.
+    #[doc(hidden)] pub flushed_rows: Arc<[u32]>,
     #[doc(hidden)] pub flush_sequence: u64,
     /// Set by every mark, cleared by the flush that uploads them: what lets
     /// an idle column's flush return without the write lock or a mask scan.
@@ -175,11 +176,16 @@ impl<T: Pod> DirtyTrackedState<T> {
 /// every write since, and any other gap (or a reallocation of the data
 /// buffer, see [`DirtyTrackedSceneBuffer::epoch`]) means it must treat every
 /// row as changed. The buffer is overwritten by the next non-empty flush.
+///
+/// `rows` is the same list for a consumer on the CPU, ascending: whether
+/// anything it depends on is among them decides if there is GPU work at all.
+/// `None` for a list built on the GPU.
 #[derive(Clone, Debug)]
 pub struct FlushedRows {
     pub buffer: wgpu::Buffer,
     pub count: u32,
     pub sequence: u64,
+    pub rows: Option<Arc<[u32]>>,
 }
 
 /// Grows `state.shadow`/`state.dirty` (pure CPU, no GPU work) to cover
@@ -285,6 +291,9 @@ pub trait DirtyTrackedGpuBufferDispatch: Send + Sync {
     /// downcast to.
     fn read_row_bytes(&self, row: u32) -> Option<Vec<u8>>;
 
+    /// Gives `visit` the CPU-side shadow's `rows`, in order, up to its end.
+    fn visit_rows(&self, rows: std::ops::Range<u32>, visit: &mut dyn FnMut(u32, &[u8]));
+
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
@@ -320,7 +329,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
                 // must be > 0). Grows to whatever a flush actually needs, same as
                 // every other lazily-grown buffer in this crate.
                 flushed: DynamicGpuBuffer::new(&device, &format!("{label}-flushed-rows"), 1),
-                flushed_count: 0,
+                flushed_rows: Arc::new([]),
                 flush_sequence: 0,
                 pending: Default::default(),
             }),
@@ -500,7 +509,7 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
             batch.push(&dirty_rows, |row| shadow[row as usize].get(), buf.buffer(), flushed.buffer());
             SyncStats { ranges: 1, bytes: u64::from(count) * std::mem::size_of::<T>() as u64 }
         };
-        state.flushed_count = count;
+        state.flushed_rows = dirty_rows.into();
         state.flush_sequence += 1;
         state.dirty.clear_all();
         *state.pending.get_mut() = false;
@@ -512,8 +521,9 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedSceneBuffer<T> {
         let state = self.state.read().expect("DirtyTrackedSceneBuffer lock poisoned");
         (state.flush_sequence > 0).then(|| FlushedRows {
             buffer: state.flushed.buffer().clone(),
-            count: state.flushed_count,
+            count: state.flushed_rows.len() as u32,
             sequence: state.flush_sequence,
+            rows: Some(state.flushed_rows.clone()),
         })
     }
 
@@ -604,6 +614,14 @@ impl<T: Pod + Send + Sync + 'static> DirtyTrackedGpuBufferDispatch for DirtyTrac
             std::slice::from_raw_parts(&value as *const T as *const u8, std::mem::size_of::<T>())
         };
         Some(bytes.to_vec())
+    }
+
+    fn visit_rows(&self, rows: std::ops::Range<u32>, visit: &mut dyn FnMut(u32, &[u8])) {
+        let state = self.state.read().expect("DirtyTrackedSceneBuffer lock poisoned");
+        let end = rows.end.min(state.shadow.len() as u32);
+        for row in rows.start..end {
+            visit(row, super::as_bytes(&[state.shadow[row as usize].get()]));
+        }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
