@@ -18,11 +18,13 @@ const LEAST: f64 = 0.05;
 const UNDER: f64 = 1.0 - 1e-9;
 
 impl Grid {
-    /// The bytes a chunk will take, as far as one can tell.
+    /// The bytes a chunk will take, as far as one can tell. One of unknown size is never expected to take more
+    /// than the limit: it is tried when it is alone, and its size is known then.
     pub(super) fn expected(&self, chunk: u32) -> u64 {
         let node = &self.nodes[chunk as usize];
+        let channel = self.channels.get(node.channel);
         match node.bytes {
-            0 => self.channels.get(node.channel).typical as u64,
+            0 => (channel.typical as u64).min(channel.config.memory),
             bytes => bytes,
         }
     }

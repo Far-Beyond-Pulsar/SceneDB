@@ -185,6 +185,20 @@ fn a_chunk_that_takes_more_in_the_world_does_not_come_and_go() {
 }
 
 #[test]
+fn a_chunk_of_unknown_size_is_tried_though_the_usual_one_does_not_fit() {
+    let mut host = Host::with(&row(0..1));
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(7));
+    host.look_from([5.0; 3]);
+    host.settle();
+    assert!(host.places().is_empty(), "{:?}", host.places());
+    host.bytes = 6;
+    host.grid.add_chunks(&row(0..1));
+    host.settle();
+    assert_eq!(host.places(), [0]);
+}
+
+#[test]
 fn what_is_solid_makes_room_once_it_was_left() {
     let mut chunks: Vec<Chunk> = row(0..20).into_iter().map(solid).collect();
     chunks.extend(row(1_000..1_020));
