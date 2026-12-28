@@ -1759,7 +1759,7 @@ impl WorldAssetsImpl for World {
         let Some(collect) = crate::handle_ledger::collect_fn_for(component) else {
             return false;
         };
-        if !self.imp_is_alive(entity) {
+        if !self.is_alive(entity) {
             return false;
         }
         let slot = &self.entity_slots[entity.index() as usize];

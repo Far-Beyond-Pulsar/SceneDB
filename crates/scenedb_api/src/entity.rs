@@ -76,6 +76,11 @@ impl fmt::Display for Entity {
 #[doc(hidden)] pub struct EntitySlot {
     pub generation: u32,
     pub archetype: crate::archetype::ArchetypeId,
-    /// `u32::MAX` while no entity occupies the slot.
+    /// [`EntitySlot::FREE_ROW`] while no entity occupies the slot.
     pub row: u32,
+}
+
+impl EntitySlot {
+    /// [`EntitySlot::row`] of a slot no entity occupies.
+    pub const FREE_ROW: u32 = u32::MAX;
 }
