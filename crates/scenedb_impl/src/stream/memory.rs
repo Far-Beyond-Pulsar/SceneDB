@@ -18,11 +18,13 @@ const LEAST: f64 = 0.05;
 const UNDER: f64 = 1.0 - 1e-9;
 
 impl Grid {
-    /// The bytes a chunk will take, as far as one can tell.
+    /// The bytes a chunk will take, as far as one can tell. One of unknown size is never expected to take more
+    /// than the limit: it is tried when it is alone, and its size is known then.
     pub(super) fn expected(&self, chunk: u32) -> u64 {
         let node = &self.nodes[chunk as usize];
+        let channel = self.channels.get(node.channel);
         match node.bytes {
-            0 => self.channels.get(node.channel).typical as u64,
+            0 => (channel.typical as u64).min(channel.config.memory),
             bytes => bytes,
         }
     }
@@ -30,6 +32,8 @@ impl Grid {
     pub(super) fn set_bytes(&mut self, chunk: u32, before: u64, now: u64) {
         let node = &mut self.nodes[chunk as usize];
         node.bytes = now;
+        let took = &mut self.took[node.loaded_at as usize];
+        *took = now.max(*took);
         let channel = node.channel;
         let of = self.channels.at(channel);
         of.used = of.used - before + now;
@@ -46,6 +50,17 @@ impl Grid {
         if self.channels.get(channel).used > self.channels.get(channel).config.memory {
             self.make_room(channel, 0, None);
         }
+    }
+
+    /// Before the grid rests: what was to leave for memory may have stayed since, because a source wants it again,
+    /// and what had an open order was passed over. Whether more leaves for it now.
+    pub(super) fn press_again(&mut self) -> bool {
+        let leaving = |grid: &Self| grid.stays.len() + grid.release.len();
+        let before = leaving(self);
+        for channel in 0..self.channels.0.len() {
+            self.press(channel as u8);
+        }
+        leaving(self) > before
     }
 
     /// Whether `chunk`, that a source wants at `distance`, can be prepared now. If not, either something is
@@ -226,5 +241,53 @@ impl Grid {
             self.any_dirty = true;
         }
         grew
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is solid is over the limit by itself, so nothing can be done about it.
+    #[test]
+    fn a_grid_at_rest_does_not_go_through_what_is_loaded() {
+        let mut grid = Grid::new();
+        let bounds = Box3 {
+            min: [0.0; 3],
+            max: [1.0; 3],
+        };
+        let config = ChannelConfig {
+            memory: 1,
+            ..Default::default()
+        };
+        grid.set_channel(Channel(0), config);
+        grid.add_chunks(&[Chunk {
+            id: ChunkId {
+                frame: FrameKey(1),
+                channel: Channel(0),
+                tag: Tag(0),
+                size: ChunkId::FIXED,
+                place: [0; 3],
+            },
+            bounds,
+            solid: Some(bounds),
+            baseline: 0,
+        }]);
+        let now = Duration::from_secs(1);
+        while let Some(order) = grid.next(now) {
+            grid.report(order, Outcome::Done { bytes: 10 }, Duration::ZERO);
+        }
+        assert_eq!(grid.memory(Channel(0)), 10);
+        // Going through them clears this list.
+        grid.scratch.distance = vec![0.5; 3];
+        assert_eq!(grid.next(now), None);
+        assert_eq!(grid.scratch.distance, [0.5; 3]);
+        // It looks again once something changed.
+        let more = ChannelConfig {
+            memory: 2,
+            ..config
+        };
+        grid.set_channel(Channel(0), more);
+        assert_eq!(grid.scratch.distance.len(), 1);
     }
 }

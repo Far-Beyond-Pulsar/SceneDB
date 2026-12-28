@@ -242,7 +242,7 @@ if grid.has_work() {
 - **Cost.** A search looks up the tiles near a source and nothing else, and a grid at rest answers `has_work` from a few flags. `cargo bench -p scenedb_api --bench stream_grid` measures both.
 - **Bodies.** The solid chunks around `Body`s come before everything else and never leave for memory. `missing_ground` says what a body must not be stepped across yet.
 - **Leaving** is an event at least one step before a chunk is taken out. Events are a ring with a cursor for each reader.
-- **Records** hold what play changed of a chunk, as bytes, with a version and one writer (`set_authority`).
+- **Records** hold what play changed of a chunk, as bytes, with a version and one writer (`set_authority`). They can be listed (`visit_records`, `visit_records_in` a region) and have a memory limit (`set_record_limit`), over which a new one is refused and none is lost. The module documentation says how versions outlast a crash and how a region is handed over.
 
 ### The archetype ECS: `World`
 

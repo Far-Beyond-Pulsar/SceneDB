@@ -45,6 +45,31 @@
 //! path. What it holds may stick out of its cell. Chunks are found by hashing their place, so a search costs
 //! what is near, whatever the size of the world.
 //!
+//! # Records
+//!
+//! What play changed of a chunk is a [`ChunkRecord`], kept under the chunk's whole id, its frame too, whether or
+//! not the chunk is known. One process decides about a chunk ([`StreamGrid::set_authority`]) and writes its record
+//! with [`StreamGrid::put_record`]; the others have a copy ([`StreamGrid::receive_record`]) and take only a newer one.
+//!
+//! **Versions.** The high 24 bits of a version are the *epoch*, the low 40 bits count within it
+//! ([`ChunkRecord::first_version`]). A process that comes back after a crash may have older records than it told
+//! others about, and they would ignore what it says from there on. So whenever it opens its store it takes a new
+//! epoch, one more than the highest it has kept or received, stores that before it tells anyone anything, and gives
+//! every record it puts the first version of its epoch. [`StreamGrid::put_record`] counts on from there, and from a
+//! version received from an owner before it.
+//!
+//! **Handing over a region.** A record that was taken out or dropped has no version any more, and the next one could
+//! get a version that others have seen already. So the old owner never takes records out for it:
+//!
+//! 1. It sends a copy of every record of the region ([`StreamGrid::visit_records_in`]) while it still decides.
+//! 2. It stops deciding (`set_authority(frame, region, false)`) and sends the ones that changed since. Its records
+//!    stay, as copies.
+//! 3. The new owner receives them, and only then decides (`set_authority(frame, region, true)`). What it puts is
+//!    newer than anything the old one said.
+//!
+//! **Memory.** [`StreamGrid::set_record_limit`] bounds what records take. No record is ever dropped for it: one that
+//! does not fit is refused, and the host keeps what changed in the world, or asks for the record again later.
+//!
 //! Notes on exactness: a source or a frame that moved less than a sixteenth of a frame's smallest cell changes
 //! nothing there. Every pose must be finite.
 
@@ -219,7 +244,8 @@ pub enum Outcome {
     /// There is more of it to do: [`StreamGrid::next`] gives the order again. A `Prepare` that is still being
     /// read is not reported at all.
     More,
-    /// It is done, and the chunk takes this many bytes of memory now.
+    /// It is done, and the chunk takes this many bytes of memory now. The most it took is expected of it the next
+    /// time, until it is in the world again or added again.
     Done { bytes: u64 },
     /// It could not be done, and what was begun is undone. The chunk is not tried again until nothing has
     /// wanted it, or it is added again. A `Deactivate` or `Release` that failed counts as done.
@@ -233,11 +259,10 @@ pub enum Area {
     Unknown,
     /// This many chunks are still to come.
     Loading { left: u32 },
-    /// Everything within the range is there. With a memory limit the range may have been cut: what did not fit
-    /// is not counted.
+    /// Everything it wants is there. What does not fit into the memory limit of its channel is not wanted, even if
+    /// the source is inside it. It is tried again when something leaves or moves, and then the area may load again.
     Ready,
-    /// Everything is there but the chunks that failed, and those the source is inside that do not fit into the
-    /// memory limit. The latter are tried again when something leaves or moves.
+    /// Everything is there but the chunks that failed. One that does not fit into the memory limit did not fail.
     Failed { chunks: u32 },
 }
 
@@ -250,14 +275,37 @@ pub enum Keep {
     Nothing,
 }
 
-/// What play changed of a chunk, as bytes only the host understands.
+/// What play changed of a chunk, as bytes only the host understands. See [Records](self#records).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkRecord {
     /// The baseline it was made against.
     pub baseline: u64,
-    /// The higher one is the newer one.
+    /// The higher one is the newer one. An epoch and a count within it.
     pub version: u64,
     pub bytes: Arc<[u8]>,
+}
+
+impl ChunkRecord {
+    /// The low bits of a version, which count within an epoch. The other 24 are the epoch: one a second lasts for
+    /// half a year, and a trillion changes fit into each.
+    pub const COUNT_BITS: u32 = 40;
+    /// The last epoch there is.
+    pub const LAST_EPOCH: u32 = (1 << (u64::BITS - Self::COUNT_BITS)) - 1;
+
+    /// The lowest version of `epoch`, or of the last one there is.
+    pub const fn first_version(epoch: u32) -> u64 {
+        let epoch = if epoch > Self::LAST_EPOCH {
+            Self::LAST_EPOCH
+        } else {
+            epoch
+        };
+        (epoch as u64) << Self::COUNT_BITS
+    }
+
+    /// The epoch of its version.
+    pub const fn epoch(&self) -> u32 {
+        (self.version >> Self::COUNT_BITS) as u32
+    }
 }
 
 /// What happened to a chunk.
@@ -313,17 +361,28 @@ impl fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
-/// The chunk is another process's to change.
+/// Why a record was refused. The one that was there is as it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NotMine;
+pub enum RecordRefused {
+    /// The chunk is another process's to change.
+    NotMine,
+    /// The record that is here has this version or a higher one.
+    NotNewer,
+    /// It does not fit into the limit ([`StreamGrid::set_record_limit`]).
+    Full,
+}
 
-impl fmt::Display for NotMine {
+impl fmt::Display for RecordRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the chunk is another process's to change")
+        f.write_str(match self {
+            RecordRefused::NotMine => "the chunk is another process's to change",
+            RecordRefused::NotNewer => "the record that is here is as new or newer",
+            RecordRefused::Full => "the records take all the memory they may",
+        })
     }
 }
 
-impl std::error::Error for NotMine {}
+impl std::error::Error for RecordRefused {}
 
 /// Whether a chunk is really ready, whatever the host reported: its navmesh or its colliders, say.
 pub type ReadyCheck = Box<dyn Fn(ChunkId) -> bool + Send + Sync>;
@@ -370,10 +429,20 @@ pub trait StreamGridOps: Send + Sync {
     fn read_events(&self, cursor: &mut EventCursor, out: &mut Vec<ChunkEvent>) -> ChangeRead;
     fn set_authority(&mut self, frame: FrameKey, within: Box3, mine: bool);
     fn is_mine(&self, chunk: ChunkId) -> bool;
-    fn put_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), NotMine>;
-    fn receive_record(&mut self, chunk: ChunkId, record: ChunkRecord);
+    fn put_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), RecordRefused>;
+    fn receive_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), RecordRefused>;
     fn take_record(&mut self, chunk: ChunkId) -> Option<ChunkRecord>;
     fn record(&self, chunk: ChunkId) -> Option<&ChunkRecord>;
+    fn visit_records(&self, each: &mut dyn FnMut(ChunkId, &ChunkRecord));
+    fn visit_records_in(
+        &self,
+        frame: FrameKey,
+        within: Box3,
+        each: &mut dyn FnMut(ChunkId, &ChunkRecord),
+    );
+    fn drop_records(&mut self, frame: FrameKey, within: Box3) -> usize;
+    fn record_bytes(&self) -> u64;
+    fn set_record_limit(&mut self, bytes: u64);
 }
 
 pulsar_boundary::boundary! {
@@ -428,7 +497,8 @@ impl StreamGrid {
         self.0.remove_frame(key)
     }
 
-    /// Add chunks. One that is there already gets the new boxes and baseline, and is tried again if it failed.
+    /// Add chunks. One that is there already gets the new boxes and baseline, and is tried again if it failed. What
+    /// it took is forgotten: add one whose content got smaller again, or it stays out while the old one does not fit.
     pub fn add_chunks(&mut self, chunks: &[Chunk]) {
         self.0.add_chunks(chunks)
     }
@@ -549,18 +619,23 @@ impl StreamGrid {
     }
 
     /// Keep what play here changed. A record whose version is not higher than the one it replaces gets the next
-    /// version.
-    pub fn put_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), NotMine> {
+    /// version. The host gives it the first version of its epoch (see [Records](self#records)).
+    pub fn put_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), RecordRefused> {
         self.0.put_record(chunk, record)
     }
 
-    /// Keep what the process that decides says of a chunk. It is ignored unless its version is higher than the
-    /// one here.
-    pub fn receive_record(&mut self, chunk: ChunkId, record: ChunkRecord) {
+    /// Keep what the process that decides says of a chunk. It is refused unless its version is higher than the
+    /// one here. After [`RecordRefused::Full`] the older one, if any, is still here, and its version says so.
+    pub fn receive_record(
+        &mut self,
+        chunk: ChunkId,
+        record: ChunkRecord,
+    ) -> Result<(), RecordRefused> {
         self.0.receive_record(chunk, record)
     }
 
-    /// Take a record out, for a parcel.
+    /// Take a record out and forget it, its version too: for a chunk that is as authored again and that nobody was
+    /// told about. Never for a hand-over, which keeps the record as a copy (see [Records](self#records)).
     pub fn take_record(&mut self, chunk: ChunkId) -> Option<ChunkRecord> {
         self.0.take_record(chunk)
     }
@@ -568,5 +643,40 @@ impl StreamGrid {
     /// Records are kept whether or not their chunk is known.
     pub fn record(&self, chunk: ChunkId) -> Option<&ChunkRecord> {
         self.0.record(chunk)
+    }
+
+    /// Every record, one's own and copies, in no order.
+    pub fn visit_records(&self, each: &mut dyn FnMut(ChunkId, &ChunkRecord)) {
+        self.0.visit_records(each)
+    }
+
+    /// The records of the chunks whose cell has its centre in `within`, as [`set_authority`](Self::set_authority)
+    /// counts them, in no order. It goes through all records: for a hand-over, not for every step.
+    pub fn visit_records_in(
+        &self,
+        frame: FrameKey,
+        within: Box3,
+        each: &mut dyn FnMut(ChunkId, &ChunkRecord),
+    ) {
+        self.0.visit_records_in(frame, within, each)
+    }
+
+    /// Forget the records [`visit_records_in`](Self::visit_records_in) gives, their versions too, and give their
+    /// number. For copies: of what is too far away to matter, or of a process that lost its latest changes and tells
+    /// all of them again. Whose the chunks are to change stays as it is.
+    pub fn drop_records(&mut self, frame: FrameKey, within: Box3) -> usize {
+        self.0.drop_records(frame, within)
+    }
+
+    /// Bytes the records take: what is in them, and their places in the list.
+    pub fn record_bytes(&self) -> u64 {
+        self.0.record_bytes()
+    }
+
+    /// The most [`record_bytes`](Self::record_bytes) may become; `u64::MAX`, for no limit, until it is set. A record
+    /// that would need more is refused. One that takes no more than the one it replaces is always kept. A limit
+    /// below what there is drops nothing.
+    pub fn set_record_limit(&mut self, bytes: u64) {
+        self.0.set_record_limit(bytes)
     }
 }

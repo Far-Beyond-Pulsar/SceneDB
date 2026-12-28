@@ -124,6 +124,81 @@ fn solid_chunks_never_leave_for_memory() {
 }
 
 #[test]
+fn a_limit_that_falls_twice_at_once_is_kept() {
+    let mut host = Host::with(&row(2..4));
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(20));
+    host.look_from([5.0; 3]);
+    host.settle();
+    assert_eq!(host.places(), [2, 3]);
+    // Both leave for the first limit, and the source wants them again after the second one.
+    host.grid.set_channel(SCENERY, limited(5));
+    host.grid.set_channel(SCENERY, limited(0));
+    host.settle();
+    assert!(host.places().is_empty(), "{:?}", host.places());
+    assert_eq!(host.grid.memory(SCENERY), 0);
+}
+
+#[test]
+fn what_was_on_its_way_in_leaves_for_a_limit_that_fell() {
+    let mut host = Host::with(&row(2..3));
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(20));
+    host.look_from([5.0; 3]);
+    host.step(1);
+    let order = host.grid.next(host.now).unwrap();
+    assert!(matches!(order, Order::Activate(_)), "{order:?}");
+    host.grid.set_channel(SCENERY, limited(0));
+    let outcome = host.carry_out(order);
+    host.grid.report(order, outcome, Duration::ZERO);
+    host.settle();
+    assert!(host.places().is_empty(), "{:?}", host.places());
+    assert_eq!(host.grid.memory(SCENERY), 0);
+}
+
+#[test]
+fn a_chunk_that_takes_more_in_the_world_does_not_come_and_go() {
+    // The source is inside the first one, and near the second.
+    for place in [0, 2] {
+        let mut host = Host::with(&row(place..place + 1));
+        (host.bytes, host.ready_bytes) = (10, Some(5));
+        host.grid.set_channel(SCENERY, limited(7));
+        host.look_from([5.0; 3]);
+        host.settle();
+        assert!(host.places().is_empty(), "{place}");
+        assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
+        // It came once, as nobody could know, and is not tried again.
+        assert_eq!(host.orders.len(), 4, "{:?}", host.orders);
+        host.look_from([6.0, 5.0, 5.0]);
+        host.settle();
+        assert_eq!(host.orders.len(), 4, "{:?}", host.orders);
+
+        // Its content is smaller now: nobody knows before it is added again.
+        host.bytes = 6;
+        host.settle();
+        assert!(host.places().is_empty(), "{place}");
+        host.grid.add_chunks(&row(place..place + 1));
+        host.settle();
+        assert_eq!(host.places(), [place]);
+        assert_eq!(host.grid.memory(SCENERY), 6);
+    }
+}
+
+#[test]
+fn a_chunk_of_unknown_size_is_tried_though_the_usual_one_does_not_fit() {
+    let mut host = Host::with(&row(0..1));
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(7));
+    host.look_from([5.0; 3]);
+    host.settle();
+    assert!(host.places().is_empty(), "{:?}", host.places());
+    host.bytes = 6;
+    host.grid.add_chunks(&row(0..1));
+    host.settle();
+    assert_eq!(host.places(), [0]);
+}
+
+#[test]
 fn what_is_solid_makes_room_once_it_was_left() {
     let mut chunks: Vec<Chunk> = row(0..20).into_iter().map(solid).collect();
     chunks.extend(row(1_000..1_020));
@@ -183,7 +258,7 @@ fn an_area_whose_chunk_never_fits_is_not_loading() {
     host.grid.add_chunks(&[house]);
     host.settle();
     assert_eq!(host.active(), BTreeSet::from([ground.id]));
-    assert_eq!(host.grid.area(SourceKey(0)), Area::Failed { chunks: 1 });
+    assert_eq!(host.grid.area(SourceKey(0)), Area::Ready);
     host.grid.set_channel(SCENERY, limited(20));
     host.settle();
     assert_eq!(host.active(), BTreeSet::from([ground.id, house.id]));
