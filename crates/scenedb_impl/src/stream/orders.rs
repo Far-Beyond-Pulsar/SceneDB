@@ -75,6 +75,8 @@ impl Grid {
             self.now = now;
             self.step += 1;
         }
+        // A grid at rest does not look at its limits each time it is asked.
+        let had_work = self.has_work();
         self.again = false;
         loop {
             self.refresh();
@@ -82,7 +84,7 @@ impl Grid {
                 self.work = true;
                 return Some(order);
             }
-            if self.press_again() {
+            if had_work && self.press_again() {
                 continue;
             }
             if !self.grow() {
@@ -513,6 +515,9 @@ impl Grid {
                     let node = &mut self.nodes[chunk as usize];
                     (node.state, node.since) = (ChunkState::Active, self.now);
                     let before = node.bytes;
+                    // What it took in the world before that says nothing any more.
+                    let at = self.nodes[chunk as usize].loaded_at;
+                    self.took[at as usize] = before;
                     self.set_bytes(chunk, before, bytes);
                     self.say(chunk, ChunkEventKind::Active);
                 }

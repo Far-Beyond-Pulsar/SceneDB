@@ -244,7 +244,8 @@ pub enum Outcome {
     /// There is more of it to do: [`StreamGrid::next`] gives the order again. A `Prepare` that is still being
     /// read is not reported at all.
     More,
-    /// It is done, and the chunk takes this many bytes of memory now.
+    /// It is done, and the chunk takes this many bytes of memory now. The most it took is expected of it the next
+    /// time, until it is in the world again or added again.
     Done { bytes: u64 },
     /// It could not be done, and what was begun is undone. The chunk is not tried again until nothing has
     /// wanted it, or it is added again. A `Deactivate` or `Release` that failed counts as done.
@@ -496,7 +497,8 @@ impl StreamGrid {
         self.0.remove_frame(key)
     }
 
-    /// Add chunks. One that is there already gets the new boxes and baseline, and is tried again if it failed.
+    /// Add chunks. One that is there already gets the new boxes and baseline, and is tried again if it failed. What
+    /// it took is forgotten: add one whose content got smaller again, or it stays out while the old one does not fit.
     pub fn add_chunks(&mut self, chunks: &[Chunk]) {
         self.0.add_chunks(chunks)
     }

@@ -78,6 +78,8 @@ pub struct Host {
     pub orders: Vec<Order>,
     pub fails: BTreeSet<ChunkId>,
     pub bytes: u64,
+    /// What a chunk takes that is not in the world, if that is something else.
+    pub ready_bytes: Option<u64>,
     /// The most memory that was used after an order.
     pub most: u64,
     pub cursor: EventCursor,
@@ -102,6 +104,7 @@ impl Host {
             orders: Vec::new(),
             fails: BTreeSet::new(),
             bytes: 1,
+            ready_bytes: None,
             most: 0,
             cursor,
         }
@@ -128,7 +131,10 @@ impl Host {
             return Outcome::Failed;
         }
         *has = to;
-        Outcome::Done { bytes: self.bytes }
+        let ready = self.ready_bytes.filter(|_| to != ChunkState::Active);
+        Outcome::Done {
+            bytes: ready.unwrap_or(self.bytes),
+        }
     }
 
     /// One step with at most `orders` orders.

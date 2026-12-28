@@ -30,6 +30,8 @@ impl Grid {
     pub(super) fn set_bytes(&mut self, chunk: u32, before: u64, now: u64) {
         let node = &mut self.nodes[chunk as usize];
         node.bytes = now;
+        let took = &mut self.took[node.loaded_at as usize];
+        *took = now.max(*took);
         let channel = node.channel;
         let of = self.channels.at(channel);
         of.used = of.used - before + now;
@@ -237,5 +239,53 @@ impl Grid {
             self.any_dirty = true;
         }
         grew
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is solid is over the limit by itself, so nothing can be done about it.
+    #[test]
+    fn a_grid_at_rest_does_not_go_through_what_is_loaded() {
+        let mut grid = Grid::new();
+        let bounds = Box3 {
+            min: [0.0; 3],
+            max: [1.0; 3],
+        };
+        let config = ChannelConfig {
+            memory: 1,
+            ..Default::default()
+        };
+        grid.set_channel(Channel(0), config);
+        grid.add_chunks(&[Chunk {
+            id: ChunkId {
+                frame: FrameKey(1),
+                channel: Channel(0),
+                tag: Tag(0),
+                size: ChunkId::FIXED,
+                place: [0; 3],
+            },
+            bounds,
+            solid: Some(bounds),
+            baseline: 0,
+        }]);
+        let now = Duration::from_secs(1);
+        while let Some(order) = grid.next(now) {
+            grid.report(order, Outcome::Done { bytes: 10 }, Duration::ZERO);
+        }
+        assert_eq!(grid.memory(Channel(0)), 10);
+        // Going through them clears this list.
+        grid.scratch.distance = vec![0.5; 3];
+        assert_eq!(grid.next(now), None);
+        assert_eq!(grid.scratch.distance, [0.5; 3]);
+        // It looks again once something changed.
+        let more = ChannelConfig {
+            memory: 2,
+            ..config
+        };
+        grid.set_channel(Channel(0), more);
+        assert_eq!(grid.scratch.distance.len(), 1);
     }
 }

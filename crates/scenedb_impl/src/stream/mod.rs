@@ -85,7 +85,8 @@ struct Node {
     /// Where it is in [`Grid::loaded`], or [`NONE`].
     loaded_at: u32,
     baseline: u64,
-    /// What it takes, or took when it was in memory last.
+    /// What it takes. While it is out, the most it took when it was in the world last, or since: it may take less
+    /// when it is only ready, and would come and go if that were expected.
     bytes: u64,
     /// When it came to its state.
     since: u64,
@@ -190,6 +191,8 @@ struct Grid {
     free_solids: Vec<u32>,
     /// Every chunk that is not out or has an open order.
     loaded: Vec<u32>,
+    /// What each of those will be expected to take once it is out.
+    took: Vec<u64>,
     fixed: Vec<u32>,
     tags: AHashMap<Tag, (ChunkState, Keep)>,
 
@@ -261,6 +264,7 @@ impl Grid {
             solids: Vec::new(),
             free_solids: Vec::new(),
             loaded: Vec::new(),
+            took: Vec::new(),
             fixed: Vec::new(),
             tags: AHashMap::new(),
             sources: Vec::new(),
@@ -418,6 +422,7 @@ impl Grid {
         if node.loaded_at == NONE {
             node.loaded_at = self.loaded.len() as u32;
             self.loaded.push(chunk);
+            self.took.push(node.bytes);
         }
     }
 
@@ -425,6 +430,7 @@ impl Grid {
         let at = std::mem::replace(&mut self.nodes[chunk as usize].loaded_at, NONE);
         if at != NONE {
             self.loaded.swap_remove(at as usize);
+            self.nodes[chunk as usize].bytes = self.took.swap_remove(at as usize);
             if let Some(&moved) = self.loaded.get(at as usize) {
                 self.nodes[moved as usize].loaded_at = at;
             }
@@ -491,6 +497,13 @@ impl Grid {
                 node.flags &= !(REMOVED | FAILED);
                 node.bounds = bounds;
                 node.baseline = chunk.baseline;
+                // It may take something else now, and fit.
+                match self.took.get_mut(node.loaded_at as usize) {
+                    Some(took) => *took = 0,
+                    None => node.bytes = 0,
+                }
+                let of = self.channels.at(id.channel.0);
+                (of.full, of.waits) = (false, false);
                 at
             }
             None => {
