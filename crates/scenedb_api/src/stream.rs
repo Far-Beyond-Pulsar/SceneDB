@@ -80,6 +80,7 @@ use std::time::Duration;
 use crate::change_journal::ChangeRead;
 
 /// Events that are kept for readers. One who falls further behind has to look at everything again.
+/// A guess: several chunks are said to come or go in a step, so it holds many steps, in less than 1 MB.
 pub const EVENT_CAPACITY: usize = 1 << 14;
 /// The largest number of a channel a source can ask for, plus one.
 pub const MAX_CHANNELS: u8 = 64;
@@ -173,7 +174,7 @@ pub struct ChannelConfig {
     /// How long a chunk is active at least once nothing wants it.
     pub min_stay: Duration,
     /// Most bytes in memory; `u64::MAX` for no limit. Chunks with something solid and fixed ones count, but
-    /// never leave for it.
+    /// never leave for it. While some that nobody wants have yet to leave, their bytes may be on top of it.
     pub memory: u64,
 }
 

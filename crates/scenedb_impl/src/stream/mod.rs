@@ -119,7 +119,8 @@ struct ChannelState {
     scale: f64,
     /// Nothing more fits until something moves.
     full: bool,
-    /// The next loose chunk does not fit. None is prepared before something left or moved.
+    /// The next loose chunk does not fit. None is prepared before something left, moved, stays after all or was
+    /// read.
     waits: bool,
     /// While it `waits`: a source is inside that chunk, and what leaves does not make room enough.
     stuck: bool,
@@ -227,7 +228,8 @@ struct Grid {
     step: u64,
     /// Something changed since [`Grid::next`] had nothing to give.
     work: bool,
-    /// A ready check said no in this step, or a range may grow in the next one.
+    /// A ready check said no in this step, a range may grow in the next one, or a chunk whose room was waited for
+    /// stays.
     again: bool,
     /// What is wanted has to be gone through again.
     rescan: bool,
@@ -242,6 +244,7 @@ struct Scratch {
     views: Vec<search::View>,
     seen: Vec<(u32, space::V3, space::V3)>,
     needs: Vec<(u32, Need)>,
+    first: Vec<First>,
     distance: Vec<f64>,
     order: Vec<(f64, u32)>,
     furthest: Vec<(f64, u32)>,

@@ -2,16 +2,17 @@
 //!
 //! Over it, ready chunks that nothing wants to activate go first, the oldest of them first. Then the range of the
 //! loose chunks (nothing solid, not fixed) is cut until the furthest leave. The range grows back a little a step
-//! while there is clearly room. What did not fit is not tried again before something moves, so a grid at rest
-//! settles.
+//! while there is clearly room. What did not fit is not tried again before something moves, leaves, stays after all
+//! or was read, so a grid at rest settles.
 
 use super::*;
 
-/// The range grows back while less than this share of the memory is used.
+/// The range grows back while less than this share of the memory is used. A guess: some has to stay free, or the
+/// range would be cut again at once.
 const GROWS_BELOW: f64 = 7.0 / 8.0;
-/// By how much, a step.
+/// By how much, a step. A guess: from [`LEAST`] to the whole range in about thirty steps.
 const GROWS_BY: f64 = 1.1;
-/// The least it grows back to.
+/// The least it grows back to, because nothing times [`GROWS_BY`] stays nothing. The value is a guess.
 const LEAST: f64 = 0.05;
 /// Just inside or outside.
 const UNDER: f64 = 1.0 - 1e-9;
@@ -62,8 +63,10 @@ impl Grid {
         }
         let fits = self.make_room(channel, bytes, Some(distance));
         let of = self.channels.at(channel);
-        // No range is short enough to leave out what a source is in.
-        (of.waits, of.stuck) = (true, !fits && distance == 0.0);
+        // No range is short enough to leave out what a source is in. Any other that does not fit is out of the range
+        // by now, and a nearer one of another source may still find room.
+        let is_inside = distance == 0.0;
+        (of.waits, of.stuck) = (fits || is_inside, !fits && is_inside);
         false
     }
 
@@ -100,9 +103,17 @@ impl Grid {
             if node.channel != channel {
                 continue;
             }
-            let leaves = node.has(OPEN) && self.open[&chunk].takes_out();
+            // What nobody wants leaves in time, though not for memory if it is solid, nor before its order is done.
+            let leaves = node.has(OPEN) && self.open[&chunk].takes_out()
+                || node.holders == 0 && (node.has(OPEN) || !node.is_loose());
             if leaves || matches!(node.stage, Stage::Leaving | Stage::Release) {
-                over -= i128::from(node.bytes);
+                // What is being prepared takes no memory yet, but room is kept for it.
+                let bytes = if node.state == ChunkState::Out {
+                    self.open.get(&chunk).map_or(0, |open| open.reserved)
+                } else {
+                    node.bytes
+                };
+                over -= i128::from(bytes);
             } else if node.is_loose() && !node.has(OPEN) {
                 if node.holders == 0 {
                     // Nobody wants it: it leaves now instead of when it stayed long enough.

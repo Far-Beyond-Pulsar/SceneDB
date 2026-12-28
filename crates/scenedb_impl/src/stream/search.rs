@@ -396,6 +396,11 @@ impl Grid {
                 self.list_wanted(source, view);
             }
         }
+        self.list_first();
+    }
+
+    /// Go through what comes before the sources' chunks for what has to come yet.
+    fn list_first(&mut self) {
         self.first.clear();
         for at in 0..self.fixed.len() {
             self.ask_first(self.fixed[at], Need::Always);
@@ -406,6 +411,33 @@ impl Grid {
                 self.ask_first(chunk, need);
             }
         }
+        self.sort_first();
+    }
+
+    /// Leave each chunk in the list once, as the one that needs it most asks for it.
+    fn sort_first(&mut self) {
+        self.first
+            .sort_unstable_by_key(|first| (first.chunk, first.need));
+        self.first.dedup_by_key(|first| first.chunk);
+    }
+
+    /// Bodies need something else than when [`Grid::first`] was listed.
+    fn list_first_again(&mut self) {
+        let mut before = std::mem::take(&mut self.scratch.first);
+        before.clear();
+        before.extend_from_slice(&self.first);
+        self.list_first();
+        // A source passes over what is being prepared for a body, so it has to look again at what left the list.
+        let left = before.iter().any(|before| {
+            let listed = self
+                .first
+                .binary_search_by_key(&before.chunk, |first| first.chunk);
+            listed.is_err() && self.is_wanting(before.chunk)
+        });
+        if left {
+            (self.rescan, self.work) = (true, true);
+        }
+        self.scratch.first = before;
     }
 
     fn ask_first(&mut self, chunk: u32, need: Need) {
@@ -433,6 +465,10 @@ impl Grid {
     pub(super) fn follow_bodies(&mut self) {
         let moved = self.bodies_seen != self.frames.version;
         self.bodies_seen = self.frames.version;
+        // While something has yet to come, what bodies needed before has to go from the list. Otherwise it is empty,
+        // and looking at the bodies that changed is enough.
+        let is_listed = !self.first.is_empty();
+        let mut changed = self.known.len() > self.bodies.len();
         while self.known.len() > self.bodies.len() {
             let known = self.known.pop().expect("it is longer than the bodies");
             known
@@ -452,11 +488,20 @@ impl Grid {
             known.look(&self.ground(), &body);
             known.needs.iter().for_each(|(chunk, _)| self.hold(*chunk));
             before.iter().for_each(|(chunk, _)| self.let_go(*chunk));
-            for &(chunk, need) in &known.needs {
-                self.ask_first(chunk, need);
+            if !is_listed {
+                for &(chunk, need) in &known.needs {
+                    self.ask_first(chunk, need);
+                }
             }
+            // One that is pushed about over the same ground costs no new list.
+            changed |= before != known.needs;
             self.known[at] = known;
             self.scratch.needs = before;
+        }
+        if !is_listed {
+            self.sort_first();
+        } else if changed {
+            self.list_first_again();
         }
     }
 
