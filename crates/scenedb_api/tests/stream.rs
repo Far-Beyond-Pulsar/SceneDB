@@ -1445,12 +1445,19 @@ fn records_have_one_writer_and_rising_versions() {
         ..id(0)
     }));
 
-    assert_eq!(grid.put_record(id(0), record(9, "b")), Err(NotMine));
+    assert_eq!(
+        grid.put_record(id(0), record(9, "b")),
+        Err(RecordRefused::NotMine)
+    );
     assert_eq!(grid.record(id(0)), Some(&record(1, "a")));
     // The one that decides sends; what is late or came before is ignored.
-    grid.receive_record(id(0), record(4, "d"));
-    grid.receive_record(id(0), record(3, "c"));
-    grid.receive_record(id(0), record(4, "e"));
+    grid.receive_record(id(0), record(4, "d")).unwrap();
+    for old in [record(3, "c"), record(4, "e")] {
+        assert_eq!(
+            grid.receive_record(id(0), old),
+            Err(RecordRefused::NotNewer)
+        );
+    }
     assert_eq!(grid.record(id(0)), Some(&record(4, "d")));
 
     // The hand-over: the record is here, and only then the right to change it.

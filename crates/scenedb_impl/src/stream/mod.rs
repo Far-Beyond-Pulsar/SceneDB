@@ -938,7 +938,7 @@ impl StreamGridOps for Grid {
             .is_mine(&chunk, self.channels.side(chunk.channel.0, chunk.size))
     }
 
-    fn put_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), NotMine> {
+    fn put_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), RecordRefused> {
         let mine = self.is_mine(chunk);
         if mine && self.drops_records(chunk.tag) {
             return Ok(());
@@ -946,10 +946,11 @@ impl StreamGridOps for Grid {
         self.records.put(chunk, record, mine)
     }
 
-    fn receive_record(&mut self, chunk: ChunkId, record: ChunkRecord) {
-        if !self.drops_records(chunk.tag) {
-            self.records.receive(chunk, record)
+    fn receive_record(&mut self, chunk: ChunkId, record: ChunkRecord) -> Result<(), RecordRefused> {
+        if self.drops_records(chunk.tag) {
+            return Ok(());
         }
+        self.records.receive(chunk, record)
     }
 
     fn take_record(&mut self, chunk: ChunkId) -> Option<ChunkRecord> {
@@ -958,6 +959,34 @@ impl StreamGridOps for Grid {
 
     fn record(&self, chunk: ChunkId) -> Option<&ChunkRecord> {
         self.records.get(&chunk)
+    }
+
+    fn visit_records(&self, each: &mut dyn FnMut(ChunkId, &ChunkRecord)) {
+        self.records.visit(each)
+    }
+
+    fn visit_records_in(
+        &self,
+        frame: FrameKey,
+        within: Box3,
+        each: &mut dyn FnMut(ChunkId, &ChunkRecord),
+    ) {
+        let side = |chunk: &ChunkId| self.channels.side(chunk.channel.0, chunk.size);
+        self.records.visit_in(frame, &within, side, each)
+    }
+
+    fn drop_records(&mut self, frame: FrameKey, within: Box3) -> usize {
+        let channels = &self.channels;
+        let side = |chunk: &ChunkId| channels.side(chunk.channel.0, chunk.size);
+        self.records.drop_in(frame, &within, side)
+    }
+
+    fn record_bytes(&self) -> u64 {
+        self.records.bytes()
+    }
+
+    fn set_record_limit(&mut self, bytes: u64) {
+        self.records.set_limit(bytes)
     }
 }
 
