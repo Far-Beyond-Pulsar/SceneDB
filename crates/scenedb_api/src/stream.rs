@@ -55,6 +55,7 @@ use std::time::Duration;
 use crate::change_journal::ChangeRead;
 
 /// Events that are kept for readers. One who falls further behind has to look at everything again.
+/// A guess: several chunks are said to come or go in a step, so it holds many steps, in less than 1 MB.
 pub const EVENT_CAPACITY: usize = 1 << 14;
 /// The largest number of a channel a source can ask for, plus one.
 pub const MAX_CHANNELS: u8 = 64;
@@ -148,7 +149,7 @@ pub struct ChannelConfig {
     /// How long a chunk is active at least once nothing wants it.
     pub min_stay: Duration,
     /// Most bytes in memory; `u64::MAX` for no limit. Chunks with something solid and fixed ones count, but
-    /// never leave for it.
+    /// never leave for it. While some that nobody wants have yet to leave, their bytes may be on top of it.
     pub memory: u64,
 }
 
@@ -231,14 +232,13 @@ pub enum Area {
     /// The source is not known, or the grid has not looked at where it is now.
     Unknown,
     /// This many chunks are still to come.
-    Loading {
-        left: u32,
-    },
+    Loading { left: u32 },
+    /// Everything within the range is there. With a memory limit the range may have been cut: what did not fit
+    /// is not counted.
     Ready,
-    /// Everything is there but the chunks that failed.
-    Failed {
-        chunks: u32,
-    },
+    /// Everything is there but the chunks that failed, and those the source is inside that do not fit into the
+    /// memory limit. The latter are tried again when something leaves or moves.
+    Failed { chunks: u32 },
 }
 
 /// What becomes of the records of a tag that is lowered.

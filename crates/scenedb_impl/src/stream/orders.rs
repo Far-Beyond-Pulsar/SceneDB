@@ -6,15 +6,16 @@
 
 use super::*;
 
-/// Chunks being prepared, or ready and waiting for their turn, for one source.
+/// Chunks being prepared, or ready and waiting for their turn, for one source. A guess: enough to keep a disk busy,
+/// and few enough that a source that turns around does not wait for what it left.
 const AHEAD: usize = 8;
-/// Chunks being prepared for all sources.
+/// Chunks being prepared for all sources. A guess: as many as eight sources ask for.
 const PREPARING: u32 = 64;
-/// Orders for sources between two that take something out.
+/// Orders for sources between two that take something out. A guess: what comes in matters more than what leaves.
 const RUN: u32 = 4;
 /// Seconds an order counts at least, so that sources take turns while nothing was reported yet.
 const LEAST: f64 = 10e-6;
-/// What a new value weighs in an average of late.
+/// What a new value weighs in an average of late. A guess: one that is far off does not count for much.
 const LATEST: f64 = 0.2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,7 +33,8 @@ pub(super) struct Open {
     given: bool,
     source: Option<SourceKey>,
     at: u64,
-    reserved: u64,
+    /// Bytes that room is kept for while it is prepared.
+    pub reserved: u64,
 }
 
 impl Open {
@@ -382,7 +384,7 @@ impl Grid {
                 continue;
             }
             if !self.goes_inactive(node) {
-                self.nodes[chunk as usize].stage = Stage::None;
+                self.stay(chunk);
                 continue;
             }
             let at = self.may_leave(node);
@@ -404,7 +406,7 @@ impl Grid {
                 continue;
             }
             if !self.goes_inactive(node) {
-                self.nodes[chunk as usize].stage = Stage::None;
+                self.stay(chunk);
                 self.say(chunk, ChunkEventKind::Active);
                 continue;
             }
@@ -420,9 +422,17 @@ impl Grid {
             if self.goes_out(node) {
                 return Some(self.give(chunk, Kind::Release, None));
             }
-            self.nodes[chunk as usize].stage = Stage::None;
+            self.stay(chunk);
         }
         None
+    }
+
+    /// A chunk that was to leave is wanted again. Whoever waits for its room has to look for other room.
+    fn stay(&mut self, chunk: u32) {
+        let node = &mut self.nodes[chunk as usize];
+        node.stage = Stage::None;
+        let of = self.channels.at(node.channel);
+        self.again |= std::mem::take(&mut of.waits);
     }
 
     pub(super) fn take_report(&mut self, order: Order, outcome: Outcome, spent: Duration) {
@@ -470,6 +480,8 @@ impl Grid {
             Kind::Prepare => {
                 let of = self.channels.at(id.channel.0);
                 of.reserved -= reserved;
+                // It takes something else than what room was kept for, or stays though it was to leave.
+                of.waits = false;
                 let took = Duration::from_nanos(self.now - at).as_secs_f64();
                 of.usual += (took - of.usual) * LATEST;
                 match bytes {
@@ -483,17 +495,11 @@ impl Grid {
                         self.set_bytes(chunk, 0, bytes);
                         match source {
                             Some(source) if self.is_wanting(chunk) => self.wait(source, chunk),
-                            // The one that asked is gone. Others may want it.
-                            None => {
-                                self.rescan |=
-                                    asked_by.is_some() && self.nodes[chunk as usize].holders > 0
-                            }
+                            None => self.rescan |= self.is_passed_over(chunk, asked_by.is_some()),
                             _ => {}
                         }
                     }
                     None => {
-                        // What was kept room for is free again.
-                        of.waits = false;
                         self.fail(chunk);
                         self.unlist_loaded(chunk);
                     }
@@ -513,8 +519,10 @@ impl Grid {
                 let before = self.nodes[chunk as usize].bytes;
                 self.set_bytes(chunk, before, bytes.unwrap_or(before));
                 self.become_ready(chunk);
-                // Wanted again since it began to leave.
-                self.rescan |= self.is_wanting(chunk);
+                if self.is_wanting(chunk) {
+                    self.rescan = true;
+                    self.stay(chunk);
+                }
             }
             Kind::Release => {
                 let of = self.channels.at(id.channel.0);
@@ -529,6 +537,13 @@ impl Grid {
             }
         }
         self.settle(chunk);
+    }
+
+    /// Whether somebody holds a chunk that was prepared, and it is in no list: the source or body it was prepared
+    /// for is gone, and a search leaves out what is being prepared.
+    fn is_passed_over(&self, chunk: u32, for_a_source: bool) -> bool {
+        self.nodes[chunk as usize].holders > 0
+            && (for_a_source || !self.first.iter().any(|first| first.chunk == chunk))
     }
 
     fn become_ready(&mut self, chunk: u32) {
