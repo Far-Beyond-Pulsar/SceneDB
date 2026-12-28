@@ -121,6 +121,8 @@ struct ChannelState {
     full: bool,
     /// The next loose chunk does not fit. None is prepared before something left or moved.
     waits: bool,
+    /// While it `waits`: a source is inside that chunk, and what leaves does not make room enough.
+    stuck: bool,
     /// The step its range grew back in.
     grew: u64,
 }
@@ -137,6 +139,7 @@ impl ChannelState {
             scale: 1.0,
             full: false,
             waits: false,
+            stuck: false,
             grew: 0,
         }
     }

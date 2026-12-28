@@ -460,6 +460,14 @@ impl Grid {
         }
     }
 
+    /// Whether a chunk that a source is inside stays out because it does not fit into the memory limit. Others that
+    /// do not fit are out of the range by then.
+    fn is_left_out(&self, node: &Node) -> bool {
+        let of = self.channels.get(node.channel);
+        let is_out = node.state == ChunkState::Out && !node.has(OPEN);
+        is_out && node.is_loose() && of.waits && of.stuck
+    }
+
     pub(super) fn area_of(&self, source: SourceKey) -> Area {
         let Some(&at) = self.source_index.get(&source) else {
             return Area::Unknown;
@@ -476,7 +484,7 @@ impl Grid {
             let node = &self.nodes[chunk as usize];
             if node.has(FAILED) {
                 failed += 1;
-            } else if node.state < self.limit(node) {
+            } else if node.state < self.limit(node) && !self.is_left_out(node) {
                 left += 1;
             }
         };
