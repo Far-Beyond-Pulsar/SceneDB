@@ -1275,7 +1275,7 @@ impl ChangeTrackerReplicationImpl for ChangeTracker {
         let spawned = mem::take(&mut self.spawned)
             .into_iter()
             .map(|e| {
-                let blob = if world.imp_is_alive(e) {
+                let blob = if world.is_alive(e) {
                     let arch_id = world.entity_slots[e.index() as usize].archetype;
                     encode_archetype_key(&world.archetypes[arch_id.0 as usize].active_cids)
                 } else {

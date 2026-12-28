@@ -603,6 +603,46 @@ impl World {
         Some(removed_val)
     }
 
+    // Every read and write of a component asks these: one look each, so they
+    // are here and not across the table (`BOUNDARY.md`, D1).
+
+    /// Returns `true` if `entity` is still alive.
+    ///
+    /// Checks that the slot exists (index in bounds) and that the stored
+    /// generation matches the entity handle's generation, meaning the slot
+    /// hasn't been recycled since the handle was created.
+    #[inline]
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        // A free slot can carry the very generation a handle off the wire names, so the
+        // generation alone is not enough. The row mark sits in the same slot: no extra load.
+        let slot = self.entity_slots.get(entity.index() as usize);
+        slot.is_some_and(|s| s.generation == entity.generation() && s.row != EntitySlot::FREE_ROW)
+    }
+
+    /// Whether archetype `arch` has a column at `cid`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_column_id(arch: &Archetype, cid: ComponentId) -> bool {
+        Self::get_erased(arch, cid).is_some()
+    }
+
+    /// Get a mutable reference to the `ErasedColumn` at `cid` in `arch`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn get_erased_mut(
+        arch: &mut Archetype,
+        cid: ComponentId,
+    ) -> Option<&mut Box<dyn ErasedColumn>> {
+        arch.columns.get_mut(cid.0 as usize)?.as_mut()
+    }
+
+    /// Get a shared reference to the `ErasedColumn` at `cid` in `arch`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn get_erased(arch: &Archetype, cid: ComponentId) -> Option<&Box<dyn ErasedColumn>> {
+        arch.columns.get(cid.0 as usize)?.as_ref()
+    }
+
     /// Returns a shared reference to component `T` on `entity`, if present.
     #[inline]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
@@ -973,21 +1013,6 @@ pulsar_boundary::boundary! {
         /// `tracker`. Redundant with plain [`Self::despawn`] once a change
         /// tracker is attached — see [`Self::spawn_tracked`]'s doc for why.
         pub fn despawn_tracked(&mut self, entity: Entity, tracker: &mut ChangeTracker) -> bool;
-        /// Returns `true` if `entity` is still alive.
-        ///
-        /// Checks that the slot exists (index in bounds) and that the stored
-        /// generation matches the entity handle's generation â€” meaning the slot
-        /// hasn't been recycled since the handle was created.
-        pub fn is_alive(&self, entity: Entity) -> bool;
-        /// Fast path: check whether archetype `arch_id` has a column at `cid`.
-        #[doc(hidden)]
-        pub fn has_column_id(arch: &Archetype, cid: ComponentId) -> bool;
-        /// Get a mutable reference to the `ErasedColumn` at `cid` in `arch`.
-        #[doc(hidden)]
-        pub fn get_erased_mut(arch: &mut Archetype, cid: ComponentId) -> Option<&mut Box<dyn ErasedColumn>>;
-        /// Get a shared reference to the `ErasedColumn` at `cid` in `arch`.
-        #[doc(hidden)]
-        pub fn get_erased(arch: &Archetype, cid: ComponentId) -> Option<&Box<dyn ErasedColumn>>;
         /// Ensure the columns vec is large enough for `cid`, then set it.
         #[doc(hidden)]
         pub fn set_column(arch: &mut Archetype, cid: ComponentId, col: Box<dyn ErasedColumn>);

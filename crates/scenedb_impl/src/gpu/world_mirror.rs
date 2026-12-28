@@ -56,9 +56,8 @@
 //! registration mechanism `SubsystemRegistry`/`DynMethodRegistry` already
 //! use elsewhere in this crate/`pulsar_reflection`). [`World::insert_inner`]
 //! looks the registration up by the `ComponentId` it already computes for
-//! archetype indexing (no extra `TypeId` resolution) — a single `HashMap`
-//! lookup, paid only when a mirror is attached, same as `component_id::<T>()`
-//! itself already costs a thread-local scan on every insert regardless.
+//! archetype indexing (no extra `TypeId` resolution): one look at a table by
+//! that id, paid only when a mirror is attached.
 //! Not literally free, but the closest achievable without nightly
 //! `#[feature(specialization)]`, and correct — which the compile-time
 //! attempt, despite compiling cleanly with no errors or warnings pointing
@@ -71,7 +70,6 @@ use crate::component::ComponentId;
 use crate::runtime::AppendTable;
 use crate::gpu::scatter_write::ScatterBatch;
 use crate::gpu::{DirtyTrackedSceneBuffer, GpuColumnSet, SceneGpuStore, SyncStats, TextureStore};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -313,38 +311,22 @@ pub(crate) const API_GPU_WORLD_MIRROR_GPUMIRRORHANDLE: pulsar_scenedb::gpu::worl
 
 
 
-/// Every registration submitted for one component, in link order. A
-/// component may carry several: its own `#[gpu]` columns and any derived
-/// rows registered for it elsewhere (see [`write_derived_row`]). Each one
-/// runs on every write; none replaces another.
-fn group_by_component<R, F: Copy>(
-    registrations: impl Iterator<Item = R>,
-    entry: impl Fn(R) -> (ComponentId, F),
-) -> HashMap<ComponentId, Vec<F>> {
-    let mut map: HashMap<ComponentId, Vec<F>> = HashMap::new();
-    for registration in registrations {
-        let (id, f) = entry(registration);
-        map.entry(id).or_default().push(f);
-    }
-    map
-}
-
 /// This copy's dispatch, clear and release functions by component, each
-/// extended by attached copies' registrations (see `crate::runtime`).
+/// extended by attached copies' registrations (see `crate::runtime`). A
+/// component may have several: its own `#[gpu]` columns and any derived rows
+/// registered for it elsewhere (see [`write_derived_row`]). Each one runs on
+/// every write; none replaces another.
 static DISPATCH: AppendTable<DispatchFn> = AppendTable::new(|| {
-    group_by_component(pulsar_reflection::inventory::iter::<GpuMirrorRegistration>(), |r| {
-        ((r.component_id)(), r.dispatch)
-    })
+    let registered = pulsar_reflection::inventory::iter::<GpuMirrorRegistration>();
+    registered.map(|r| ((r.component_id)(), r.dispatch)).collect()
 });
 static CLEAR: AppendTable<ClearFn> = AppendTable::new(|| {
-    group_by_component(pulsar_reflection::inventory::iter::<GpuClearRegistration>(), |r| {
-        ((r.component_id)(), r.clear)
-    })
+    let registered = pulsar_reflection::inventory::iter::<GpuClearRegistration>();
+    registered.map(|r| ((r.component_id)(), r.clear)).collect()
 });
 static RELEASE: AppendTable<ReleaseFn> = AppendTable::new(|| {
-    group_by_component(pulsar_reflection::inventory::iter::<VarLenReleaseRegistration>(), |r| {
-        ((r.component_id)(), r.release)
-    })
+    let registered = pulsar_reflection::inventory::iter::<VarLenReleaseRegistration>();
+    registered.map(|r| ((r.component_id)(), r.release)).collect()
 });
 
 
@@ -386,7 +368,7 @@ pub(crate) fn extend(registrations: &GpuRegistrations) {
 /// `#[gpu]` field; a derived row registers another). `id` is expected to
 /// already be in hand — [`crate::world::World::insert_inner`] computes it
 /// via `component_id::<T>()` for archetype indexing regardless of GPU
-/// mirroring, so this adds exactly one `HashMap` lookup on top, not a
+/// mirroring, so this adds exactly one look at a table on top, not a
 /// second `TypeId` resolution. Callers run every function in the slice.
 #[inline]
 pub(crate) fn dispatch_for(id: ComponentId) -> Option<&'static [DispatchFn]> {

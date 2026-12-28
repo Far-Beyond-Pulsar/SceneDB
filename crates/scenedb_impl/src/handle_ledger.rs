@@ -70,7 +70,7 @@
 //! # Cost model
 //!
 //! - **`T` has no `HandleId`-typed fields**: `insert`/`remove`/`despawn`/
-//!   `get_mut` each pay one `HashMap` probe (`collect_fn_for`) that misses —
+//!   `get_mut` each pay one look at a table (`collect_fn_for`) that has nothing —
 //!   no allocation, no counting work. This is the same "absent means
 //!   absent" shape every optional `World` capability already established
 //!   (change tracker, change journals, GPU mirror), just without the extra
@@ -97,7 +97,6 @@ pub use pulsar_scenedb::handle_ledger::*;
 use crate::imps::*;
 use crate::component::ComponentId;
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 
 
@@ -117,11 +116,9 @@ use std::collections::HashMap;
 /// `crate::runtime`).
 static COLLECTORS: crate::runtime::AppendTable<CollectHandlesFn> =
     crate::runtime::AppendTable::new(|| {
-        let mut map: HashMap<ComponentId, Vec<CollectHandlesFn>> = HashMap::new();
-        for r in inventory::iter::<HandleLedgerRegistration>() {
-            map.entry((r.component_id)()).or_default().push(r.collect_from_value);
-        }
-        map
+        inventory::iter::<HandleLedgerRegistration>()
+            .map(|r| ((r.component_id)(), r.collect_from_value))
+            .collect()
     });
 
 pub(crate) fn own_collect_fn_for(id: ComponentId) -> Option<CollectHandlesFn> {
@@ -137,8 +134,8 @@ pub(crate) fn extend(registrations: &[&'static HandleLedgerRegistration]) {
 /// generated one (i.e. the struct has ≥1 `HandleId`-typed field, or, from
 /// the content-dedup feature onward, ≥1 `content_id = "..."`-linked `Vec<T>`
 /// field — see `gpu::interned_pool`'s doc). Callers have `cid` in hand
-/// already (archetype indexing computed it), so this is one `HashMap`
-/// probe, not a second `TypeId` resolution — mirrors
+/// already (archetype indexing computed it), so this is one look
+/// at a table, not a second `TypeId` resolution — mirrors
 /// `gpu::world_mirror::dispatch_for`'s cost shape exactly.
 #[inline]
 pub(crate) fn collect_fn_for(id: ComponentId) -> Option<CollectHandlesFn> {

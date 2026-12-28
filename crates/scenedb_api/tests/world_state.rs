@@ -29,8 +29,8 @@ const LISTED: &[(&str, usize, &str)] = &[
     ),
     (
         "component.rs",
-        2,
-        "CID_CACHE: per-copy TypeId -> ComponentId cache, filled from the runtime",
+        1,
+        "KNOWN_IDS: per-copy TypeId -> ComponentId table, filled from the runtime and read by the API",
     ),
     (
         "component_methods.rs",
