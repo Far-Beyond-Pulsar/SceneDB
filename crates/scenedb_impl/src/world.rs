@@ -3,7 +3,7 @@ pub use pulsar_scenedb::world::*;
 #[allow(unused_imports)]
 use crate::imps::*;
 use crate::archetype::{Archetype, ArchetypeId, ArchetypeKey};
-use crate::component::{Column, Component, ComponentId, ErasedColumn};
+use crate::component::{ComponentId, ErasedColumn};
 use crate::entity::{Entity, EntitySlot, FREE_ROW};
 use crate::replication::ChangeTracker;
 use ahash::AHashMap;
@@ -153,14 +153,6 @@ pub(crate) trait WorldWorldImpl: Sized {
     fn imp_despawn_tracked(&mut self, entity: Entity, tracker: &mut ChangeTracker) -> bool;
     #[allow(dead_code, clippy::all)]
     fn despawn_inner(&mut self, entity: Entity, tracker: Option<&mut ChangeTracker>) -> bool;
-    #[allow(dead_code, clippy::all)]
-    fn imp_is_alive(&self, entity: Entity) -> bool;
-    #[allow(dead_code, clippy::all)]
-    fn imp_has_column_id(arch: &Archetype, cid: ComponentId) -> bool;
-    #[allow(dead_code, clippy::all)]
-    fn imp_get_erased_mut(arch: &mut Archetype, cid: ComponentId) -> Option<&mut Box<dyn ErasedColumn>>;
-    #[allow(dead_code, clippy::all)]
-    fn imp_get_erased(arch: &Archetype, cid: ComponentId) -> Option<&Box<dyn ErasedColumn>>;
     #[allow(dead_code, clippy::all)]
     fn imp_set_column(arch: &mut Archetype, cid: ComponentId, col: Box<dyn ErasedColumn>);
     #[allow(dead_code, clippy::all)]
@@ -582,7 +574,7 @@ impl WorldWorldImpl for World {
                 let Some(dispatches) = crate::gpu::world_mirror::dispatch_for(cid) else {
                     continue;
                 };
-                let Some(col) = Self::imp_get_erased(arch, cid) else { continue };
+                let Some(col) = Self::get_erased(arch, cid) else { continue };
                 for (row, &entity) in arch.entities.iter().enumerate() {
                     mirror
                         .generations()
@@ -881,7 +873,7 @@ impl WorldWorldImpl for World {
     }
 
     fn despawn_inner(&mut self, entity: Entity, tracker: Option<&mut ChangeTracker>) -> bool {
-        if !self.imp_is_alive(entity) {
+        if !self.is_alive(entity) {
             return false;
         }
         // Object subscriptions, resolved while `entity` still places itself
@@ -1054,44 +1046,6 @@ impl WorldWorldImpl for World {
         true
     }
 
-    /// Returns `true` if `entity` is still alive.
-    ///
-    /// Checks that the slot exists (index in bounds) and that the stored
-    /// generation matches the entity handle's generation â€” meaning the slot
-    /// hasn't been recycled since the handle was created.
-    #[inline]
-     fn imp_is_alive(&self, entity: Entity) -> bool {
-        // A free slot can carry the very generation a handle off the wire names, so the
-        // generation alone is not enough. The row mark sits in the same slot: no extra load.
-        self.entity_slots
-            .get(entity.index() as usize)
-            .is_some_and(|s| s.generation == entity.generation() && s.row != FREE_ROW)
-    }
-
-    /// Fast path: check whether archetype `arch_id` has a column at `cid`.
-    #[inline]
-    fn imp_has_column_id(arch: &Archetype, cid: ComponentId) -> bool {
-        let idx = cid.0 as usize;
-        idx < arch.columns.len() && arch.columns[idx].is_some()
-    }
-
-    /// Get a mutable reference to the `ErasedColumn` at `cid` in `arch`.
-    #[inline]
-    fn imp_get_erased_mut(
-        arch: &mut Archetype,
-        cid: ComponentId,
-    ) -> Option<&mut Box<dyn ErasedColumn>> {
-        arch.columns
-            .get_mut(cid.0 as usize)
-            .and_then(|c| c.as_mut())
-    }
-
-    /// Get a shared reference to the `ErasedColumn` at `cid` in `arch`.
-    #[inline]
-    fn imp_get_erased(arch: &Archetype, cid: ComponentId) -> Option<&Box<dyn ErasedColumn>> {
-        arch.columns.get(cid.0 as usize).and_then(|c| c.as_ref())
-    }
-
     /// Ensure the columns vec is large enough for `cid`, then set it.
     #[inline]
     fn imp_set_column(arch: &mut Archetype, cid: ComponentId, col: Box<dyn ErasedColumn>) {
@@ -1142,7 +1096,7 @@ impl WorldWorldImpl for World {
         value: Box<dyn Any + Send + Sync>,
     ) -> Result<ComponentId, InsertDynError> {
         profiling::profile_scope_loc!("World::insert_dyn");
-        if !self.imp_is_alive(entity) {
+        if !self.is_alive(entity) {
             return Err(InsertDynError::DeadEntity { entity, value });
         }
         let Some(info) = crate::component::erased_info((*value).type_id()) else {
@@ -1189,7 +1143,7 @@ impl WorldWorldImpl for World {
     /// Whether `entity` is alive and currently has the component `component`.
      fn imp_has_component(&self, entity: Entity, component: ComponentId) -> bool {
         self.imp_locate(entity)
-            .is_some_and(|(arch, _)| Self::imp_has_column_id(&self.archetypes[arch.0 as usize], component))
+            .is_some_and(|(arch, _)| Self::has_column_id(&self.archetypes[arch.0 as usize], component))
     }
 
     /// Shared, type-erased access to `entity`'s `component`: a `&dyn Any`
@@ -1197,7 +1151,7 @@ impl WorldWorldImpl for World {
     /// `None` if the entity is dead or lacks the component.
      fn imp_get_dyn(&self, entity: Entity, component: ComponentId) -> Option<&dyn Any> {
         let (arch, row) = self.imp_locate(entity)?;
-        Self::imp_get_erased(&self.archetypes[arch.0 as usize], component).map(|col| col.get_any(row))
+        Self::get_erased(&self.archetypes[arch.0 as usize], component).map(|col| col.get_any(row))
     }
 
     /// Mutable, type-erased access to `entity`'s `component`. The returned
@@ -1207,7 +1161,7 @@ impl WorldWorldImpl for World {
      fn imp_get_dyn_mut(&mut self, entity: Entity, component: ComponentId) -> Option<MutDyn<'_>> {
         let (arch, row) = self.imp_locate(entity)?;
         let subscribers = self.imp_object_subscribers(entity);
-        let value = Self::imp_get_erased_mut(&mut self.archetypes[arch.0 as usize], component)
+        let value = Self::get_erased_mut(&mut self.archetypes[arch.0 as usize], component)
             .map(|col| col.get_any_mut(row))?;
         let value_ptr: *const dyn Any = &*value;
         let hooks = MutHooks::imp_new(
@@ -1230,7 +1184,7 @@ impl WorldWorldImpl for World {
     /// `(archetype, row)` of a live entity.
     #[inline]
     fn imp_locate(&self, entity: Entity) -> Option<(ArchetypeId, usize)> {
-        if !self.imp_is_alive(entity) {
+        if !self.is_alive(entity) {
             return None;
         }
         let slot = &self.entity_slots[entity.index() as usize];
@@ -1300,7 +1254,7 @@ impl WorldWorldImpl for World {
 
         let arch_id = self.imp_get_or_create_archetype(key.clone());
         for (&cid, ops) in key.0.iter().zip(&ops) {
-            if !Self::imp_has_column_id(&self.archetypes[arch_id.0 as usize], cid) {
+            if !Self::has_column_id(&self.archetypes[arch_id.0 as usize], cid) {
                 let col = (ops.new_column)();
                 Self::imp_set_column(&mut self.archetypes[arch_id.0 as usize], cid, col);
             }
@@ -1312,7 +1266,7 @@ impl WorldWorldImpl for World {
         self.entity_slots[idx as usize].row = row;
 
         for (&cid, ops) in key.0.iter().zip(&ops) {
-            let col = Self::imp_get_erased_mut(&mut self.archetypes[arch_id.0 as usize], cid).unwrap();
+            let col = Self::get_erased_mut(&mut self.archetypes[arch_id.0 as usize], cid).unwrap();
             (ops.push_default)(col.as_mut());
         }
 
@@ -1338,14 +1292,14 @@ impl WorldWorldImpl for World {
               + Sync),
         bytes: &[u8],
     ) -> Result<(), crate::replication::ErrorCode> {
-        if !self.imp_is_alive(entity) {
+        if !self.is_alive(entity) {
             return Ok(());
         }
         let (arch_id, row) = {
             let s = &self.entity_slots[entity.index() as usize];
             (s.archetype, s.row as usize)
         };
-        let Some(col) = Self::imp_get_erased_mut(&mut self.archetypes[arch_id.0 as usize], cid) else {
+        let Some(col) = Self::get_erased_mut(&mut self.archetypes[arch_id.0 as usize], cid) else {
             return Ok(());
         };
         let result = decode_into(col.as_mut(), row, bytes);
@@ -1397,15 +1351,15 @@ impl WorldWorldImpl for World {
         new_arch_id: ArchetypeId,
         cid: ComponentId,
     ) {
-        if !Self::imp_has_column_id(&self.archetypes[new_arch_id.0 as usize], cid) {
-            let proto = Self::imp_get_erased(&self.archetypes[old_arch_id.0 as usize], cid)
+        if !Self::has_column_id(&self.archetypes[new_arch_id.0 as usize], cid) {
+            let proto = Self::get_erased(&self.archetypes[old_arch_id.0 as usize], cid)
                 .unwrap()
                 .new_empty();
             Self::imp_set_column(&mut self.archetypes[new_arch_id.0 as usize], cid, proto);
         }
 
         let (elem_size, elem_align) = {
-            let src = Self::imp_get_erased(&self.archetypes[old_arch_id.0 as usize], cid).unwrap();
+            let src = Self::get_erased(&self.archetypes[old_arch_id.0 as usize], cid).unwrap();
             (src.element_size(), src.element_align())
         };
 
@@ -1418,7 +1372,7 @@ impl WorldWorldImpl for World {
             // holds. `old_row` is in bounds because the caller only ever
             // reaches here for a real occupied row of `old_arch_id`.
             unsafe {
-                Self::imp_get_erased_mut(&mut self.archetypes[old_arch_id.0 as usize], cid)
+                Self::get_erased_mut(&mut self.archetypes[old_arch_id.0 as usize], cid)
                     .unwrap()
                     .swap_remove_into(old_row, scratch.as_mut_ptr());
             }
@@ -1430,7 +1384,7 @@ impl WorldWorldImpl for World {
             // ownership handoff, exactly once" contract both methods
             // document -- no double-move, no leak.
             unsafe {
-                Self::imp_get_erased_mut(&mut self.archetypes[new_arch_id.0 as usize], cid)
+                Self::get_erased_mut(&mut self.archetypes[new_arch_id.0 as usize], cid)
                     .unwrap()
                     .push_from(scratch.as_ptr());
             }
@@ -1439,12 +1393,12 @@ impl WorldWorldImpl for World {
             // the inline scratch buffer (rare) -- the original Box-based
             // path. Still fully correct, just not allocation-free.
             let ptr = unsafe {
-                Self::imp_get_erased_mut(&mut self.archetypes[old_arch_id.0 as usize], cid)
+                Self::get_erased_mut(&mut self.archetypes[old_arch_id.0 as usize], cid)
                     .unwrap()
                     .swap_remove_erased(old_row)
             };
             unsafe {
-                Self::imp_get_erased_mut(&mut self.archetypes[new_arch_id.0 as usize], cid)
+                Self::get_erased_mut(&mut self.archetypes[new_arch_id.0 as usize], cid)
                     .unwrap()
                     .push_erased(ptr);
             }
@@ -1615,10 +1569,6 @@ pub(crate) const API_WORLD_WORLD: pulsar_scenedb::world::WorldWorldFns = pulsar_
     spawn_inner: <World as WorldWorldImpl>::imp_spawn_inner,
     despawn: <World as WorldWorldImpl>::imp_despawn,
     despawn_tracked: <World as WorldWorldImpl>::imp_despawn_tracked,
-    is_alive: <World as WorldWorldImpl>::imp_is_alive,
-    has_column_id: <World as WorldWorldImpl>::imp_has_column_id,
-    get_erased_mut: <World as WorldWorldImpl>::imp_get_erased_mut,
-    get_erased: <World as WorldWorldImpl>::imp_get_erased,
     set_column: <World as WorldWorldImpl>::imp_set_column,
     insert_dyn: <World as WorldWorldImpl>::imp_insert_dyn,
     remove_dyn: <World as WorldWorldImpl>::imp_remove_dyn,

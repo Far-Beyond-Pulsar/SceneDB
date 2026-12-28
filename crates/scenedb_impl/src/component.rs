@@ -2,10 +2,7 @@
 pub use pulsar_scenedb::component::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use std::any::{Any, TypeId};
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::any::TypeId;
 
 use crate::runtime::runtime;
 
@@ -15,54 +12,25 @@ use crate::runtime::runtime;
 // the process's SceneDB runtime (`crate::runtime`), keyed by type name and
 // layout, so every statically linked copy of this crate agrees on them.
 
-thread_local! {
-    /// Per-thread cache of the ids, filled on the first access to a type from
-    /// the thread. Every typed read and write asks it, in a process with
-    /// hundreds of component types.
-    static CID_CACHE: RefCell<HashMap<TypeId, ComponentId, BuildHasherDefault<TypeIdHasher>>> =
-        RefCell::default();
-}
-
-/// A [`TypeId`] is a hash already: its own bits are the key.
-#[derive(Default)]
-struct TypeIdHasher(u64);
-
-impl Hasher for TypeIdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
-        }
-    }
-
-    fn write_u64(&mut self, bits: u64) {
-        self.0 = bits;
-    }
-}
-
-
+/// The ids given out so far, which the API reads without a call.
+pub(crate) static KNOWN_IDS: KnownIds = KnownIds::new();
 
 /// The API's [`component_id`], for callers inside the implementation: no table crossing.
 pub fn component_id<T: 'static>() -> ComponentId {
-    component_id_of(
-        TypeId::of::<T>(),
-        std::any::type_name::<T>(),
-        std::mem::size_of::<T>(),
-        std::mem::align_of::<T>(),
-    )
+    let type_id = TypeId::of::<T>();
+    KNOWN_IDS.get(type_id).unwrap_or_else(|| {
+        component_id_of(
+            type_id,
+            std::any::type_name::<T>(),
+            std::mem::size_of::<T>(),
+            std::mem::align_of::<T>(),
+        )
+    })
 }
 
 fn component_id_of(tid: TypeId, name: &'static str, size: usize, align: usize) -> ComponentId {
-    // Fast path: thread-local, no synchronization.
-    if let Some(cid) = CID_CACHE.with(|cache| cache.borrow().get(&tid).copied()) {
-        return cid;
-    }
-    // Slow path: register with the process's runtime, then cache locally.
     let cid = (runtime().component_id)(tid, name, size, align);
-    CID_CACHE.with(|cache| cache.borrow_mut().insert(tid, cid));
+    KNOWN_IDS.learn(tid, cid);
     cid
 }
 

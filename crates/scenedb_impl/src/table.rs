@@ -22,6 +22,7 @@ pub(crate) static API: pulsar_scenedb::boundary::Api = pulsar_scenedb::boundary:
     change_journal_changejournals_default: crate::change_journal::API_CHANGE_JOURNAL_CHANGEJOURNALS_DEFAULT,
     change_journal_free: crate::change_journal::API_CHANGE_JOURNAL_FREE,
     component_free: crate::component::API_COMPONENT_FREE,
+    component_ids: &crate::component::KNOWN_IDS,
         #[cfg(feature = "reflection")]
     component_methods_worldmethod_debug: crate::component_methods::API_COMPONENT_METHODS_WORLDMETHOD_DEBUG,
         #[cfg(feature = "reflection")]

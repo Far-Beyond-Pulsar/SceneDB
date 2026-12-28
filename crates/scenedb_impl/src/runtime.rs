@@ -199,18 +199,19 @@ pub unsafe fn attach(owner: *const Runtime) -> Result<(), AttachError> {
     Ok(())
 }
 
-/// A `ComponentId`-keyed table built from this copy's `inventory` and
-/// extended by attached copies' registrations. Readers load one pointer;
-/// extending replaces the table and leaks the old one (once per plugin
-/// load, so bounded).
+/// What this copy's `inventory` says of each component, extended by attached
+/// copies' registrations. Ids are dense, so the id is the place: readers load
+/// one pointer and look there. Extending replaces the table and leaks the old
+/// one (once per plugin load, so bounded).
 pub(crate) struct AppendTable<F: Copy + 'static> {
-    table: AtomicPtr<HashMap<ComponentId, Vec<F>>>,
+    table: AtomicPtr<Vec<Vec<F>>>,
     write: Mutex<()>,
-    build: fn() -> HashMap<ComponentId, Vec<F>>,
+    build: fn() -> Vec<(ComponentId, F)>,
 }
 
 impl<F: Copy + 'static> AppendTable<F> {
-    pub(crate) const fn new(build: fn() -> HashMap<ComponentId, Vec<F>>) -> Self {
+    /// `build` lists what is registered, in link order.
+    pub(crate) const fn new(build: fn() -> Vec<(ComponentId, F)>) -> Self {
         Self {
             table: AtomicPtr::new(std::ptr::null_mut()),
             write: Mutex::new(()),
@@ -218,41 +219,53 @@ impl<F: Copy + 'static> AppendTable<F> {
         }
     }
 
-    fn map(&'static self) -> &'static HashMap<ComponentId, Vec<F>> {
+    fn by_id(&'static self) -> &'static Vec<Vec<F>> {
         let table = self.table.load(Ordering::Acquire);
         if !table.is_null() {
             // SAFETY: tables are leaked, never freed.
             return unsafe { &*table };
         }
         let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        self.map_locked()
+        self.by_id_locked()
     }
 
-    fn map_locked(&'static self) -> &'static HashMap<ComponentId, Vec<F>> {
+    fn by_id_locked(&'static self) -> &'static Vec<Vec<F>> {
         let table = self.table.load(Ordering::Acquire);
         if !table.is_null() {
             // SAFETY: tables are leaked, never freed.
             return unsafe { &*table };
         }
-        let built = Box::leak(Box::new((self.build)()));
-        self.table.store(built, Ordering::Release);
-        built
+        self.publish(Vec::new(), (self.build)())
+    }
+
+    /// Show readers `table` with `entries` after the ones it has.
+    fn publish(
+        &'static self,
+        mut table: Vec<Vec<F>>,
+        entries: impl IntoIterator<Item = (ComponentId, F)>,
+    ) -> &'static Vec<Vec<F>> {
+        for (id, entry) in entries {
+            let at = id.0 as usize;
+            if table.len() <= at {
+                table.resize_with(at + 1, Vec::new);
+            }
+            table[at].push(entry);
+        }
+        let table = Box::leak(Box::new(table));
+        self.table.store(table, Ordering::Release);
+        table
     }
 
     /// Every entry for `id`, in registration order.
     pub(crate) fn get(&'static self, id: ComponentId) -> Option<&'static [F]> {
-        self.map().get(&id).map(Vec::as_slice)
+        let entries = self.by_id().get(id.0 as usize)?;
+        (!entries.is_empty()).then_some(entries.as_slice())
     }
 
     /// Append `entries` after the existing ones.
     pub(crate) fn extend(&'static self, entries: impl IntoIterator<Item = (ComponentId, F)>) {
         let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = self.map_locked().clone();
-        for (id, entry) in entries {
-            next.entry(id).or_default().push(entry);
-        }
-        self.table
-            .store(Box::leak(Box::new(next)), Ordering::Release);
+        self.publish(self.by_id_locked().clone(), entries);
     }
 }
 

@@ -25,6 +25,7 @@ pulsar_boundary::load! {
         pub change_journal_changejournals_default: crate::change_journal::ChangeJournalsDefaultFns,
         pub change_journal_free: crate::change_journal::ChangeJournalFreeFns,
         pub component_free: crate::component::ComponentFreeFns,
+        pub component_ids: &'static crate::component::KnownIds,
         #[cfg(feature = "reflection")]
         pub component_methods_worldmethod_debug: crate::component_methods::WorldMethodDebugFns,
         #[cfg(feature = "reflection")]

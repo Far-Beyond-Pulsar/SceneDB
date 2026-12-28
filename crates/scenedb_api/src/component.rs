@@ -1,7 +1,8 @@
 #![allow(unused_imports)]
 use std::any::Any;
 use std::any::TypeId;
-use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 use crate::runtime::runtime;
 
 /// A dense `u32` identifier assigned to each component type.
@@ -19,7 +20,7 @@ use crate::runtime::runtime;
 /// A previous implementation used a per-monomorphisation `OnceLock`, but
 /// this triggered linker ICF (identical-code folding) on macOS, which
 /// merged the statics across different `T` and caused CID collisions.
-/// The current approach uses a thread-local cache over the process's
+/// The current approach is one table ([`KnownIds`]) over the process's
 /// [`runtime`](crate::runtime), which every linked copy of this crate shares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ComponentId(pub u32);
@@ -28,18 +29,87 @@ pub struct ComponentId(pub u32);
 ///
 /// # Performance
 ///
-/// - **Hot path** (cached): thread-local linear scan over ~8â€“20 entries, no
-///   synchronization.
-/// - **Cold path** (first call per type per thread): asks the process's runtime,
-///   then populates the thread-local cache for subsequent calls.
+/// - **Hot path** (known): a look into [`KnownIds`], which the implementation
+///   holds and every thread reads.
+/// - **Cold path** (first call per type): asks the process's runtime, which
+///   makes it known.
 #[inline]
 pub fn component_id<T: 'static>() -> ComponentId {
-    component_id_of(
-        TypeId::of::<T>(),
-        std::any::type_name::<T>(),
-        std::mem::size_of::<T>(),
-        std::mem::align_of::<T>(),
-    )
+    let type_id = TypeId::of::<T>();
+    let known = crate::boundary::api().component_ids.get(type_id);
+    known.unwrap_or_else(|| {
+        component_id_of(
+            type_id,
+            std::any::type_name::<T>(),
+            std::mem::size_of::<T>(),
+            std::mem::align_of::<T>(),
+        )
+    })
+}
+
+/// The ids of the types asked for so far. Every typed read and write of a
+/// component asks for one, so asking is a look at one place of a table that is
+/// only ever added to: no call, no lock and nothing of the thread's own.
+#[doc(hidden)]
+pub struct KnownIds([OnceLock<(TypeId, ComponentId)>; KnownIds::PLACES]);
+
+impl KnownIds {
+    /// A process has hundreds of component types.
+    const PLACES: usize = 2048;
+    /// How many places a type may be in, one after the other. One that finds
+    /// them all taken is never known, only slower to ask for.
+    const TRIES: usize = 16;
+
+    #[doc(hidden)]
+    pub const fn new() -> Self {
+        Self([const { OnceLock::new() }; Self::PLACES])
+    }
+
+    #[inline]
+    fn places(&self, type_id: TypeId) -> impl Iterator<Item = &OnceLock<(TypeId, ComponentId)>> {
+        // A `TypeId` is a hash already: its own bits say where it is.
+        struct Bits(u64);
+        impl Hasher for Bits {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for &byte in bytes {
+                    self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+                }
+            }
+            fn write_u64(&mut self, bits: u64) {
+                self.0 = bits;
+            }
+        }
+        let mut bits = Bits(0);
+        type_id.hash(&mut bits);
+        let first = bits.0 as usize;
+        (first..first.wrapping_add(Self::TRIES)).map(|at| &self.0[at % Self::PLACES])
+    }
+
+    /// The id of a type that is known.
+    #[doc(hidden)]
+    #[inline]
+    pub fn get(&self, type_id: TypeId) -> Option<ComponentId> {
+        for place in self.places(type_id) {
+            let (known, id) = place.get()?;
+            if *known == type_id {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    /// From now on `type_id` is known to be `id`.
+    #[doc(hidden)]
+    pub fn learn(&self, type_id: TypeId, id: ComponentId) {
+        for place in self.places(type_id) {
+            if place.get_or_init(|| (type_id, id)).0 == type_id {
+                return;
+            }
+        }
+    }
 }
 
 /// What `World` needs to store a component whose concrete type it only sees
