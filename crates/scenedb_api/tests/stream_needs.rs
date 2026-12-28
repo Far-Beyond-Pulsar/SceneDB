@@ -124,6 +124,39 @@ fn solid_chunks_never_leave_for_memory() {
 }
 
 #[test]
+fn a_limit_that_falls_twice_at_once_is_kept() {
+    let mut host = Host::with(&row(2..4));
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(20));
+    host.look_from([5.0; 3]);
+    host.settle();
+    assert_eq!(host.places(), [2, 3]);
+    // Both leave for the first limit, and the source wants them again after the second one.
+    host.grid.set_channel(SCENERY, limited(5));
+    host.grid.set_channel(SCENERY, limited(0));
+    host.settle();
+    assert!(host.places().is_empty(), "{:?}", host.places());
+    assert_eq!(host.grid.memory(SCENERY), 0);
+}
+
+#[test]
+fn what_was_on_its_way_in_leaves_for_a_limit_that_fell() {
+    let mut host = Host::with(&row(2..3));
+    host.bytes = 10;
+    host.grid.set_channel(SCENERY, limited(20));
+    host.look_from([5.0; 3]);
+    host.step(1);
+    let order = host.grid.next(host.now).unwrap();
+    assert!(matches!(order, Order::Activate(_)), "{order:?}");
+    host.grid.set_channel(SCENERY, limited(0));
+    let outcome = host.carry_out(order);
+    host.grid.report(order, outcome, Duration::ZERO);
+    host.settle();
+    assert!(host.places().is_empty(), "{:?}", host.places());
+    assert_eq!(host.grid.memory(SCENERY), 0);
+}
+
+#[test]
 fn what_is_solid_makes_room_once_it_was_left() {
     let mut chunks: Vec<Chunk> = row(0..20).into_iter().map(solid).collect();
     chunks.extend(row(1_000..1_020));

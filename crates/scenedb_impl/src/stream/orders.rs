@@ -82,6 +82,9 @@ impl Grid {
                 self.work = true;
                 return Some(order);
             }
+            if self.press_again() {
+                continue;
+            }
             if !self.grow() {
                 self.work = false;
                 return None;

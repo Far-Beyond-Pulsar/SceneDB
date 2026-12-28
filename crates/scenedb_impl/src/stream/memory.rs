@@ -48,6 +48,17 @@ impl Grid {
         }
     }
 
+    /// Before the grid rests: what was to leave for memory may have stayed since, because a source wants it again,
+    /// and what had an open order was passed over. Whether more leaves for it now.
+    pub(super) fn press_again(&mut self) -> bool {
+        let leaving = |grid: &Self| grid.stays.len() + grid.release.len();
+        let before = leaving(self);
+        for channel in 0..self.channels.0.len() {
+            self.press(channel as u8);
+        }
+        leaving(self) > before
+    }
+
     /// Whether `chunk`, that a source wants at `distance`, can be prepared now. If not, either something is
     /// leaving to make room, or the range was cut so that it is no longer wanted.
     pub(super) fn has_room(&mut self, chunk: u32, distance: f64) -> bool {
