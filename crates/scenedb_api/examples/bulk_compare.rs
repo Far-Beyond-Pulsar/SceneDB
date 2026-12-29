@@ -156,13 +156,11 @@ fn main() {
 // ---- the other Rust ECSs and Flecs ------------------------------------------------------------
 //
 // Each is used the way its own documentation does the same job: a single-threaded iteration, and the
-// parallel iteration the library ships. The three libraries that run on rayon share one global pool of
+// parallel iteration the library ships. The two libraries that run on rayon share one global pool of
 // `threads` workers; bevy has its own pool of the same size.
 
 #[derive(Clone, Copy)]
 struct HecsEight([u32; 8]);
-#[derive(Clone, Copy)]
-struct LegionEight([u32; 8]);
 #[derive(Clone, Copy, shipyard::Component)]
 struct YardEight([u32; 8]);
 
@@ -200,28 +198,6 @@ fn others(n: usize, passes: usize, threads: usize, row: &dyn Fn(&str, usize, f64
             tn.push(t.elapsed().as_secs_f64());
         }
         row("hecs `iter_batched` + rayon", threads, median(tn));
-    }
-
-    // legion
-    {
-        use legion::IntoQuery;
-        let mut w = legion::World::default();
-        w.extend((0..n).map(|_| (LegionEight([0; 8]),)).collect::<Vec<_>>());
-        let mut q = <&mut LegionEight>::query();
-        let mut t1 = Vec::new();
-        for p in 0..passes {
-            let t = Instant::now();
-            q.for_each_mut(&mut w, |c| c.0 = [p as u32 + 1; 8]);
-            t1.push(t.elapsed().as_secs_f64());
-        }
-        row("legion `for_each_mut`", 1, median(t1));
-        let mut tn = Vec::new();
-        for p in 0..passes {
-            let t = Instant::now();
-            q.par_for_each_mut(&mut w, |c| c.0 = [p as u32 + 1; 8]);
-            tn.push(t.elapsed().as_secs_f64());
-        }
-        row("legion `par_for_each_mut`", threads, median(tn));
     }
 
     // shipyard
