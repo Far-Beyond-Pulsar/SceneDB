@@ -86,51 +86,6 @@ fn generic_column_swap_desyncs_init_bit_cause_ub_on_read() {
 }
 
 // ---------------------------------------------------------------------------
-// 3.  set_property_raw type confusion
-//     component_store::set_property_raw matches on byte size (1/2/4/8)
-//     to reconstruct the value type.  But size alone is not sufficient:
-//       - size 4 → reconstructed as f32, but the property type may be u32,
-//         i32, or any other 4-byte type.
-//       - size 8 → reconstructed as f64, but the property type may be u64
-//         or i64.
-//     The setter is called with the wrong Any type → the downcast inside
-//     the setter panics or, worse, transmutes the representation.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn set_property_raw_type_confusion_u32_as_f32() {
-    // This test verifies the issue exists: size=4 dispatches to f32, but
-    // a u32 property would receive an f32-typed Any that does not downcast
-    // to u32. We cannot safely call through without a real EngineClass, so
-    // this documents the conceptual hole.
-}
-
-// ---------------------------------------------------------------------------
-// 4.  register_token_column type aliasing
-//     register_token_column only size-checks (in debug_assert!). Two
-//     Pod types with identical sizes are interchangeable.  In release
-//     mode there is NO check at all — writing through one token and
-//     reading through the other produces type-punned bytes.
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-struct TokenA([f32; 2]); // size 8
-unsafe impl Pod for TokenA {}
-
-#[derive(Clone, Copy)]
-struct TokenB(u64); // also size 8
-unsafe impl Pod for TokenB {}
-
-#[test]
-fn register_token_column_aliasing_reads_wrong_type() {
-    // register_token_column is pub(crate) so we cannot call it from an
-    // integration test. The existing call site (SpatialCell::with_transform)
-    // is self-consistent by construction. This test documents the gap:
-    // a future in-crate caller could register two different Pod types of the
-    // same size on the same column without any release-mode error.
-}
-
-// ---------------------------------------------------------------------------
 // 5.  Swap_rows with a == b
 //     CellStorage::swap_rows calls ptr::swap_nonoverlapping(a, b, ...)
 //     with no assert that a != b.  If swap_rows were ever called with
@@ -238,37 +193,6 @@ fn frustum_query_all_zero_plane() {
 }
 
 // ---------------------------------------------------------------------------
-// 8.  Handle generation overflow in HandleRegistry
-//     When a slot's generation reaches u32::MAX, it is permanently
-//     retired.  Test that this does not corrupt subsequent allocations.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn handle_registry_force_gen_max_then_retire_then_alloc() {
-    let mut reg = HandleRegistry::new();
-    // Allocate a slot, force its gen to u32::MAX-1, then free it which
-    // bumps to u32::MAX (permanent retirement).
-    // force_generation is #[cfg(test)] + pub(crate) — not callable from
-    // integration tests. The unit test `slot_retired_at_generation_max`
-    // covers this path.
-    let _ = reg.allocate(0);
-}
-
-// ---------------------------------------------------------------------------
-// 9.  Aliasing & and &mut via column_for + column_for_mut
-//     The Pod column accessors return &[T] and &mut [T] from &self and
-//     &mut self respectively.  If the caller holds both references at
-//     once, Rust's borrow checker should prevent it... unless unsafe
-//     code or interior mutability is involved.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cell_column_for_and_column_for_mut_are_distinct_borrows() {
-    // This should not compile (borrow checker), so there's nothing to
-    // test at runtime.  It documents the safety property.
-}
-
-// ---------------------------------------------------------------------------
 // 10. LiveCount with concurrent writers
 //     LivenessMask uses Relaxed atomics.  live_count() sums words with
 //     Relaxed loads — if a concurrent set_live/set_dead is in flight,
@@ -355,23 +279,6 @@ fn cell_full_then_compact_then_alloc_again() {
 }
 
 // ---------------------------------------------------------------------------
-// 14. Entity generation wrapping to 0
-//     despawn uses wrapping_add(1).  After 2^32 spawn/despawn cycles,
-//     generation wraps to 0.  Entity::is_alive compares equality — a
-//     handle from before wrapping with gen u32::MAX won't match gen 0.
-//     But a freshly spawned entity with gen 0 is considered alive
-//     (EntitySlot::empty starts at gen 0).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn entity_generation_wrapping_does_not_break_slot() {
-    // This is a conceptual test — we cannot actually loop 2^32 times.
-    // We verify the wrapping_add behavior by creating high-generation
-    // scenarios via the public API.
-    // Entity::new is pub(crate) so we can't forge handles.
-}
-
-// ---------------------------------------------------------------------------
 // 15. Multiple sequential compact cycles
 // ---------------------------------------------------------------------------
 
@@ -402,19 +309,6 @@ fn multi_compact_cycles_preserves_handles() {
             assert_eq!(c.row_of(h), None);
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// 16. Cell register_token_column mixed with from_cell_type
-//     register_token_column adds a SECOND token → column mapping on a
-//     cell built via from_cell_type.  Two different tokens can point at
-//     the same column, giving type-unsafe access.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn register_token_column_can_alias_an_existing_column() {
-    // This can only happen inside the crate (register_token_column is
-    // pub(crate)).  Documented in the GAP-2 comment in cell.rs.
 }
 
 // ---------------------------------------------------------------------------
@@ -487,22 +381,6 @@ fn page_push_pop_alternating() {
     assert_eq!(page.push_row(), None);
     page.pop_row();
     assert_eq!(page.push_row(), Some(3));
-}
-
-// ---------------------------------------------------------------------------
-// 21. Null row sentinel in slot column
-//     The slot column stores handle.index() for each row.  If the sentinel
-//     NULL_ROW (0xFFFF_FFFF) is ever stored there (which should not
-//     happen since alloc puts a valid index), the slot mirror boundary
-//     scan in SceneGpuStore would read it and pass it through to the
-//     slot mirror.  Verify alloc never produces NULL_ROW as slot index.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn slot_column_never_contains_null_row() {
-    // The slot column is at page column index 0 (u32) and is populated by
-    // alloc(). We cannot read it directly from integration tests, but the
-    // unit tests verify alloc sets slot_column correctly.
 }
 
 // ---------------------------------------------------------------------------
@@ -659,16 +537,6 @@ fn empty_cell_type_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// 31. column_for_generic and column_for_generic_mut aliasing
-//     Same Pod-column aliasing hazard, but for non-Pod columns.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn generic_column_index_via_token_must_match() {
-    // covered by cell_type duplicate detection + from_cell_type population.
-}
-
-// ---------------------------------------------------------------------------
 // 32. Lease::force_release called twice
 //     The second call becomes a no-op (idempotency guard).
 //     force_release is pub(crate) so not callable from integration tests.
@@ -723,19 +591,6 @@ fn page_column_slice_out_of_range_panics() {
     let layout = PageLayout::new(&[ColumnDesc::of::<f32>()], 16).unwrap();
     let page = Page::new(&layout);
     let _ = page.column_slice::<f32>(5); // column index 5 out of range
-}
-
-// ---------------------------------------------------------------------------
-// 36. World::get on entity with out-of-bounds ComponentId
-//     After many component types are registered, a column index might
-//     exceed the archetype's columns vec.  get handles this by checking
-//     `cid.0 as usize < arch.columns.len()`.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn world_get_with_unregistered_component_id() {
-    // component_id::<T>() is lazy — it registers T on first call.
-    // Any T: 'static + Any + Send + Sync is valid.
 }
 
 // ---------------------------------------------------------------------------
