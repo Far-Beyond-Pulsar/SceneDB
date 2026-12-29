@@ -729,14 +729,6 @@ fn correctness_dangling_entity() {
     assert!(world.get_mut::<Pos>(Entity::DANGLING).is_none());
 }
 
-#[test]
-fn correctness_insert_on_dangling_entity() {
-    let mut world = World::new();
-    // This will panic because is_alive fails â€” that's acceptable since
-    // it's a contract violation. We just verify it doesn't cause UB.
-    // (No explicit test â€” UB detection requires Miri.)
-}
-
 // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // 12. Adversarial â€” empty queries and edge archetypes
 // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
