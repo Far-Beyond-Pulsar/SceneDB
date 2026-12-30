@@ -27,7 +27,10 @@ jobs:
     - name: Build
       run: cargo build --release -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --all-targets
     - name: Run tests
-      run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --no-fail-fast
+      # The runner has a software adapter. A GPU test that found none would be skipped, not failed.
+      env:
+        PULSAR_REQUIRE_GPU: 1
+      run: cargo test --release -p gpu_test -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --no-fail-fast
 
   git-consumer:
     # A consumer that takes SceneDB as a git dependency gets this repository alone: every path

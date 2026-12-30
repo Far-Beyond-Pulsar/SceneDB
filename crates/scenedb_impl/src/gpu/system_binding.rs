@@ -129,8 +129,8 @@ mod tests {
     use super::*;
     use crate::gpu::MirrorMode;
 
-    fn test_device() -> wgpu::Device {
-        crate::gpu::test_device().0
+    fn test_device() -> Option<wgpu::Device> {
+        crate::gpu::test_device().map(|(device, _)| device)
     }
 
     fn make_buffer(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
@@ -145,7 +145,9 @@ mod tests {
 
     #[test]
     fn bind_resolves_a_correctly_typed_registered_key() {
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let registry = GpuBufferRegistry::new();
         registry
             .register_row::<u32>(BufferKey::of("k"), make_buffer(&device, 64), BufferAccess::ReadOnly, MirrorMode::DirtyTracked)
@@ -166,7 +168,9 @@ mod tests {
 
     #[test]
     fn bind_reports_element_type_mismatch_instead_of_returning_the_wrong_buffer() {
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let registry = GpuBufferRegistry::new();
         registry
             .register_row::<u32>(BufferKey::of("k"), make_buffer(&device, 64), BufferAccess::ReadOnly, MirrorMode::DirtyTracked)
@@ -181,7 +185,9 @@ mod tests {
 
     #[test]
     fn bind_reports_not_a_row_buffer_for_a_resource_key() {
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let registry = GpuBufferRegistry::new();
         registry
             .register_resource(BufferKey::of("res"), 1024, make_buffer(&device, 1024), BufferAccess::ReadOnly)
@@ -202,7 +208,9 @@ mod tests {
 
     #[test]
     fn can_bind_mirrors_bind_without_needing_to_match_on_the_error() {
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let registry = GpuBufferRegistry::new();
         registry
             .register_row::<u32>(BufferKey::of("k"), make_buffer(&device, 64), BufferAccess::ReadOnly, MirrorMode::DirtyTracked)
@@ -215,7 +223,9 @@ mod tests {
 
     #[test]
     fn bind_tracks_epoch_bumps_across_a_compatible_re_registration() {
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let registry = GpuBufferRegistry::new();
         registry
             .register_row::<u32>(BufferKey::of("k"), make_buffer(&device, 64), BufferAccess::ReadOnly, MirrorMode::DirtyTracked)

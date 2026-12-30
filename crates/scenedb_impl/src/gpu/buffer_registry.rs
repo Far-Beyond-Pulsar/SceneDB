@@ -658,8 +658,8 @@ pub(crate) const API_GPU_BUFFER_REGISTRY_GPUBUFFERREGISTRY: pulsar_scenedb::gpu:
 mod tests {
     use super::*;
 
-    fn test_device() -> wgpu::Device {
-        crate::gpu::test_device().0
+    fn test_device() -> Option<wgpu::Device> {
+        crate::gpu::test_device().map(|(device, _)| device)
     }
 
     fn make_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffer {
@@ -683,7 +683,9 @@ mod tests {
     #[test]
     fn two_equal_keys_are_one_registry_entry() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         registry
             .register_row::<u32>(BufferKey::of("builtin_material"), make_buffer(&device, "a", 64), BufferAccess::ReadOnly, MirrorMode::DirtyTracked)
             .expect("first registration");
@@ -696,7 +698,9 @@ mod tests {
     #[test]
     fn resolve_returns_an_owned_buffer_and_epoch_and_re_registration_bumps_the_epoch() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let first = make_buffer(&device, "first", 64);
         registry
             .register_row::<u32>(BufferKey::of("k"), first.clone(), BufferAccess::ReadWrite, MirrorMode::DirtyTracked)
@@ -723,7 +727,9 @@ mod tests {
     #[test]
     fn sync_refreshes_buffer_and_epoch_to_the_caller_supplied_absolute_value() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let first = make_buffer(&device, "first", 64);
         registry
             .register_row::<u32>(BufferKey::of("k"), first, BufferAccess::ReadWrite, MirrorMode::DirtyTracked)
@@ -757,7 +763,9 @@ mod tests {
     #[test]
     fn mismatched_element_type_is_rejected_not_silently_aliased() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         registry
             .register_row::<u32>(BufferKey::of("k"), make_buffer(&device, "a", 64), BufferAccess::ReadOnly, MirrorMode::DirtyTracked)
             .expect("first registration");
@@ -773,7 +781,9 @@ mod tests {
     #[test]
     fn mismatched_stride_is_rejected_even_for_the_same_type_identity() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         // Both are TypeId-distinct here, but exercise the size-mismatch arm
         // with two different-size types that could never legitimately share.
         registry
@@ -787,7 +797,9 @@ mod tests {
     #[test]
     fn mismatched_access_is_rejected() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         registry
             .register_row::<u32>(BufferKey::of("k"), make_buffer(&device, "a", 64), BufferAccess::ReadOnly, MirrorMode::DirtyTracked)
             .expect("first registration");
@@ -807,7 +819,9 @@ mod tests {
     #[test]
     fn once_fields_share_only_with_once_fields_same_element() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         registry
             .register_row::<u32>(BufferKey::of("k"), make_buffer(&device, "a", 64), BufferAccess::ReadOnly, MirrorMode::Once)
             .expect("first registration");
@@ -827,7 +841,9 @@ mod tests {
     #[test]
     fn resource_entries_register_and_resolve_but_cannot_collide_with_row_buffers() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         let arena = make_buffer(&device, "vertex-arena", 4096);
         registry
             .register_resource(BufferKey::of("builtin_mesh_vertex"), 4096, arena.clone(), BufferAccess::ReadOnly)
@@ -873,7 +889,9 @@ mod tests {
     #[test]
     fn texture_array_cannot_collide_with_a_row_buffer_or_a_resource_key() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         registry
             .register_texture_array(BufferKey::of("tex"), 4, BufferAccess::ReadOnly)
             .expect("texture-array registration");
@@ -888,7 +906,9 @@ mod tests {
             .expect_err("a resource must not squat on a texture-array key");
         assert_eq!(err2, BufferRegistrationError::RowResourceCollision { key: BufferKey::of("tex") });
 
-        let device2 = test_device();
+        let Some(device2) = test_device() else {
+            return;
+        };
         let arena = make_buffer(&device2, "arena", 64);
         registry.register_resource(BufferKey::of("other"), 64, arena, BufferAccess::ReadOnly).expect("distinct key ok");
         let err3 = registry
@@ -919,7 +939,9 @@ mod tests {
     #[test]
     fn sync_is_a_no_op_on_a_texture_array_key() {
         let registry = GpuBufferRegistry::new();
-        let device = test_device();
+        let Some(device) = test_device() else {
+            return;
+        };
         registry
             .register_texture_array(BufferKey::of("tex"), 4, BufferAccess::ReadOnly)
             .expect("registration");

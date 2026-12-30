@@ -90,9 +90,9 @@ fn padded_alloc_len(count: u32, align: u64) -> u64 {
 mod tests {
     use super::*;
 
-    fn test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
-        let (device, queue) = crate::gpu::test_device();
-        (Arc::new(device), Arc::new(queue))
+    fn test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        let (device, queue) = crate::gpu::test_device()?;
+        Some((Arc::new(device), Arc::new(queue)))
     }
 
     fn readback(device: &wgpu::Device, queue: &wgpu::Queue, buf: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
@@ -116,7 +116,9 @@ mod tests {
 
     #[test]
     fn write_then_readback_round_trips() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<u32> = VarLenGpuPool::new(Arc::clone(&device), "test", 8);
 
         let handle = pool
@@ -132,7 +134,9 @@ mod tests {
 
     #[test]
     fn re_write_with_a_different_length_frees_the_old_slot_and_reuses_it() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<u32> = VarLenGpuPool::new(Arc::clone(&device), "test", 16);
 
         let h1 = pool.write_var_row(&queue, VarLenHandle::default(), &[1, 2, 3, 4]).unwrap();
@@ -151,7 +155,9 @@ mod tests {
 
     #[test]
     fn exhaustion_grows_the_backing_buffer_transparently() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<u32> = VarLenGpuPool::new(Arc::clone(&device), "test", 2);
         assert_eq!(pool.capacity(), 2);
 
@@ -169,7 +175,9 @@ mod tests {
 
     #[test]
     fn writing_an_empty_slice_frees_the_previous_allocation_and_allocates_nothing() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<u32> = VarLenGpuPool::new(Arc::clone(&device), "test", 8);
 
         let h1 = pool.write_var_row(&queue, VarLenHandle::default(), &[1, 2, 3]).unwrap();
@@ -183,7 +191,9 @@ mod tests {
 
     #[test]
     fn free_handle_reclaims_space_with_no_replacement_write() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<u32> = VarLenGpuPool::new(Arc::clone(&device), "test", 8);
 
         let h1 = pool.write_var_row(&queue, VarLenHandle::default(), &[1, 2, 3, 4]).unwrap();
@@ -201,7 +211,9 @@ mod tests {
         // same lock-guarded `wgpu::Buffer`. This is the accessor a caller
         // like Helio's `MeshBuffers<'a>` (which needs a real `&wgpu::Buffer`-
         // shaped struct field, not a callback) will hold instead.
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<u32> = VarLenGpuPool::new(Arc::clone(&device), "test", 8);
         pool.write_var_row(&queue, VarLenHandle::default(), &[11, 22, 33]).unwrap();
 
@@ -223,7 +235,9 @@ mod tests {
         // other GPU-side state (a draw command's vertex_offset) may have
         // already baked in the old offset and would silently read garbage
         // if a same-size "update" ever relocated the data.
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<u32> = VarLenGpuPool::new(Arc::clone(&device), "test", 8);
 
         let h1 = pool.write_var_row(&queue, VarLenHandle::default(), &[1, 2, 3, 4]).unwrap();
@@ -276,7 +290,9 @@ mod tests {
         // 1-byte T: elem_align::<OneByte>() == 4 (see dynamic_buffer.rs's
         // own unit test) -- every count here either divides evenly into
         // that or doesn't, deliberately walking both cases.
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<OneByte> = VarLenGpuPool::new(Arc::clone(&device), "test", 4);
 
         let mut prev = VarLenHandle::default();
@@ -310,7 +326,9 @@ mod tests {
         // land unaligned almost immediately. Two INTERLEAVED entities each
         // repeatedly resize -- if padding ever escaped its own reserved
         // span, this cross-contaminates the other entity's live bytes.
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<ThreeBytes> = VarLenGpuPool::new(Arc::clone(&device), "test", 4);
 
         let row = |tag: u8, count: u8| -> Vec<ThreeBytes> {
@@ -348,7 +366,9 @@ mod tests {
         // weights, whatever). 6 bytes/element, not a multiple of 4, so
         // this exercises the same padding machinery with a compound
         // element type rather than a single-field newtype.
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let pool: VarLenGpuPool<[u16; 3]> = VarLenGpuPool::new(Arc::clone(&device), "test", 4);
 
         let blocks: Vec<[u16; 3]> = vec![[1, 2, 3], [4, 5, 6], [7, 8, 9]];

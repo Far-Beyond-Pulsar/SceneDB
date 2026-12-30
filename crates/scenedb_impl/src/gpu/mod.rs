@@ -48,27 +48,30 @@ pub mod world_mirror;
 /// Each module creating its own made `cargo test`'s parallel threads
 /// request dozens of adapters and devices at once, which stalls some
 /// drivers until the run looks hung.
+///
+/// `None` on a machine with no adapter: the test returns ([`gpu_test`]).
 #[cfg(test)]
-pub(crate) fn test_device() -> (wgpu::Device, wgpu::Queue) {
-    static SHARED: std::sync::OnceLock<(wgpu::Device, wgpu::Queue)> = std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            let instance =
-                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            }))
-            .expect("no adapter — GPU tests need a local GPU");
+pub(crate) fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    static SHARED: std::sync::OnceLock<
+        Result<(wgpu::Device, wgpu::Queue), wgpu::RequestAdapterError>,
+    > = std::sync::OnceLock::new();
+    let shared = SHARED.get_or_init(|| {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))?;
+        Ok(
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("scenedb-unit-tests"),
                 ..Default::default()
             }))
-            .expect("device")
-        })
-        .clone()
+            .expect("device"),
+        )
+    });
+    gpu_test::adapter_or_skip(shared.as_ref()).cloned()
 }
 
 pub use assets::{

@@ -154,9 +154,9 @@ mod tests {
     use super::*;
     use std::sync::Arc as StdArc;
 
-    fn test_device() -> (StdArc<wgpu::Device>, StdArc<wgpu::Queue>) {
-        let (device, queue) = crate::gpu::test_device();
-        (StdArc::new(device), StdArc::new(queue))
+    fn test_device() -> Option<(StdArc<wgpu::Device>, StdArc<wgpu::Queue>)> {
+        let (device, queue) = crate::gpu::test_device()?;
+        Some((StdArc::new(device), StdArc::new(queue)))
     }
 
     fn pool(device: &StdArc<wgpu::Device>) -> InternedVarLenPool<u32> {
@@ -203,7 +203,9 @@ mod tests {
 
     #[test]
     fn a_patch_writes_only_the_blocks_that_changed() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         p.set_patchable();
         let mut data: Vec<u32> = (0..10 * BLOCK as u32).collect();
@@ -225,7 +227,9 @@ mod tests {
 
     #[test]
     fn content_another_row_holds_is_not_patched() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         p.set_patchable();
         let data: Vec<u32> = (0..2 * BLOCK as u32).collect();
@@ -244,7 +248,9 @@ mod tests {
 
     #[test]
     fn a_patched_range_shrinks_and_grows_in_place_and_is_freed_whole() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         p.set_patchable();
         let data: Vec<u32> = (0..8 * BLOCK as u32).collect();
@@ -276,7 +282,9 @@ mod tests {
 
     #[test]
     fn a_pool_that_does_not_patch_keeps_content_ids_apart() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let data: Vec<u32> = (0..4 * BLOCK as u32).collect();
         p.upsert_row(&queue, 0, HandleId(1), &data);
@@ -286,7 +294,9 @@ mod tests {
 
     #[test]
     fn two_rows_same_id_share_one_allocation() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let id = HandleId(1);
 
@@ -298,7 +308,9 @@ mod tests {
 
     #[test]
     fn last_reference_dropping_frees_the_range() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let id = HandleId(1);
 
@@ -313,7 +325,9 @@ mod tests {
 
     #[test]
     fn a_lease_shares_a_rows_range_and_outlives_it() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = Arc::new(pool(&device));
         let id = HandleId(3);
 
@@ -330,7 +344,9 @@ mod tests {
 
     #[test]
     fn leases_alone_share_and_free() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = Arc::new(pool(&device));
         let id = HandleId(5);
         let a = p.acquire_shared(&queue, id, &[1, 2]).unwrap();
@@ -350,7 +366,9 @@ mod tests {
 
     #[test]
     fn equal_id_rewrite_is_a_true_no_op() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let id = HandleId(7);
         let h1 = p.upsert_row(&queue, 0, id, &[9, 9]);
@@ -361,7 +379,9 @@ mod tests {
 
     #[test]
     fn switching_a_row_to_a_new_id_decrefs_the_old_one() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let a = HandleId(1);
         let b = HandleId(2);
@@ -373,7 +393,9 @@ mod tests {
 
     #[test]
     fn same_id_different_bytes_is_first_writer_wins() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let id = HandleId(5);
         let h1 = p.upsert_row(&queue, 0, id, &[1, 2, 3]);
@@ -392,7 +414,9 @@ mod tests {
         // an unresolvable asset, ...) must not silently lose real geometry
         // it already has. It gets an ordinary private allocation instead,
         // exactly like a plain (non-interned) Vec<T> #[gpu] field would.
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let h = p.upsert_row(&queue, 0, HandleId::ZERO, &[1, 2]);
         assert_eq!(h, VarLenHandle { offset: 0, count: 2 }, "zero id still allocates and writes, just privately");
@@ -411,7 +435,9 @@ mod tests {
 
     #[test]
     fn zero_id_with_truly_empty_data_allocates_nothing() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         let h = p.upsert_row(&queue, 0, HandleId::ZERO, &[]);
         assert_eq!(h, VarLenHandle::default());
@@ -419,7 +445,9 @@ mod tests {
 
     #[test]
     fn switching_from_private_to_interned_frees_the_private_allocation() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         p.upsert_row(&queue, 0, HandleId::ZERO, &[1, 2, 3]);
         let id = HandleId(1);
@@ -432,7 +460,9 @@ mod tests {
 
     #[test]
     fn release_of_a_never_written_row_is_a_harmless_no_op() {
-        let (device, _queue) = test_device();
+        let Some((device, _queue)) = test_device() else {
+            return;
+        };
         let p = pool(&device);
         p.release_row(999); // never written, way past id_by_row's length
         assert!(p.audit().is_empty());

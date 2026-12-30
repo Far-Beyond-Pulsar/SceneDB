@@ -76,7 +76,7 @@ mod elem_align_tests {
 mod tests {
     use super::*;
 
-    fn test_device() -> (wgpu::Device, wgpu::Queue) {
+    fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         crate::gpu::test_device()
     }
 
@@ -101,7 +101,9 @@ mod tests {
 
     #[test]
     fn grow_preserves_existing_contents_and_bumps_epoch_exactly_once() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let mut buf: DynamicGpuBuffer<u32> = DynamicGpuBuffer::new(&device, "test", 4);
         assert_eq!(buf.capacity(), 4);
         assert_eq!(buf.epoch(), 0);
@@ -135,7 +137,9 @@ mod tests {
 
     #[test]
     fn max_capacity_is_a_hard_ceiling_not_a_silent_clamp() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let mut buf: DynamicGpuBuffer<u32> = DynamicGpuBuffer::new(&device, "test", 4).with_max_capacity(8);
 
         let err = buf
@@ -154,7 +158,9 @@ mod tests {
 
     #[test]
     fn device_max_buffer_size_is_a_real_ceiling_not_a_hard_panic() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         // No explicit max_capacity -- this is exactly the World-mirror
         // default (register_gpu_columns_growable never sets one). Request
         // something absurdly larger than any real device's max_buffer_size
@@ -172,7 +178,9 @@ mod tests {
 
     #[test]
     fn reserve_grows_ahead_of_any_write_and_is_a_true_no_op_once_satisfied() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let mut buf: DynamicGpuBuffer<u32> = DynamicGpuBuffer::new(&device, "test", 4);
         buf.reserve(&device, &queue, 1000).expect("reserve");
         assert!(buf.capacity() >= 1000);
@@ -189,7 +197,9 @@ mod tests {
 
     #[test]
     fn shrink_to_fit_reclaims_capacity_and_preserves_the_surviving_prefix() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let mut buf: DynamicGpuBuffer<u32> = DynamicGpuBuffer::new(&device, "test", 4);
         buf.ensure_capacity(&device, &queue, 1000).expect("grow to 1000+");
         let grown_capacity = buf.capacity();
@@ -209,7 +219,9 @@ mod tests {
 
     #[test]
     fn new_with_usage_sets_the_requested_usage_and_survives_growth() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         // VERTEX instead of the default STORAGE -- the shape Helio's mesh
         // pool needs (bound only via the fixed-function vertex stage, never
         // read as a shader storage buffer).
