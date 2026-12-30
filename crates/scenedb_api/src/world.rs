@@ -118,8 +118,17 @@ pub type Extensions = AHashMap<std::any::TypeId, std::sync::Arc<dyn Any + Send +
 
 impl World {
     /// Default of [`Self::set_replication_slot_limit`]: 16,777,216 slots, at most about
-    /// 256 MiB of entity table.
-    pub const DEFAULT_REPLICATION_SLOT_LIMIT: u32 = 1 << 24;
+    /// 256 MiB of entity table. On the web, Android (the Quest included) and iOS it is
+    /// 1,048,576 slots, at most about 16 MiB.
+    pub const DEFAULT_REPLICATION_SLOT_LIMIT: u32 = if cfg!(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    )) {
+        1 << 20
+    } else {
+        1 << 24
+    };
 
     /// The most entity slots a replicated spawn may grow this world's table to.
     #[inline]
