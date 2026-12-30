@@ -1,0 +1,10 @@
+[package]
+name = "gpu_test"
+version = "0.1.0"
+edition = "2021"
+description = "For tests that need a GPU: skip them on a machine without one."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# No dependencies, so it fits tests on any wgpu version.
+[dependencies]

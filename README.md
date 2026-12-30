@@ -1545,6 +1545,10 @@ Yes. The `Ownership::Shared` mode enables optimistic concurrent writes from mult
 
 All values are little-endian. The handshake message is: `schema_count: u32`, then for each schema: `component_type: u32`, `field_count: u32`, then for each field: `field_index: u32`, `encoding: u8`, `condition: u8`, `event_channel: u8`. Encoding values: 0=Pod, 1=Serialized, 2=GpuHandle, 3=Quantized, 4=Event, 5=Opaque, 6=Position. The steps of numbers are not in it; `cells::world::WorldSchema::fingerprint` covers them and compares components by name. Condition values: 0-10 mapping the 11 `ReplicationCondition` variants. Event channel: 0=None, 1=ReliableOrdered, 2=Unreliable.
 
+## Tests that need a GPU
+
+On a machine or container with no graphics driver, the GPU unit tests of `scenedb_impl` print `SKIPPED` and pass. Set `PULSAR_REQUIRE_GPU=1` where a GPU is expected, so that a broken driver fails them instead. A new GPU test takes its device from `crate::gpu::test_device`, or passes the adapter it asked for through `gpu_test::adapter_or_skip`, and uses `gpu_test::assert_panics` where it would have used `#[should_panic]`.
+
 ## License
 
 Licensed under MIT — see [LICENSE](LICENSE).

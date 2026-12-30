@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/gpu_test",
     "crates/pulsar_scenedb_derive",
     "crates/scenedb_api",
     "crates/scenedb_impl"

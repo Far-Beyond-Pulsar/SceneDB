@@ -31,9 +31,9 @@ use std::sync::{Arc, RwLock};
 mod tests {
     use super::*;
 
-    fn test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
-        let (device, queue) = crate::gpu::test_device();
-        (Arc::new(device), Arc::new(queue))
+    fn test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        let (device, queue) = crate::gpu::test_device()?;
+        Some((Arc::new(device), Arc::new(queue)))
     }
 
     fn readback(device: &wgpu::Device, queue: &wgpu::Queue, buf: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
@@ -57,7 +57,9 @@ mod tests {
 
     #[test]
     fn write_past_capacity_grows_transparently_and_preserves_prior_rows() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: GrowableSceneBuffer<u32> = GrowableSceneBuffer::new(Arc::clone(&device), "test", 2, None);
         assert_eq!(buf.capacity(), 2);
         assert_eq!(buf.epoch(), 0);
@@ -84,7 +86,9 @@ mod tests {
 
     #[test]
     fn max_capacity_ceiling_is_still_honored_through_the_growing_write_path() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: GrowableSceneBuffer<u32> = GrowableSceneBuffer::new(Arc::clone(&device), "test", 2, Some(4));
 
         buf.write_row_growing(&queue, 3, &[1]).expect("row 3 fits within max_capacity 4");
@@ -96,7 +100,9 @@ mod tests {
 
     #[test]
     fn reserve_moves_growth_off_the_write_path() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: GrowableSceneBuffer<u32> = GrowableSceneBuffer::new(Arc::clone(&device), "test", 2, None);
 
         buf.reserve(&queue, 500).expect("reserve");
@@ -112,7 +118,9 @@ mod tests {
 
     #[test]
     fn shrink_to_fit_reclaims_capacity_through_the_dispatch_trait() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: GrowableSceneBuffer<u32> = GrowableSceneBuffer::new(Arc::clone(&device), "test", 2, None);
         buf.write_row_growing(&queue, 999, &[42]).expect("grow");
         let grown_capacity = buf.capacity();

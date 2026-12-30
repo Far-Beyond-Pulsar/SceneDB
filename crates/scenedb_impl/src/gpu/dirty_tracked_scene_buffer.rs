@@ -115,9 +115,9 @@ use std::sync::{Arc, RwLock};
 mod tests {
     use super::*;
 
-    fn test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
-        let (device, queue) = crate::gpu::test_device();
-        (Arc::new(device), Arc::new(queue))
+    fn test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        let (device, queue) = crate::gpu::test_device()?;
+        Some((Arc::new(device), Arc::new(queue)))
     }
 
     fn readback(device: &wgpu::Device, queue: &wgpu::Queue, buf: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
@@ -153,7 +153,9 @@ mod tests {
 
     #[test]
     fn marking_dirty_does_not_touch_the_gpu_until_flush() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", 8);
 
         buf.mark_dirty(0, 111);
@@ -188,7 +190,9 @@ mod tests {
 
     #[test]
     fn mark_dirty_past_capacity_grows_the_shadow_and_the_flush_still_lands_correctly() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", 2);
 
         buf.mark_dirty(0, 1);
@@ -205,7 +209,9 @@ mod tests {
 
     #[test]
     fn reserve_grows_both_shadow_and_gpu_buffer_so_flush_needs_no_further_growth() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", 2);
 
         buf.reserve(&queue, 500).expect("reserve");
@@ -223,7 +229,9 @@ mod tests {
 
     #[test]
     fn shrink_to_fit_reclaims_both_shadow_and_gpu_buffer() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", 2);
         buf.mark_dirty(999, 42);
         flush(&buf, &device, &queue);
@@ -250,7 +258,9 @@ mod tests {
         // concurrently, none lost, none corrupted, via mark_dirty's
         // read-lock-first fast path (ShadowRow's &self get/set) -- not
         // serialized through a write lock for every single mark.
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: Arc<DirtyTrackedSceneBuffer<u32>> = Arc::new(DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", 4096));
         // Pre-reserve so every thread's marks land in the fast (read-lock)
         // path -- this test is specifically about disjoint-row concurrency,
@@ -290,7 +300,9 @@ mod tests {
     /// `gpu::scatter_write`, not just the run-count/threshold logic.
     #[test]
     fn scattered_dirty_rows_use_the_scatter_path_and_land_at_the_right_rows() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let capacity = 1000u32;
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", capacity);
 
@@ -326,7 +338,9 @@ mod tests {
     /// loop).
     #[test]
     fn scatter_path_copies_every_word_of_a_wide_multi_word_element() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let capacity = 200u32;
         let buf: DirtyTrackedSceneBuffer<[f32; 16]> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", capacity);
 
@@ -350,20 +364,25 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "multiple of 4 bytes")]
     fn element_size_not_a_multiple_of_4_bytes_panics_at_construction() {
         #[derive(Clone, Copy)]
         #[repr(C)]
         struct ThreeBytes([u8; 3]);
         unsafe impl Pod for ThreeBytes {}
 
-        let (device, _queue) = test_device();
-        let _buf: DirtyTrackedSceneBuffer<ThreeBytes> = DirtyTrackedSceneBuffer::new(device, "test", 4);
+        let Some((device, _queue)) = test_device() else {
+            return;
+        };
+        gpu_test::assert_panics("multiple of 4 bytes", || {
+            DirtyTrackedSceneBuffer::<ThreeBytes>::new(device, "test", 4)
+        });
     }
 
     #[test]
     fn flush_exposes_the_rows_it_wrote_as_a_counted_ascending_list() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "test", 64);
         assert!(buf.flushed_rows().is_none(), "nothing flushed yet");
 
@@ -395,7 +414,9 @@ mod tests {
     #[test]
     fn rows_are_visited_in_order_up_to_the_end() {
         use super::super::dirty_tracked_scene_buffer::DirtyTrackedGpuBufferDispatch;
-        let (device, _queue) = test_device();
+        let Some((device, _queue)) = test_device() else {
+            return;
+        };
         let buf: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(device, "test", 4);
         for row in 0..4 {
             buf.mark_dirty(row, 10 + row);
@@ -409,7 +430,9 @@ mod tests {
 
     #[test]
     fn columns_flushed_together_each_get_their_own_rows() {
-        let (device, queue) = test_device();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
         let narrow: DirtyTrackedSceneBuffer<u32> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "narrow", 256);
         let wide: DirtyTrackedSceneBuffer<[u32; 5]> = DirtyTrackedSceneBuffer::new(Arc::clone(&device), "wide", 256);
         let scatter = ScatterWritePipeline::new(&device);

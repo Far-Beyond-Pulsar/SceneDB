@@ -101,13 +101,15 @@ pub fn readback_bytes(
 mod tests {
     use super::*;
 
-    fn test_device_queue() -> (wgpu::Device, wgpu::Queue) {
+    fn test_device_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         crate::gpu::test_device()
     }
 
     #[test]
     fn readback_bytes_round_trips_a_written_range() {
-        let (device, queue) = test_device_queue();
+        let Some((device, queue)) = test_device_queue() else {
+            return;
+        };
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("src"),
             size: 64,
@@ -122,7 +124,9 @@ mod tests {
 
     #[test]
     fn readback_bytes_reads_only_the_requested_range() {
-        let (device, queue) = test_device_queue();
+        let Some((device, queue)) = test_device_queue() else {
+            return;
+        };
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("src"),
             size: 32,
@@ -136,34 +140,40 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "exceeds buffer size")]
     fn readback_bytes_rejects_an_out_of_bounds_range() {
-        let (device, queue) = test_device_queue();
+        let Some((device, queue)) = test_device_queue() else {
+            return;
+        };
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("src"),
             size: 16,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        readback_bytes(&device, &queue, &buf, 0..32);
+        gpu_test::assert_panics("exceeds buffer size", || {
+            readback_bytes(&device, &queue, &buf, 0..32)
+        });
     }
 
     #[test]
-    #[should_panic(expected = "empty range")]
     fn readback_bytes_rejects_an_empty_range() {
-        let (device, queue) = test_device_queue();
+        let Some((device, queue)) = test_device_queue() else {
+            return;
+        };
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("src"),
             size: 16,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        readback_bytes(&device, &queue, &buf, 4..4);
+        gpu_test::assert_panics("empty range", || readback_bytes(&device, &queue, &buf, 4..4));
     }
 
     #[test]
     fn readback_row_reinterprets_the_row_bytes_as_t() {
-        let (device, queue) = test_device_queue();
+        let Some((device, queue)) = test_device_queue() else {
+            return;
+        };
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("src"),
             size: 16,
