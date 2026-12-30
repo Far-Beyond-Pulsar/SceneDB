@@ -10,7 +10,7 @@ use super::Box3;
 
 const BITS: u32 = 3;
 const SIDE: i64 = 1 << BITS;
-pub(super) const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 struct Tile {
     place: [i64; 3],
@@ -35,7 +35,7 @@ fn split(place: [i64; 3]) -> ([i64; 3], usize, u32) {
 }
 
 /// The chunks of one size.
-pub(super) struct Level {
+pub(crate) struct Level {
     pub size: i8,
     index: AHashMap<[i64; 3], u32>,
     tiles: Vec<Tile>,
@@ -218,7 +218,7 @@ const NOWHERE: Box3 = Box3 {
     max: [f64::NEG_INFINITY; 3],
 };
 
-pub(super) fn cell(place: [i64; 3], side: f64) -> Box3 {
+pub(crate) fn cell(place: [i64; 3], side: f64) -> Box3 {
     Box3 {
         min: place.map(|n| n as f64 * side),
         max: place.map(|n| (n as f64 + 1.0) * side),

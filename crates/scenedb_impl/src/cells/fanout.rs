@@ -6,15 +6,18 @@ use std::sync::Arc;
 use ahash::AHashMap;
 
 use super::block::{self, Block};
-use super::grid::Grid;
+use super::frames::Frames;
 use super::plan::Plan;
 use super::values::{Asked, Diffs, ValueSet};
-use super::{Audience, Cell, EncodePart, FanoutOps, Frame, NetId, Part, Range, Value, HISTORY};
+use super::{Anchor, Audience, Cell, EncodePart, FanoutOps, Frame, NetId, Part, Range, Value, HISTORY};
+use pulsar_scenedb::stream::FrameKey;
 
 /// What every viewer reads of every segment in its range at every tick, apart from the rest of the segment.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Head {
     pub cell: Cell,
+    /// Its frame, by its number in [`Frames`].
+    pub frame: u32,
     pub open: bool,
     /// The version players are brought to.
     pub version: u32,
@@ -117,9 +120,9 @@ pub(super) struct FanoutState {
     pub heads: Vec<Head>,
     pub wanted: Vec<Wanted>,
     pub bodies: Vec<Body>,
-    grid: Grid,
-    /// Cells that got a segment this tick.
-    pub opened: Vec<Cell>,
+    frames: Frames,
+    /// Cells that got a segment this tick, each with its frame.
+    pub opened: Vec<(u32, Cell)>,
     pub tick: u32,
     /// Counts the calls of `begin`, from 1.
     turn: u64,
@@ -134,13 +137,14 @@ pub(super) struct FanoutState {
 
 impl FanoutState {
     pub fn new(plan: Plan, range: Range) -> Self {
+        let frames = Frames::new(plan.cell_size(), plan.overhang());
         Self {
             plan,
             range,
             heads: Vec::new(),
             wanted: Vec::new(),
             bodies: Vec::new(),
-            grid: Grid::default(),
+            frames,
             opened: Vec::new(),
             tick: 0,
             turn: 0,
@@ -195,10 +199,10 @@ impl FanoutState {
         }
         if part.opened {
             head.cell = part.cell;
+            head.frame = self.frames.insert(part.frame, part.cell, part.segment);
             head.since = head.version;
             head.open = true;
-            self.grid.insert([part.cell.0[0], part.cell.0[2]], part.segment);
-            self.opened.push(part.cell);
+            self.opened.push((head.frame, part.cell));
         }
         body.history.set(head.version, block, &self.plan);
         if let Some(before) = before {
@@ -225,7 +229,7 @@ impl FanoutState {
         self.house(segment, before);
         let head = &mut self.heads[at];
         head.open = false;
-        self.grid.remove([head.cell.0[0], head.cell.0[2]], segment);
+        self.frames.remove(head.frame, head.cell, segment);
     }
 
     fn set_value(&mut self, to: Audience, home: Option<u32>, object: NetId, field: u16, bytes: Arc<[u8]>) {
@@ -305,29 +309,20 @@ impl FanoutState {
 
     /// Every segment within `radius` of `point`, with its distance squared.
     pub fn near(&self, point: [f64; 3], radius: f64, mut each: impl FnMut(u32, f64)) {
-        let (size, out) = (self.plan.cell_size(), self.plan.overhang());
-        let cell = |v: f64| (v / size).floor() as i32;
-        let span = |axis: usize| (cell(point[axis] - radius - out), cell(point[axis] + radius + out));
         let limit = radius * radius;
-        self.grid.visit(span(0), span(2), |[x, z], segment| {
-            let cell = Cell([x, self.heads[segment as usize].cell.0[1], z]);
-            let distance2 = self.distance2(point, cell);
+        self.frames.visit(point, radius, |segment| {
+            let head = &self.heads[segment as usize];
+            let distance2 = self.distance2(point, head.frame, head.cell);
             if distance2 <= limit {
                 each(segment, distance2);
             }
         });
     }
 
-    /// How far `point` is from the nearest place an object of `cell` can be, squared.
+    /// How far `point`, in the world, is from the nearest place an object of `cell` of this frame can be, squared.
     #[inline]
-    pub fn distance2(&self, point: [f64; 3], cell: Cell) -> f64 {
-        let (size, out) = (self.plan.cell_size(), self.plan.overhang());
-        let square = |axis: usize| {
-            let low = f64::from(cell.0[axis]) * size - out;
-            let off = (low - point[axis]).max(point[axis] - (low + size + 2.0 * out)).max(0.0);
-            off * off
-        };
-        square(0) + square(1) + square(2)
+    pub fn distance2(&self, point: [f64; 3], frame: u32, cell: Cell) -> f64 {
+        self.frames.distance2(point, frame, cell)
     }
 }
 
@@ -386,7 +381,11 @@ impl FanoutOps for FanoutState {
     }
 
     fn segments(&self) -> usize {
-        self.grid.segments
+        self.frames.segments
+    }
+
+    fn set_anchor(&mut self, frame: FrameKey, anchor: Option<Anchor>) {
+        self.frames.set_anchor(frame, anchor);
     }
 
     fn clear_values(&mut self) {

@@ -25,7 +25,16 @@
 //!   whole when it changes, by the same confirmations.
 //! * Positions are whole steps from the corner of the cell: as exact far from the origin as near it.
 //!
+//! # Frames
+//!
+//! An object's position can be relative to something: the deck of a ship, a folder that was moved. Say so with
+//! [`Publisher::set_in`], under the [`FrameKey`] of that thing, and tell the fanout where the frame is with
+//! [`Fanout::set_anchor`]. Cells are cut in the frame's own coordinates, so a moving frame changes no block, and
+//! how far a player is from an object is measured in the world. Datagrams and [`Mirror`] do not know of frames:
+//! a client gets the position as it was set, relative to the same thing.
+//!
 //! # Several servers
+//!
 //!
 //! An object goes by its [`NetId`]: the number of the server that made it and its number there. No [`Entity`]
 //! is sent, so a client numbers its own entities, and two servers never mean the same object by accident.
@@ -49,6 +58,8 @@
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
+
+use crate::stream::FrameKey;
 
 pub mod world;
 
@@ -133,6 +144,15 @@ pub struct Place {
     #[doc(hidden)] pub segment: u32,
     #[doc(hidden)] pub slot: u8,
     #[doc(hidden)] pub cell: Cell,
+    #[doc(hidden)] pub frame: FrameKey,
+}
+
+/// Where a frame is in the world: a place `p` in it is `origin + p.x * axes[0] + p.y * axes[1] + p.z * axes[2]`.
+/// The axes turn, scale and may shear; they must not be flat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub origin: [f64; 3],
+    pub axes: [[f64; 3]; 3],
 }
 
 /// The state of an object.
@@ -150,6 +170,7 @@ pub struct State<'a> {
 pub struct Part {
     pub segment: u32,
     pub cell: Cell,
+    pub frame: FrameKey,
     /// The segment was not in use before: no earlier version is about this cell.
     pub opened: bool,
     /// Its objects are `ids[from..from + slots]`, and so are its records.
@@ -300,7 +321,7 @@ impl EncodePart<'_> {
 
 #[doc(hidden)]
 pub trait PublisherOps: Send {
-    fn set(&mut self, object: NetId, place: &mut Option<Place>, state: State<'_>) -> bool;
+    fn set(&mut self, frame: FrameKey, object: NetId, place: &mut Option<Place>, state: State<'_>) -> bool;
     fn remove(&mut self, place: Place);
     fn publish(&mut self) -> Frame;
     fn segments(&self) -> usize;
@@ -311,6 +332,7 @@ pub trait FanoutOps: Any + Send + Sync {
     fn begin(&mut self, tick: u32, frames: &mut dyn Iterator<Item = Frame>, values: &mut dyn Iterator<Item = Value>, gone: &mut dyn Iterator<Item = NetId>);
     fn encode_parts(&mut self, parts: usize) -> Vec<EncodePart<'_>>;
     fn segments(&self) -> usize;
+    fn set_anchor(&mut self, frame: FrameKey, anchor: Option<Anchor>);
     fn clear_values(&mut self);
     fn forget_player(&mut self, player: u32);
 }
@@ -400,7 +422,11 @@ impl Publisher {
     /// Set the state of `object`, which is new when `place` is `None`. `false`: the world is full, and the
     /// object has no place.
     pub fn set(&mut self, object: NetId, place: &mut Option<Place>, state: State<'_>) -> bool {
-        self.0.set(object, place, state)
+        self.set_in(FrameKey::default(), object, place, state)
+    }
+    /// [`Publisher::set`], with the position relative to `frame`. The frame `FrameKey::default()` is the world.
+    pub fn set_in(&mut self, frame: FrameKey, object: NetId, place: &mut Option<Place>, state: State<'_>) -> bool {
+        self.0.set(frame, object, place, state)
     }
     /// Take an object out.
     pub fn remove(&mut self, place: Place) {
@@ -444,6 +470,11 @@ impl Fanout {
     /// Segments in use.
     pub fn segments(&self) -> usize {
         self.0.segments()
+    }
+    /// `frame` is at `anchor` in the world from now on. `None`, an anchor that is not finite or one with flat
+    /// axes: it is where the world is. The world's own frame, `FrameKey::default()`, cannot be moved.
+    pub fn set_anchor(&mut self, frame: FrameKey, anchor: Option<Anchor>) {
+        self.0.set_anchor(frame, anchor)
     }
     /// Everything objects said of themselves is over (the level changed).
     pub fn clear_values(&mut self) {
