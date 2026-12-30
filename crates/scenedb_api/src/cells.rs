@@ -30,11 +30,11 @@
 //! An object's position can be relative to something: the deck of a ship, a folder that was moved. Say so with
 //! [`Publisher::set_in`], under the [`FrameKey`] of that thing, and tell the fanout where the frame is with
 //! [`Fanout::set_anchor`]. Cells are cut in the frame's own coordinates, so a moving frame changes no block, and
-//! how far a player is from an object is measured in the world. Datagrams and [`Mirror`] do not know of frames:
-//! a client gets the position as it was set, relative to the same thing.
+//! how far a player is from an object is measured in the world. A client gets the position as it was set and the key of
+//! the frame ([`Seen::frame`]), and knows from elsewhere where that is. A key travels with each segment that is new to
+//! a player, in as few bytes as it needs: below 128 it is one.
 //!
 //! # Several servers
-//!
 //!
 //! An object goes by its [`NetId`]: the number of the server that made it and its number there. No [`Entity`]
 //! is sent, so a client numbers its own entities, and two servers never mean the same object by accident.
@@ -260,6 +260,8 @@ pub struct Seen<'a> {
     pub object: NetId,
     /// When it was so.
     pub tick: u32,
+    /// What its position is relative to.
+    pub frame: FrameKey,
     pub state: State<'a>,
 }
 

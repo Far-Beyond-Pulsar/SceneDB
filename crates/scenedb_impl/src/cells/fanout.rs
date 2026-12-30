@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 
-use super::block::{self, Block};
+use super::block::{self, Block, Spot};
 use super::frames::Frames;
 use super::plan::Plan;
 use super::values::{Asked, Diffs, ValueSet};
@@ -98,6 +98,8 @@ impl History {
 pub(super) struct Body {
     history: History,
     pub diffs: Diffs,
+    /// The key of the frame it is in.
+    frame: FrameKey,
     /// The turn its version is of.
     turn: u64,
     /// Its objects before this turn, if they changed in it.
@@ -183,6 +185,7 @@ impl FanoutState {
             self.wanted.push(Wanted::default());
             self.bodies.push(Body {
                 history: History::new(),
+                frame: FrameKey::default(),
                 diffs: Diffs::default(),
                 turn: 0,
                 moved: None,
@@ -199,6 +202,7 @@ impl FanoutState {
         }
         if part.opened {
             head.cell = part.cell;
+            body.frame = part.frame;
             head.frame = self.frames.insert(part.frame, part.cell, part.segment);
             head.since = head.version;
             head.open = true;
@@ -333,9 +337,10 @@ fn encode(plan: &Plan, heads: &[Head], wanted: &mut [Wanted], bodies: &mut [Body
         if state != 0 {
             let history = &body.history;
             let now = history.get(head.version, plan.stride);
+            let spot = Spot { frame: body.frame, cell: head.cell };
             body.diffs.make(state, |age, out| {
                 let base = (age != 0).then(|| (age, history.get(head.version - age, plan.stride)));
-                block::write(plan, head.cell, head.version, now, base, out);
+                block::write(plan, spot, head.version, now, base, out);
             });
         }
         if values != 0 {

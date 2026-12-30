@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use scenedb_api::cells::{
-    Ack, Audience, Budget, Fanout, Layout, Mirror, NetId, Number, Parcel, Place, Publisher, Range, Said, Seen, State,
+    Ack, Anchor, Audience, Budget, Fanout, Layout, Mirror, NetId, Number, Parcel, Place, Publisher, Range, Said, Seen, State,
     Value, Viewer,
 };
+use scenedb_api::stream::FrameKey;
 
 const STEP: f64 = 1.0 / 2048.0;
 /// Ticks a datagram takes one way.
@@ -28,6 +29,11 @@ impl Rng {
 }
 
 type Values = [f64; 9];
+/// What a player must see: what the object is on, where it is there, and its plain bytes.
+type Truth = (FrameKey, Values, [u8; 4]);
+
+const LEVEL: FrameKey = FrameKey(0);
+const PLANET: FrameKey = FrameKey(300);
 
 /// The layout: a place in the world, a turn, a size, and four plain bytes.
 fn layout() -> Layout {
@@ -51,6 +57,7 @@ fn net_id(number: u32) -> NetId {
 
 struct Object {
     number: u32,
+    on: FrameKey,
     place: Option<Place>,
     values: Values,
     velocity: [f64; 2],
@@ -72,6 +79,7 @@ struct Delivery {
 struct Player {
     viewer: Viewer,
     mirror: Mirror,
+    on: FrameKey,
     at: [f64; 3],
     knows: HashSet<NetId>,
     /// What each object says, as of which tick, and whether that lasts.
@@ -98,7 +106,9 @@ struct World {
     rests: u32,
     objects: BTreeMap<NetId, Object>,
     /// Every object's state at every tick, as published.
-    past: HashMap<(NetId, u32), (Values, [u8; 4])>,
+    past: HashMap<(NetId, u32), Truth>,
+    /// Where the planet is, if there is one. Every third object is on it and every second player.
+    planet: Option<Anchor>,
     publisher: Publisher,
     fanout: Fanout,
     players: Vec<Player>,
@@ -136,6 +146,7 @@ impl World {
             rests: u32::MAX,
             objects: BTreeMap::new(),
             past: HashMap::new(),
+            planet: None,
             fanout: Fanout::new(&layout, range),
             publisher: Publisher::new(&layout),
             players: Vec::new(),
@@ -151,6 +162,7 @@ impl World {
             world.players.push(Player {
                 viewer: Viewer::new(at, i as u32),
                 mirror: Mirror::new(&layout),
+                on: LEVEL,
                 at,
                 knows: HashSet::new(),
                 heard: HashMap::new(),
@@ -191,6 +203,7 @@ impl World {
             id,
             Object {
                 number,
+                on: if self.planet.is_some() && number % 3 == 0 { PLANET } else { LEVEL },
                 place: None,
                 values,
                 velocity,
@@ -266,7 +279,34 @@ impl World {
         self.talk();
         for player in &mut self.players {
             player.at[0] = (player.at[0] + 1.5).rem_euclid(self.side);
-            player.viewer.look_from(player.at);
+            player.viewer.look_from(in_world(self.planet, player.on, player.at));
+        }
+    }
+
+    /// Put a planet into the world, with some of what there is on it.
+    fn add_planet(&mut self) {
+        // Turned a quarter about y, and out of sight of the level's objects.
+        let axes = [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+        self.planet = Some(Anchor { origin: [1.0e11, 0.0, 0.0], axes });
+        for object in self.objects.values_mut().filter(|object| object.number % 3 == 0) {
+            object.on = PLANET;
+        }
+        for player in self.players.iter_mut().step_by(2) {
+            player.on = PLANET;
+        }
+    }
+
+    /// The planet goes on, as fast as Earth does, and every now and then something leaves it or comes to it.
+    fn fly(&mut self) {
+        if let Some(planet) = &mut self.planet {
+            planet.origin[2] += 1_000.0;
+        }
+        self.fanout.set_anchor(PLANET, self.planet);
+        if self.tick % 5 == 0 {
+            let ids: Vec<NetId> = self.objects.keys().copied().collect();
+            let id = ids[self.rng.below(ids.len())];
+            let object = self.objects.get_mut(&id).expect("it exists");
+            object.on = if object.on == LEVEL { PLANET } else { LEVEL };
         }
     }
 
@@ -277,8 +317,8 @@ impl World {
         for (&id, object) in &mut self.objects {
             let bytes = plain(id, tick.min(self.rests));
             let state = State { numbers: &object.values, bytes: &bytes };
-            assert!(self.publisher.set(id, &mut object.place, state));
-            self.past.insert((id, tick), (object.values, bytes));
+            assert!(self.publisher.set_in(object.on, id, &mut object.place, state));
+            self.past.insert((id, tick), (object.on, object.values, bytes));
         }
         let frame = self.publisher.publish();
         let (said, gone) = (self.said.drain(..), self.gone.drain(..));
@@ -353,8 +393,11 @@ impl World {
     fn check(&mut self, range: &Range) {
         for (i, player) in self.players.iter_mut().enumerate() {
             for (id, object) in &self.objects {
+                let [x, y, z, ..] = object.values;
+                let object_at = in_world(self.planet, object.on, [x, y, z]);
+                let player_at = in_world(self.planet, player.on, player.at);
                 let distance = (0..3)
-                    .map(|axis| (object.values[axis] - player.at[axis]).powi(2))
+                    .map(|axis| (object_at[axis] - player_at[axis]).powi(2))
                     .sum::<f64>()
                     .sqrt();
                 let knows = player.knows.contains(id);
@@ -364,6 +407,7 @@ impl World {
                 if knows {
                     let seen = player.mirror.find(*id).expect("a state");
                     let values = seen.state.numbers;
+                    assert_eq!(seen.frame, object.on, "player {i}, object {id:?}");
                     assert_eq!(seen.state.bytes, plain(*id, self.tick.min(self.rests)), "{id:?}");
                     assert!(
                         close(values, &object.values),
@@ -395,7 +439,17 @@ impl World {
     }
 }
 
-fn receive(player: &mut Player, parcel: Delivery, past: &HashMap<(NetId, u32), (Values, [u8; 4])>) {
+/// Where the place `at` on `on` is in the world.
+fn in_world(planet: Option<Anchor>, on: FrameKey, at: [f64; 3]) -> [f64; 3] {
+    match planet {
+        Some(Anchor { origin, axes }) if on == PLANET => {
+            std::array::from_fn(|i| origin[i] + (0..3).map(|axis| axes[axis][i] * at[axis]).sum::<f64>())
+        }
+        _ => at,
+    }
+}
+
+fn receive(player: &mut Player, parcel: Delivery, past: &HashMap<(NetId, u32), Truth>) {
     let heard = &mut player.heard;
     let mut hear = |said: Said<'_>| {
         let new = (said.tick, said.lasting, said.bytes.to_vec());
@@ -416,7 +470,8 @@ fn receive(player: &mut Player, parcel: Delivery, past: &HashMap<(NetId, u32), (
         // What cannot be read is a block whose baseline was lost with an
         // earlier subscription; what can be must be the truth.
         let state = |seen: Seen<'_>| {
-            let (values, bytes) = &past[&(seen.object, seen.tick)];
+            let (on, values, bytes) = &past[&(seen.object, seen.tick)];
+            assert_eq!(seen.frame, *on, "{seen:?}");
             assert!(close(seen.state.numbers, values), "{seen:?} is {values:?}");
             assert_eq!(seen.state.bytes, bytes, "{seen:?}");
         };
@@ -475,6 +530,40 @@ fn every_player_ends_with_what_is_in_range() {
     }
     let sent = world.players.iter().map(|p| p.bytes).sum::<usize>() - bytes;
     assert!(sent > 0 && sent < 40 * world.players.len(), "{sent} bytes");
+    world.check(&RANGE);
+}
+
+#[test]
+fn a_planet_goes_on_and_nothing_is_said_of_what_rests_on_it() {
+    let mut world = World::new(600, 12, 800.0, RANGE, 0.2);
+    world.add_planet();
+    for tick in 0..400 {
+        world.play();
+        world.fly();
+        world.step((100..150).contains(&tick).then_some(2));
+    }
+    world.rests = world.tick;
+    // The planet goes on, with its players.
+    let go_on = |world: &mut World| {
+        if let Some(planet) = &mut world.planet {
+            planet.origin[2] += 1_000.0;
+        }
+        world.fanout.set_anchor(PLANET, world.planet);
+        for player in &mut world.players {
+            player.viewer.look_from(in_world(world.planet, player.on, player.at));
+        }
+        world.step(None);
+    };
+    for _ in 0..80 {
+        go_on(&mut world);
+    }
+    world.check(&RANGE);
+    assert!(world.players.iter().all(|player| player.knows.len() > 5));
+    let said: usize = world.players.iter().map(|p| p.datagrams).sum();
+    for _ in 0..20 {
+        go_on(&mut world);
+    }
+    assert_eq!(said, world.players.iter().map(|p| p.datagrams).sum::<usize>());
     world.check(&RANGE);
 }
 
