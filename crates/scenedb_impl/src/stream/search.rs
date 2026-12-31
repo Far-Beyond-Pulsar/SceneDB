@@ -3,6 +3,7 @@
 use super::frames::Frames;
 use super::space::{grown, length, sub, touches, Path, V3};
 use super::*;
+use std::cmp::Ordering;
 
 /// The seconds of a source's motion for which chunks are brought in ahead.
 const AHEAD_SECONDS: f64 = 2.0;
@@ -66,6 +67,22 @@ impl Lens {
     }
 }
 
+/// Which of two chunks (their distances and numbers) comes first for a source at `at`: the nearer. All on the way
+/// ahead of a moving source are at no distance from it, so among those the one it gets to first: the nearest to
+/// where it is now. Never left to chance: the same way through the same chunks asks for them in the same order.
+pub(super) fn sooner(nodes: &[Node], at: V3, a: (f64, u32), b: (f64, u32)) -> Ordering {
+    let here = Path {
+        at,
+        velocity: [0.0; 3],
+        seconds: 0.0,
+    };
+    let from_here = |chunk: u32| here.distance(&nodes[chunk as usize].bounds);
+    let nearer = a.0.total_cmp(&b.0);
+    nearer
+        .then_with(|| from_here(a.1).total_cmp(&from_here(b.1)))
+        .then(a.1.cmp(&b.1))
+}
+
 fn sees(source: &Source, channel: u8) -> bool {
     channel < MAX_CHANNELS && source.channels >> channel & 1 == 1
 }
@@ -124,6 +141,12 @@ impl View {
 }
 
 impl Seeker {
+    /// Where it is in the frame of `node`.
+    pub fn place(&self, node: &Node) -> V3 {
+        let view = self.views.iter().find(|view| view.frame == node.frame);
+        view.map_or([0.0; 3], |view| view.at)
+    }
+
     /// How near `node` is to it, in ranges.
     pub fn distance(&self, channels: &Channels, node: &Node) -> f64 {
         let Some(view) = self.views.iter().find(|view| view.frame == node.frame) else {
@@ -378,7 +401,11 @@ impl Grid {
                     near.distance <= self.channels.get(node.channel).wants(node) && self.lacks(node)
                 }),
         );
-        wanted.sort_unstable_by(|a, b| b.distance.total_cmp(&a.distance));
+        let at = self.sources[source].views[view].at;
+        wanted.sort_unstable_by(|a, b| {
+            let key = |near: &Near| (near.distance, near.chunk);
+            sooner(&self.nodes, at, key(b), key(a))
+        });
         self.sources[source].views[view].wanted = wanted;
     }
 

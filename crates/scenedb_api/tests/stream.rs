@@ -713,6 +713,37 @@ fn chunks_are_looked_for_ahead_of_the_way() {
     assert_eq!(host.places(), (-4..=7).collect::<Vec<_>>());
 }
 
+/// All that a runner passes on the way is at no distance from it: what they get to first comes first, and the same
+/// way through the same chunks gives the same orders each time.
+#[test]
+fn what_a_runner_gets_to_first_comes_first() {
+    let run = |speed: f64| {
+        let mut host = Host::with(&row(-10..100));
+        for step in 0..40 {
+            let runner = Source {
+                velocity: [speed, 0.0, 0.0],
+                ..at(LEVEL, [505.0 + f64::from(step) * speed / 20.0, 5.0, 5.0])
+            };
+            host.grid.set_source(SourceKey(0), Some(runner));
+            // Too few to keep up.
+            host.step(3);
+        }
+        host.orders
+    };
+    for speed in [17.5, -17.5] {
+        let orders = run(speed);
+        let first = orders.iter().filter_map(|order| match order {
+            Order::Activate(id) => Some((id.place[0] - 50).abs()),
+            _ => None,
+        });
+        // Its cell and those within 35 m ahead, before any beside or behind.
+        assert_eq!(first.take(4).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        for _ in 0..5 {
+            assert_eq!(run(speed), orders);
+        }
+    }
+}
+
 // --- Leaving --------------------------------------------------------------------------------------------------
 
 #[test]

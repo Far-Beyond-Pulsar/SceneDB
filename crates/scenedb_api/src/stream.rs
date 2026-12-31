@@ -541,7 +541,8 @@ impl StreamGrid {
     /// The next thing to do at `now`, or nothing for now. An order is given once, and again after
     /// [`Outcome::More`].
     ///
-    /// What bodies need comes first. Then the source that was given the least time gets its nearest chunk.
+    /// What bodies need comes first. Then the source that was given the least time gets its nearest chunk;
+    /// of those on its way ahead, which are all at no distance, the one it gets to first.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self, now: Duration) -> Option<Order> {
         self.0.next(now)
