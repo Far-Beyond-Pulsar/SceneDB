@@ -162,6 +162,41 @@ pub enum AssetState {
     Failed(Arc<str>),
 }
 
+/// What a world holds of an asset, as a person would ask about it
+/// ([`World::asset_statuses`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetStage {
+    /// Named, and not being loaded yet.
+    Waiting,
+    /// A load is in flight and there is no data yet.
+    Loading,
+    /// The data is here and something uses it.
+    Resident,
+    /// The data is here and nothing uses it: the next thing to be dropped.
+    Cached,
+    /// The data here is being replaced: a reload is waiting or in flight.
+    Stale,
+    /// The data was dropped. A new reference loads it again.
+    Evicted,
+    /// The last load failed, with the loader's message.
+    Failed(Arc<str>),
+}
+
+/// One asset a world knows of ([`World::asset_statuses`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetStatus {
+    pub id: AssetId,
+    pub kind: &'static str,
+    pub source: Arc<str>,
+    pub stage: AssetStage,
+    /// How many component fields name it.
+    pub references: i64,
+    /// The data's size, when its kind reports one.
+    pub bytes: usize,
+    /// How many times it has finished (re)loading.
+    pub version: u64,
+}
+
 /// An asset in use that could not be loaded ([`World::failed_assets`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedAsset {
@@ -543,6 +578,9 @@ impl AssetBudget {
 /// it has resolved, and its in-flight loads.
 #[doc(hidden)] pub struct AssetTable {
     #[doc(hidden)] pub entries: HashMap<AssetId, Entry>,
+    /// Ids whose entry was dropped, so that they can be told from ones never
+    /// loaded.
+    #[doc(hidden)] pub dropped: HashSet<AssetId>,
     #[doc(hidden)] pub next_token: u64,
     #[doc(hidden)] pub sender: Sender<Completion>,
     #[doc(hidden)] pub receiver: Mutex<Receiver<Completion>>,
@@ -723,6 +761,10 @@ pulsar_boundary::boundary! {
         /// failed because an asset it needs did is left out: that one is
         /// listed. Cheap while nothing failed; no component is read.
         pub fn failed_assets(&self) -> Vec<FailedAsset>;
+        /// Every asset this world has loaded or is loading, and those whose
+        /// data it dropped, by kind and source. It visits each one, so call
+        /// it at a tool's pace, not every frame.
+        pub fn asset_statuses(&self) -> Vec<AssetStatus>;
         /// For each of `ids`, the entities with a component that references it
         /// or an asset that needs it, however far. It reads every component
         /// that can hold a reference: call it off the frame thread.

@@ -365,6 +365,7 @@ impl AssetTableDefaultImpl for AssetTable {
         let (sender, receiver) = channel();
         Self {
             entries: HashMap::new(),
+            dropped: HashSet::new(),
             next_token: 0,
             sender,
             receiver: Mutex::new(receiver),
@@ -435,6 +436,8 @@ pub(crate) trait WorldAssetsImpl: Sized {
     fn imp_asset_state(&self, id: AssetId) -> AssetState;
     #[allow(dead_code, clippy::all)]
     fn imp_failed_assets(&self) -> Vec<FailedAsset>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_asset_statuses(&self) -> Vec<AssetStatus>;
     #[allow(dead_code, clippy::all)]
     fn imp_asset_users(&self, ids: &[AssetId]) -> Vec<Vec<Entity>>;
     #[allow(dead_code, clippy::all)]
@@ -1187,6 +1190,59 @@ impl WorldAssetsImpl for World {
         failed
     }
 
+    fn imp_asset_statuses(&self) -> Vec<AssetStatus> {
+        let table = &self.assets;
+        let held = table.entries.iter().map(|(&id, entry)| {
+            let references = self.imp_asset_ref_count(id);
+            let waiting = table.requested.contains(&id);
+            let stage = match (&entry.state, &entry.payload) {
+                (AssetState::Failed(reason), _) => AssetStage::Failed(reason.clone()),
+                (AssetState::Ready, _) if !waiting => {
+                    if self.imp_asset_in_use(id) {
+                        AssetStage::Resident
+                    } else {
+                        AssetStage::Cached
+                    }
+                }
+                (_, Some(_)) => AssetStage::Stale,
+                (AssetState::Loading, None) => AssetStage::Loading,
+                (_, None) => AssetStage::Waiting,
+            };
+            AssetStatus {
+                id,
+                kind: entry.kind,
+                source: entry.source.clone(),
+                stage,
+                references,
+                bytes: if entry.payload.is_some() {
+                    entry.bytes
+                } else {
+                    0
+                },
+                version: entry.version,
+            }
+        });
+        let gone = table
+            .dropped
+            .iter()
+            .filter(|id| !table.entries.contains_key(id))
+            .filter_map(|&id| {
+                let (kind, source) = id.source()?;
+                Some(AssetStatus {
+                    id,
+                    kind,
+                    source,
+                    stage: AssetStage::Evicted,
+                    references: self.imp_asset_ref_count(id),
+                    bytes: 0,
+                    version: 0,
+                })
+            });
+        let mut statuses: Vec<AssetStatus> = held.chain(gone).collect();
+        statuses.sort_by(|a, b| (a.kind, &a.source).cmp(&(b.kind, &b.source)));
+        statuses
+    }
+
     fn imp_asset_users(&self, ids: &[AssetId]) -> Vec<Vec<Entity>> {
         // Which of `ids` a reference to each asset counts for.
         let mut counts_for: HashMap<HandleId, Vec<usize>> = HashMap::new();
@@ -1353,12 +1409,11 @@ impl WorldAssetsImpl for World {
 
     /// Forget `id`'s entry and give back the references it held.
     fn drop_entry(&mut self, id: AssetId) {
-        if let Some(composed) = self
-            .assets
-            .entries
-            .remove(&id)
-            .and_then(|entry| entry.composed)
-        {
+        let Some(entry) = self.assets.entries.remove(&id) else {
+            return;
+        };
+        self.assets.dropped.insert(id);
+        if let Some(composed) = entry.composed {
             self.set_needs(id, &composed.needs, &[]);
         }
     }
@@ -1902,6 +1957,7 @@ pub(crate) const API_ASSETS_WORLD: pulsar_scenedb::assets::WorldAssetsFns = puls
     asset_in_use: <World as WorldAssetsImpl>::imp_asset_in_use,
     asset_state: <World as WorldAssetsImpl>::imp_asset_state,
     failed_assets: <World as WorldAssetsImpl>::imp_failed_assets,
+    asset_statuses: <World as WorldAssetsImpl>::imp_asset_statuses,
     asset_users: <World as WorldAssetsImpl>::imp_asset_users,
     asset_version: <World as WorldAssetsImpl>::imp_asset_version,
     asset_ref_count: <World as WorldAssetsImpl>::imp_asset_ref_count,
