@@ -406,6 +406,9 @@ impl Grid {
             let key = |near: &Near| (near.distance, near.chunk);
             sooner(&self.nodes, at, key(b), key(a))
         });
+        wanted
+            .iter()
+            .for_each(|near| self.begin_to_want(near.chunk));
         self.sources[source].views[view].wanted = wanted;
     }
 
@@ -469,6 +472,7 @@ impl Grid {
 
     fn ask_first(&mut self, chunk: u32, need: Need) {
         if need != Need::Stay && self.is_wanting(chunk) {
+            self.begin_to_want(chunk);
             self.first.push(First {
                 chunk,
                 need,
@@ -476,6 +480,15 @@ impl Grid {
                 ready: false,
             });
             self.work = true;
+        }
+    }
+
+    /// From when a chunk that is out waits.
+    fn begin_to_want(&mut self, chunk: u32) {
+        let node = &mut self.nodes[chunk as usize];
+        if node.state == ChunkState::Out && !node.has(WANTED) {
+            node.flags |= WANTED;
+            node.since = self.now;
         }
     }
 

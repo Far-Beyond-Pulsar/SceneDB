@@ -9,6 +9,7 @@
 //! | `bodies` | what each body needs |
 //! | `orders` | whose turn it is, and what comes of an order |
 //! | `memory` | the limit of a channel |
+//! | `reports` | how it stands with each chunk, for a debug view |
 //! | `records`, `events` | what play changed, and what happened |
 //!
 //! Every chunk has a [`Node`]. A source keeps the chunks within leaving distance in a list and holds each of
@@ -31,6 +32,7 @@ mod frames;
 mod memory;
 mod orders;
 mod records;
+mod reports;
 mod search;
 mod space;
 pub(crate) mod tiles;
@@ -52,6 +54,8 @@ const WAITING: u8 = 4;
 const EVICTED: u8 = 8;
 /// An order on it was given and not answered.
 const OPEN: u8 = 16;
+/// It is out and somebody wants it, since [`Node::since`].
+const WANTED: u8 = 32;
 
 /// Which queue of what leaves a chunk is in.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +92,7 @@ struct Node {
     /// What it takes. While it is out, the most it took when it was in the world last, or since: it may take less
     /// when it is only ready, and would come and go if that were expected.
     bytes: u64,
-    /// When it came to its state.
+    /// When it came to its state, or when it was wanted while it is out.
     since: u64,
 }
 
@@ -370,7 +374,7 @@ impl Grid {
         match node.state {
             ChunkState::Out => {
                 if node.holders == 0 {
-                    self.nodes[chunk as usize].flags &= !(FAILED | EVICTED);
+                    self.nodes[chunk as usize].flags &= !(FAILED | EVICTED | WANTED);
                     if self.nodes[chunk as usize].has(REMOVED) {
                         self.free(chunk);
                     }
@@ -938,6 +942,10 @@ impl StreamGridOps for Grid {
                 each(self.id(chunk), state);
             }
         }
+    }
+
+    fn visit_reports(&self, each: &mut dyn FnMut(ChunkReport)) {
+        self.report_all(each)
     }
 
     fn open_events(&self) -> EventCursor {
