@@ -143,6 +143,7 @@ pub mod schedule;
 pub mod simd;
 pub mod snapshot;
 pub mod spatial;
+pub mod stats;
 pub mod stream;
 pub mod time;
 pub mod token;
@@ -255,6 +256,7 @@ pub use spatial::{
     Aabb, Frustum, InstanceInfo, SpatialCell, INSTANCE_INFO_COLUMN, SPATIAL_COLUMNS,
     TRANSFORM_COLUMN,
 };
+pub use stats::WorldStats;
 pub use time::GameTime;
 pub use token::{HasTypeToken, TypeToken};
 pub use component_ref::{ComponentHandle, ComponentRef};

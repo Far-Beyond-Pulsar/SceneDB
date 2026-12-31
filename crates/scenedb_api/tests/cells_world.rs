@@ -5,8 +5,8 @@ extern crate scenedb_api as pulsar_scenedb;
 
 use std::collections::VecDeque;
 
-use pulsar_scenedb::cells::world::{SchemaError, WorldMirror, WorldPublisher, WorldSchema};
-use pulsar_scenedb::cells::{Ack, Budget, Fanout, Parcel, Range, Viewer};
+use pulsar_scenedb::cells::world::{SchemaError, WorldFrame, WorldMirror, WorldPublisher, WorldSchema};
+use pulsar_scenedb::cells::{Ack, Budget, Cell, Fanout, NetId, Parcel, Part, Range, Viewer};
 use pulsar_scenedb::{Entity, ReplicationRegistry, World};
 use pulsar_scenedb_derive::Replicate;
 
@@ -266,6 +266,55 @@ fn components_come_and_go() {
     game.world.despawn(thing);
     game.settle();
     assert_eq!((game.publisher.len(), entities(&game.players[0].world)), (0, 0));
+}
+
+/// Where the publisher's index has `entity` after a frame: the blocks that were sent with it in them.
+fn blocks(made: &WorldFrame, id: NetId) -> Vec<(u32, Cell)> {
+    let parts = made.frame.parts.iter();
+    let holds = |part: &&Part| made.frame.ids[part.from as usize..][..part.slots as usize].contains(&id);
+    parts.filter(holds).map(|part| (part.segment, part.cell)).collect()
+}
+
+#[test]
+fn a_move_updates_the_cells_once_and_leaves_nothing_behind() {
+    let mut game = Game::new(0, 0.0);
+    let thing = game.world.spawn();
+    game.world.insert(thing, place(10.0));
+    // A neighbour keeps the first cell in use.
+    let neighbour = game.world.spawn();
+    game.world.insert(neighbour, place(12.0));
+    let made = game.publisher.publish(&game.world);
+    let id = game.publisher.net_id(thing).unwrap();
+    let [(first, cell)] = blocks(&made, id)[..] else { panic!("it is in one cell") };
+    let quiet = |made: WorldFrame| {
+        made.frame.parts.is_empty() && made.frame.closed.is_empty() && made.values.is_empty() && made.gone.is_empty()
+    };
+    assert!(quiet(game.publisher.publish(&game.world)));
+
+    // Written three times in one frame, it is moved once, to where it was put last.
+    for x in [300.0, 600.0, 900.0] {
+        game.world.get_mut::<Place>(thing).unwrap().at[0] = x;
+    }
+    let made = game.publisher.publish(&game.world);
+    let [(second, there)] = blocks(&made, id)[..] else { panic!("it is in one cell") };
+    assert_ne!((first, cell), (second, there));
+    let mut sent: Vec<u32> = made.frame.parts.iter().map(|part| part.segment).collect();
+    sent.sort_unstable();
+    let mut both = [first, second];
+    both.sort_unstable();
+    assert_eq!(sent, both, "the cell it left and the one it came to, once each");
+    let left = made.frame.parts.iter().find(|part| part.segment == first).unwrap();
+    let ids = &made.frame.ids[left.from as usize..][..left.slots as usize];
+    let ids: Vec<NetId> = ids.iter().copied().filter(|id| !id.is_none()).collect();
+    let stays = game.publisher.net_id(neighbour).unwrap();
+    assert_eq!((left.cell, ids), (cell, vec![stays]), "only the neighbour is left there");
+    assert!(quiet(game.publisher.publish(&game.world)), "the next frame has nothing to do");
+
+    // The last one to leave closes the cell.
+    game.world.get_mut::<Place>(thing).unwrap().at[0] = -900.0;
+    let made = game.publisher.publish(&game.world);
+    assert_eq!((blocks(&made, id).len(), made.frame.closed), (1, vec![second]));
+    assert!(quiet(game.publisher.publish(&game.world)));
 }
 
 /// Things walk, change, appear, vanish and come into and out of range while a fifth of everything is lost. When it

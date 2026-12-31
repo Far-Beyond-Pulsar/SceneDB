@@ -157,6 +157,8 @@ impl<T: Any + Send + Sync + 'static> Component for T {}
 #[doc(hidden)] pub trait ErasedColumn: Any + Send + Sync {
     fn type_id(&self) -> TypeId;
     fn len(&self) -> usize;
+    /// The values the column has memory for.
+    fn capacity(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -300,6 +302,10 @@ impl<T: Component> ErasedColumn for Column<T> {
 
     fn len(&self) -> usize {
         self.data.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.data.capacity()
     }
 
     // SAFETY: row < self.data.len() (caller guarantees)
