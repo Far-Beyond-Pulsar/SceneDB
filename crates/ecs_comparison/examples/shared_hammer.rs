@@ -15,7 +15,7 @@
 //! makes the run exit non-zero.
 //!
 //! ```text
-//! cargo run --release -p scenedb_api --features gpu --example shared_hammer -- [--secs 2] [--writers 1,2,4,8] [--entities 64] [--json out.json]
+//! cargo run --release -p ecs_comparison --features gpu --example shared_hammer -- [--secs 2] [--writers 1,2,4,8] [--entities 64] [--json out.json]
 //! ```
 //!
 //! Output is a markdown table; with `--json` it also writes the cells as JSON

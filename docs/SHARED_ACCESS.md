@@ -10,11 +10,11 @@ hooks, batches) is documented at the top of `shared.rs`; moving readers over is 
 `tests/shared_access.rs` (stress: torn reads, plain `get`/query/`get_dyn` reads under an `RwLock` beside writers,
 journal and tracker completeness, despawn/index reuse, batches), `tests/shared_loom.rs` (seqlock and the dirty-mark
 handshake), `tests/shared_gpu_mirror.rs` (`--features gpu`: mirror equals the row, batches uploaded whole),
-`examples/shared_hammer.rs`. Not done: Miri, ThreadSanitizer.
+`crates/ecs_comparison/examples/shared_hammer.rs`. Not done: Miri, ThreadSanitizer.
 
 ## The hammer (measurements)
 
-`cargo run --release -p scenedb_api --example shared_hammer -- --secs 1.5 --repeats 3 --writers 1,2,4,8` (see its
+`cargo run --release -p ecs_comparison --example shared_hammer -- --secs 1.5 --repeats 3 --writers 1,2,4,8` (see its
 header). Per cell: W writer threads (8-word values), one observer (continuous reads, checks every value), one frame
 thread (takes exclusive access every ~250 us, reads all entities, holds 20 us, records the wait). Disjoint = each
 writer owns its entities; hot = all writers hit one entity. Any torn read or lost write fails the run; none occurred.
@@ -43,7 +43,7 @@ exclusive lock (bevy 1.1 us, plain journal 1.4 us). The 99th percentile is at th
 moves between runs (shared 3-30 us, exclusive lock 43-46 us, bevy 28-31 us): compare medians. Write p99: exclusive lock
 38.2 us, shared 0.3 us, batched 0.09 us, bevy 22.4 us. Observer reads: exclusive lock 0.5M/s, shared 15.3M/s.
 
-### Bulk pass against other ECSs (`examples/bulk_compare.rs`)
+### Bulk pass against other ECSs (`crates/ecs_comparison/examples/bulk_compare.rs`)
 
 One pass overwriting a 32-byte component on 1 000 000 entities, as parallel as each engine allows, each used as its own
 documentation does this job (bevy_ecs `iter_mut` / `par_iter_mut`, hecs `query_mut` / `iter_batched` + rayon,

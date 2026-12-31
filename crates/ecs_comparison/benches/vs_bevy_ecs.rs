@@ -6,7 +6,7 @@
 //! `b.iter()` closure, same as `ecs_bench.rs`'s own methodology.
 //!
 //! Run with:
-//!   cargo bench --bench vs_bevy_ecs
+//!   cargo bench -p ecs_comparison --bench vs_bevy_ecs
 //!
 //! Read the output as `pulsar_scenedb/<case>` vs `bevy_ecs/<case>` pairs
 //! within each criterion group -- criterion reports each independently;
