@@ -31,7 +31,7 @@ pub struct InstanceInfo {
     pub flags: u32,      // @4 — bit 0 reserved: near-clip CPU twin (M3-β); rest 0
 }
 
-#[doc(hidden)] pub const _: () = assert!(std::mem::size_of::<InstanceInfo>() == 8);
+#[doc(hidden)]  const _: () = assert!(std::mem::size_of::<InstanceInfo>() == 8);
 
 unsafe impl crate::page::Pod for InstanceInfo {}
 

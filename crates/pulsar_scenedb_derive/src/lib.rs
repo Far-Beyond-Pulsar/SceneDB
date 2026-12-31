@@ -30,7 +30,7 @@ mod var_len;
 pub fn derive_scene_store(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     scene_store::expand(input)
-        .unwrap_or_else(|err| err.to_compile_error().into())
+        .unwrap_or_else(|err| err.to_compile_error())
         .into()
 }
 
@@ -62,7 +62,7 @@ pub fn derive_scene_store(input: TokenStream) -> TokenStream {
 pub fn derive_replicate(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     replicate::expand(input)
-        .unwrap_or_else(|err| err.to_compile_error().into())
+        .unwrap_or_else(|err| err.to_compile_error())
         .into()
 }
 

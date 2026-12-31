@@ -109,7 +109,7 @@ pub struct CellMetadataRow {
     pub domain: u32,
 }
 
-#[doc(hidden)] pub const _: () = assert!(std::mem::size_of::<CellMetadataRow>() == 8);
+#[doc(hidden)] const _: () = assert!(std::mem::size_of::<CellMetadataRow>() == 8);
 
 unsafe impl crate::page::Pod for CellMetadataRow {}
 

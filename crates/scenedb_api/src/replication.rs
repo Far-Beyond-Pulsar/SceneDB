@@ -1686,12 +1686,12 @@ impl Default for CpuSimulateWitness {
     }
 }
 
-#[doc(hidden)] pub const _: () = assert!(
+#[doc(hidden)]  const _: () = assert!(
     cfg!(target_endian = "little"),
     "SceneDB replication requires a little-endian target"
 );
 
-#[doc(hidden)] pub const _: fn() = || {
+#[doc(hidden)]  const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ReplicationRegistry>();
     assert_send_sync::<ReplicationSchema>();

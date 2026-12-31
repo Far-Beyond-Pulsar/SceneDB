@@ -470,7 +470,7 @@ fn lock_seq(seq: &AtomicU64) -> u64 {
 #[inline(always)]
 const fn words<T>() -> bool {
     assert!(size_of::<T>() > 0, "SharedPlain: zero-sized types have nothing to share");
-    size_of::<T>() % 4 == 0 && std::mem::align_of::<T>() >= 4
+    size_of::<T>().is_multiple_of(4) && std::mem::align_of::<T>() >= 4
 }
 
 /// Copy `*src` out with atomic relaxed loads.

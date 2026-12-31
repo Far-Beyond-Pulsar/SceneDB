@@ -764,7 +764,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                         _ => return Err(unsupported_heavy_composition_error(&ident)),
                     },
                     TyShape::List(_) => return Err(unsupported_heavy_composition_error(&ident)),
-                    TyShape::Leaf(_) => unreachable!("contains_heavy true on a Leaf"),
+                    TyShape::Leaf => unreachable!("contains_heavy true on a Leaf"),
                 }
             }
         }
