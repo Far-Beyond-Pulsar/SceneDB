@@ -1982,12 +1982,26 @@ fn payload_size(kind: &str, payload: &AssetPayload) -> usize {
 
 
 /// How many threads run loaders: half the machine's parallelism, at least 4,
-/// so one slow load does not hold up the rest and the other half stays free
-/// for the frame thread, the renderer's encoder threads and physics (a load
-/// is a cook: all-core CPU work that would otherwise preempt them and show up
-/// as frame-time spikes while a level streams in). Loads beyond it queue.
+/// so one slow load does not hold up the rest, but always two cores fewer than
+/// the machine has. Those stay free for the frame thread, the renderer's
+/// encoder threads and physics: a load is a cook, CPU work that would
+/// otherwise preempt them and show up as frame-time spikes while a level
+/// streams in. Loads beyond it queue.
 pub fn asset_load_workers() -> usize {
-    (std::thread::available_parallelism().map_or(8, |n| n.get()) / 2).max(4)
+    loader_count(std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+fn loader_count(cores: usize) -> usize {
+    (cores / 2).max(4).min(cores.saturating_sub(2)).max(1)
+}
+
+#[cfg(test)]
+mod loader_count_tests {
+    #[test]
+    fn loaders_leave_two_cores_to_the_frame() {
+        let counts = [1, 2, 4, 6, 8, 16, 32].map(super::loader_count);
+        assert_eq!(counts, [1, 1, 2, 4, 4, 8, 16]);
+    }
 }
 
 /// Queue `job` on the loader threads, starting them on first use.
