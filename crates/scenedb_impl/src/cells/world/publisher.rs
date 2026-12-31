@@ -9,6 +9,7 @@ use super::super::publisher::PublisherState;
 use super::super::{Audience, NetId, Place, PublisherOps, State as Record, Value};
 use super::{write_self, Kinds, Where, Who, WorldFrame, WorldPublisherOps, WorldSchema, SELF};
 use crate::change_journal::{ChangeCursor, ChangeRead};
+use pulsar_scenedb::stream::FrameKey;
 use crate::{Entity, World};
 
 struct Object {
@@ -196,7 +197,7 @@ impl State {
                     }
                 }
             }
-            cells.set(object.net, &mut object.place, Record { numbers, bytes: plain });
+            cells.set(FrameKey::default(), object.net, &mut object.place, Record { numbers, bytes: plain });
         }
     }
 }

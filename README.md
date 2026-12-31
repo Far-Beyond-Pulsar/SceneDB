@@ -1493,7 +1493,7 @@ Reallocation preserves existing bytes via a `copy_buffer_to_buffer`, and bumps `
 | Assets | GPU | `GeometryArena`, `MeshRegistry`, `ClusterBuffer`, `TextureStore`, `MeshletBuffer` | GPU-side asset storage with suballocation, keyed through `GpuBufferRegistry` |
 | Lease | CPU | `Lease`, `LeaseMask`, `Scratchpad` | RAII read leases, decaying per-frame scratch buffers |
 | **Replication** | CPU | `ChangeTracker`, `CpuSimulateWitness`, `Delta`, `Replicable`, `ReplicationRegistry`, `SchemaBuilder`, `RelevanceSet`, `EntityCellMap`, `AuthorityTable`, `EventBatch`, `Snapshot`, `Reconciler` | Per-frame change tracking, safe generic delta encoding (`Pod` + owned/heap data via `Replicable`), interest management, ownership, condition filtering, RPC channel, world snapshots + resync, client prediction reconciliation |
-| **Replication by cells** | CPU | `cells::{Publisher, Fanout, Viewer, Mirror}`, `cells::world::{WorldSchema, WorldPublisher, WorldMirror}` | A server's world for many players over a network that loses packets: byte diffs with offsets, made once per cell and shared |
+| **Replication by cells** | CPU | `cells::{Publisher, Fanout, Viewer, Mirror}`, `cells::world::{WorldSchema, WorldPublisher, WorldMirror}` | A server's world for many players over a network that loses packets: byte diffs with offsets, made once per cell and shared. Positions may be relative to a moving frame (`Publisher::set_in`, `Fanout::set_anchor`) |
 
 ## Crates
 

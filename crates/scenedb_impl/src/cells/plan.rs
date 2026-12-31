@@ -9,12 +9,12 @@ use super::{Cell, Layout, State, MAX_RECORD, MAX_SLOTS};
 const STAY: i64 = 16;
 /// Most bytes of a whole block in a datagram.
 const BLOCK_BYTES: usize = 1000;
-/// A block's own head at most: version, age, cell, two masks.
-const HEAD_BYTES: usize = 2 + 15 + 8;
+/// A block's own head at most: version, age, frame, cell, two masks.
+const HEAD_BYTES: usize = 2 + 10 + 15 + 8;
 /// Largest id on the wire.
 const ID_BYTES: usize = 10;
 /// Changed whenever datagrams are read in another way.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 /// Where a number is in a record.
 #[derive(Clone, Copy, Debug)]

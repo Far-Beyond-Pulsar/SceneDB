@@ -6,6 +6,7 @@ use ahash::AHashMap;
 
 use super::plan::Plan;
 use super::{Cell, Frame, NetId, Part, Place, PublisherOps, State, MAX_SEGMENTS};
+use pulsar_scenedb::stream::FrameKey;
 
 /// Frames that may be on their way to the reader. After that the changes wait.
 const MOST_FRAMES: usize = 4;
@@ -13,6 +14,7 @@ const MOST_FRAMES: usize = 4;
 /// A segment as it will be published next.
 struct Draft {
     cell: Cell,
+    frame: FrameKey,
     /// Its slots up to the last one that holds an object.
     used: u8,
     changed: bool,
@@ -29,7 +31,7 @@ pub(super) struct PublisherState {
     ids: Vec<NetId>,
     /// Their records.
     bytes: Vec<u8>,
-    cells: AHashMap<Cell, Vec<u32>>,
+    cells: AHashMap<(FrameKey, Cell), Vec<u32>>,
     free: Vec<u32>,
     changed: Vec<u32>,
     record: Vec<u8>,
@@ -67,19 +69,19 @@ impl PublisherState {
         segment as usize * self.plan.slots
     }
 
-    fn take_slot(&mut self, cell: Cell, object: NetId) -> Option<Place> {
+    fn take_slot(&mut self, frame: FrameKey, cell: Cell, object: NetId) -> Option<Place> {
         let slots = self.plan.slots;
-        let known = self.cells.entry(cell).or_default();
+        let known = self.cells.entry((frame, cell)).or_default();
         for &segment in known.iter() {
             let ids = &mut self.ids[segment as usize * slots..][..slots];
             if let Some(slot) = ids.iter().position(|id| id.is_none()) {
                 ids[slot] = object;
                 let used = &mut self.segments[segment as usize].used;
                 *used = (*used).max(slot as u8 + 1);
-                return Some(Place { segment, slot: slot as u8, cell });
+                return Some(Place { segment, slot: slot as u8, cell, frame });
             }
         }
-        let new = Draft { cell, used: 1, changed: false, open: false };
+        let new = Draft { cell, frame, used: 1, changed: false, open: false };
         let segment = match self.free.pop() {
             Some(segment) => {
                 self.segments[segment as usize] = new;
@@ -87,7 +89,7 @@ impl PublisherState {
             }
             None if self.segments.len() == MAX_SEGMENTS => {
                 if known.is_empty() {
-                    self.cells.remove(&cell);
+                    self.cells.remove(&(frame, cell));
                 }
                 return None;
             }
@@ -100,16 +102,16 @@ impl PublisherState {
         };
         known.push(segment);
         self.ids[segment as usize * slots] = object;
-        Some(Place { segment, slot: 0, cell })
+        Some(Place { segment, slot: 0, cell, frame })
     }
 
     /// The segment is empty: it belongs to no cell.
     fn release(&mut self, segment: u32) {
-        let cell = self.segments[segment as usize].cell;
-        if let Some(known) = self.cells.get_mut(&cell) {
+        let Draft { cell, frame, .. } = self.segments[segment as usize];
+        if let Some(known) = self.cells.get_mut(&(frame, cell)) {
             known.retain(|&other| other != segment);
             if known.is_empty() {
-                self.cells.remove(&cell);
+                self.cells.remove(&(frame, cell));
             }
         }
         self.free.push(segment);
@@ -117,16 +119,17 @@ impl PublisherState {
 }
 
 impl PublisherOps for PublisherState {
-    fn set(&mut self, object: NetId, place: &mut Option<Place>, state: State<'_>) -> bool {
+    fn set(&mut self, frame: FrameKey, object: NetId, place: &mut Option<Place>, state: State<'_>) -> bool {
         debug_assert!(!object.is_none(), "it is the mark of an empty slot");
-        let home = place.map(|place| place.cell);
+        // Another frame's cells mean nothing here.
+        let home = place.filter(|place| place.frame == frame).map(|place| place.cell);
         let cell = self.plan.place(state, home, &mut self.record);
         let moves = home != Some(cell);
         if moves {
             if let Some(place) = place.take() {
                 self.remove(place);
             }
-            *place = self.take_slot(cell, object);
+            *place = self.take_slot(frame, cell, object);
         }
         let Some(Place { segment, slot, .. }) = *place else { return false };
         let at = (self.first(segment) + usize::from(slot)) * self.plan.stride;
@@ -176,6 +179,7 @@ impl PublisherOps for PublisherState {
             frame.parts.push(Part {
                 segment,
                 cell: draft.cell,
+                frame: draft.frame,
                 opened: !std::mem::replace(&mut draft.open, true),
                 from: frame.ids.len() as u32,
                 slots: used as u32,

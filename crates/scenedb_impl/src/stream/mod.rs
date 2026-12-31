@@ -33,7 +33,7 @@ mod orders;
 mod records;
 mod search;
 mod space;
-mod tiles;
+pub(crate) mod tiles;
 
 use bodies::{Known, Need};
 use frames::Frames;

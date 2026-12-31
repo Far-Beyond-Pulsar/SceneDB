@@ -6,7 +6,7 @@ pub use pulsar_scenedb::cells::*;
 mod block;
 mod diff;
 mod fanout;
-mod grid;
+mod frames;
 mod mirror;
 mod plan;
 mod publisher;

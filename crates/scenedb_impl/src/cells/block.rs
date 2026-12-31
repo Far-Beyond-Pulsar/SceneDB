@@ -3,7 +3,7 @@
 //! ```text
 //! version  u8     its low byte
 //! age      u8     how many versions back the one it builds on is, 0 for none; the high bit: objects changed
-//! cell            only without one to build on: three signed varints
+//! frame, cell     only without one to build on: a varint, and three signed ones
 //! changed  mask   the slots whose record changed
 //! moved    mask   only if objects changed: the slots that hold another one now, or none
 //! then for each of these slots, in order: the id if it moved, and the runs of its diff if it changed
@@ -12,6 +12,7 @@
 //! A slot with another object than before starts from the record at rest, not from the old object's.
 
 use super::plan::Plan;
+use pulsar_scenedb::stream::FrameKey;
 use super::wire::{put_id, put_mask, put_varint, unzigzag, zigzag, Reader};
 use super::{diff, Cell, NetId, ReadError, HISTORY};
 
@@ -38,7 +39,14 @@ impl<'a> Block<'a> {
     }
 }
 
-/// The same, owned.
+/// Which cell a segment is of.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Spot {
+    pub frame: FrameKey,
+    pub cell: Cell,
+}
+
+/// The same as [`Block`], owned.
 #[derive(Clone, Default)]
 pub(super) struct OwnBlock {
     pub ids: Vec<NetId>,
@@ -53,7 +61,7 @@ impl OwnBlock {
 
 /// Append the diff that makes `new`, which is `version`, of `base`: its age and the block. Appends nothing when
 /// both are the same.
-pub(super) fn write(plan: &Plan, cell: Cell, version: u32, new: Block<'_>, base: Option<(u32, Block<'_>)>, out: &mut Vec<u8>) {
+pub(super) fn write(plan: &Plan, spot: Spot, version: u32, new: Block<'_>, base: Option<(u32, Block<'_>)>, out: &mut Vec<u8>) {
     let (age, old) = base.unwrap_or((0, Block::EMPTY));
     let (mut changed, mut moved) = (0u32, 0u32);
     let from = |slot: usize, now: NetId| if old.id(slot) == now { old.record(slot, plan) } else { &plan.rest[..] };
@@ -70,7 +78,8 @@ pub(super) fn write(plan: &Plan, cell: Cell, version: u32, new: Block<'_>, base:
     out.push(version as u8);
     out.push(age as u8 | if moved != 0 { MOVED } else { 0 });
     if age == 0 {
-        cell.0.into_iter().for_each(|place| put_varint(out, zigzag(place).into()));
+        put_varint(out, spot.frame.0);
+        spot.cell.0.into_iter().for_each(|place| put_varint(out, zigzag(place).into()));
     }
     put_mask(out, changed, plan.slots);
     if moved != 0 {
@@ -94,9 +103,9 @@ pub(super) fn write(plan: &Plan, cell: Cell, version: u32, new: Block<'_>, base:
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Head {
     pub version: u8,
-    /// 0: it builds on nothing, and `cell` says where the segment is.
+    /// 0: it builds on nothing, and `spot` says where the segment is.
     pub age: u8,
-    pub cell: Cell,
+    pub spot: Spot,
     changed: u32,
     moved: u32,
 }
@@ -110,9 +119,10 @@ impl Head {
         if u32::from(age) >= HISTORY {
             return Err(ReadError::Invalid);
         }
-        let mut cell = Cell::default();
+        let mut spot = Spot::default();
         if age == 0 {
-            for place in &mut cell.0 {
+            spot.frame = FrameKey(from.varint()?);
+            for place in &mut spot.cell.0 {
                 *place = unzigzag(from.u32()?);
             }
         }
@@ -131,7 +141,7 @@ impl Head {
                 diff::check(from, plan.size)?;
             }
         }
-        Ok((Self { version, age, cell, changed, moved }, body))
+        Ok((Self { version, age, spot, changed, moved }, body))
     }
 
     /// Whether the diff only changes objects that `block` holds.

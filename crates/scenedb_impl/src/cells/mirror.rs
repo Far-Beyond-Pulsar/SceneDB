@@ -4,17 +4,17 @@ use std::collections::VecDeque;
 
 use ahash::AHashMap;
 
-use super::block::{Block, Head, OwnBlock};
+use super::block::{Block, Head, OwnBlock, Spot};
 use super::plan::Plan;
 use super::values::read_values;
 use super::wire::Reader;
-use super::{Ack, Cell, MirrorOps, NetId, ReadError, Said, Seen, HISTORY, SHARED, VALUES};
+use super::{Ack, MirrorOps, NetId, ReadError, Said, Seen, HISTORY, SHARED, VALUES};
 
 /// Most segments a client holds. A server's limit on the objects of one player keeps far below it.
 const MOST_SEGMENTS: usize = 1 << 14;
 
 struct Segment {
-    cell: Cell,
+    spot: Spot,
     /// When it was last heard of.
     tick: u32,
     /// The versions a diff may build on, oldest first, by the low byte of their number. The last is the newest.
@@ -63,7 +63,7 @@ impl MirrorState {
             if self.segments.len() >= MOST_SEGMENTS && !self.segments.contains_key(&id) {
                 return Err(ReadError::Invalid);
             }
-            fresh.insert(Segment { cell: head.cell, tick, versions: VecDeque::new() })
+            fresh.insert(Segment { spot: head.spot, tick, versions: VecDeque::new() })
         } else {
             let segment = self.segments.get_mut(&id).ok_or(ReadError::Unknown)?;
             let base = head.version.wrapping_sub(head.age);
@@ -82,8 +82,8 @@ impl MirrorState {
         head.apply(&self.plan, &mut body, &mut now)?;
         segment.tick = tick;
         for (slot, &object) in now.ids.iter().enumerate().filter(|(_, id)| !id.is_none()) {
-            let state = self.plan.state(segment.cell, now.view().record(slot, &self.plan), &mut self.numbers);
-            seen(Seen { object, tick, state });
+            let state = self.plan.state(segment.spot.cell, now.view().record(slot, &self.plan), &mut self.numbers);
+            seen(Seen { object, tick, frame: segment.spot.frame, state });
         }
         if let Some(at) = segment.versions.iter().position(|(version, _)| *version == head.version) {
             segment.versions.remove(at);
@@ -95,7 +95,7 @@ impl MirrorState {
         self.spare.truncate(HISTORY as usize);
         if let Some(mut fresh) = fresh {
             // What was known of it still counts, unless the segment is another cell's now.
-            if let Some(old) = self.segments.remove(&id).filter(|old| old.cell == fresh.cell) {
+            if let Some(old) = self.segments.remove(&id).filter(|old| old.spot == fresh.spot) {
                 let newest = fresh.versions.pop_back();
                 fresh.versions = old.versions;
                 fresh.versions.retain(|(version, _)| *version != head.version);
@@ -153,7 +153,8 @@ impl MirrorOps for MirrorState {
         let found = self.segments.values().filter_map(|segment| Some((segment, holds(segment)?)));
         let (segment, (tick, slot)) = found.max_by_key(|(_, (tick, _))| *tick)?;
         let record = segment.versions.back()?.1.view().record(slot, &self.plan);
-        Some(Seen { object, tick, state: self.plan.state(segment.cell, record, &mut self.numbers) })
+        let state = self.plan.state(segment.spot.cell, record, &mut self.numbers);
+        Some(Seen { object, tick, frame: segment.spot.frame, state })
     }
 
     fn forget(&mut self, tick: u32, segments: &[u32]) {

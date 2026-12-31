@@ -66,6 +66,7 @@ struct Subscription {
     segment: u32,
     /// Where the segment was at the last look. One that moved since is left alone until the next.
     cell: Cell,
+    frame: u32,
     state: Progress,
     values: Progress,
     /// Datagrams before this one are from an earlier subscription.
@@ -220,12 +221,13 @@ impl ViewerState {
                 self.drop_segment(&gone);
             }
             let period = period(distance2, enter2);
-            let Head { cell, roster, .. } = world.heads[segment as usize];
+            let Head { cell, frame, roster, .. } = world.heads[segment as usize];
             match old.next_if(|s| s.segment == segment) {
-                Some(kept) => next.push(Subscription { cell, period, ..kept }),
+                Some(kept) => next.push(Subscription { cell, frame, period, ..kept }),
                 None => next.push(Subscription {
                     segment,
                     cell,
+                    frame,
                     state: Progress::new(world.tick),
                     values: Progress::new(world.tick),
                     since: self.number.wrapping_add(1),
@@ -267,7 +269,7 @@ impl ViewerState {
         for (at, subscription) in subscriptions.iter_mut().enumerate() {
             let segment = subscription.segment;
             let head = &world.heads[segment as usize];
-            if head.cell != subscription.cell {
+            if (head.frame, head.cell) != (subscription.frame, subscription.cell) {
                 continue;
             }
             if head.roster != subscription.roster {
@@ -445,7 +447,7 @@ impl ViewerOps for ViewerState {
         self.dropped.clear();
         self.picks.clear();
         let exit2 = world.range.exit * world.range.exit;
-        let opened = |cell: &Cell| world.distance2(self.position, *cell) <= exit2;
+        let opened = |(frame, cell): &(u32, Cell)| world.distance2(self.position, *frame, *cell) <= exit2;
         let look = world.tick.wrapping_sub(self.look_at) < 1 << 31 || self.number == 0;
         let look = look || world.opened.iter().any(opened);
         if look {
