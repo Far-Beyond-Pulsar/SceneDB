@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use pulsar_scenedb::{
     asset_load_workers, register_binding, register_loader, register_payload_size, AssetId,
-    AssetPayload, AssetState, AssetView, Entity, SceneStore, World,
+    AssetPayload, AssetStage, AssetState, AssetView, Entity, SceneStore, World,
 };
 
 /// A mesh-like component: it names its asset, and its binding fills in
@@ -826,4 +826,73 @@ fn a_list_of_references_counts_each_entry_and_rebinds_only_new_ones() {
     assert!(world.remove::<Palette>(e).is_some());
     assert_eq!(counts(&world), [0, 0, 0]);
     assert_counts_agree(&world);
+}
+
+#[test]
+fn every_asset_says_whether_it_is_loading_resident_stale_evicted_or_failed() {
+    register_loader("t-status", |source| -> Result<AssetPayload, String> {
+        match source {
+            "status/broken" => Err("no such file".into()),
+            _ => Ok(Arc::new(vec![1u32, 2])),
+        }
+    });
+    register_payload_size("t-status", vertex_bytes);
+    register_binding::<Mesh>("t-status", bind_mesh);
+    let kept = AssetId::declare("t-status", "status/kept");
+    let gone = AssetId::declare("t-status", "status/gone");
+    let broken = AssetId::declare("t-status", "status/broken");
+    let stage = |world: &World, id: AssetId| {
+        let statuses = world.asset_statuses();
+        statuses.into_iter().find(|status| status.id == id)
+    };
+
+    let mut world = World::new();
+    assert!(stage(&world, kept).is_none(), "never loaded here");
+    let spawn = |world: &mut World, id| {
+        let entity = world.spawn();
+        world.insert(entity, Mesh::of(id));
+        entity
+    };
+    spawn(&mut world, kept);
+    let leaving = spawn(&mut world, gone);
+    spawn(&mut world, broken);
+    resolve(&mut world);
+
+    let resident = stage(&world, kept).unwrap();
+    assert_eq!(resident.stage, AssetStage::Resident);
+    assert_eq!(
+        (resident.references, resident.bytes, resident.version),
+        (1, 8, 1)
+    );
+    assert_eq!(
+        (resident.kind, &*resident.source),
+        ("t-status", "status/kept")
+    );
+    assert!(matches!(
+        stage(&world, broken).unwrap().stage,
+        AssetStage::Failed(reason) if &*reason == "no such file"
+    ));
+
+    world.despawn(leaving);
+    assert_eq!(stage(&world, gone).unwrap().stage, AssetStage::Cached);
+
+    world.reload_asset(kept);
+    assert_eq!(stage(&world, kept).unwrap().stage, AssetStage::Stale);
+    resolve(&mut world);
+    assert_eq!(stage(&world, kept).unwrap().stage, AssetStage::Resident);
+
+    world.evict_unreferenced_assets();
+    let evicted = stage(&world, gone).unwrap();
+    assert_eq!((evicted.stage, evicted.bytes), (AssetStage::Evicted, 0));
+
+    // A new reference brings it back, and it is listed once.
+    spawn(&mut world, gone);
+    resolve(&mut world);
+    let back: Vec<_> = world
+        .asset_statuses()
+        .into_iter()
+        .filter(|status| status.id == gone)
+        .collect();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].stage, AssetStage::Resident);
 }
