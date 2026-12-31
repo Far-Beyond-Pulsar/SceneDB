@@ -216,6 +216,7 @@ mod tests {
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_path_comes_as_near_as_its_nearest_place() {
         let mut rng = StdRng::seed_from_u64(11);
         for round in 0..2_000 {

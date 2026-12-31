@@ -144,6 +144,7 @@ mod tests {
     /// Records of every size with a few or many changed bytes: the diff makes the new one, is as short as it
     /// says, and any cut or altered copy of it writes inside the record or nowhere.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_diff_makes_the_new_record_and_never_leaves_it() {
         let mut rng = StdRng::seed_from_u64(7);
         for round in 0..20_000 {

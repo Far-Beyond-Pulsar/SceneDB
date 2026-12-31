@@ -183,6 +183,17 @@ pub use telemetry::{TelemetryServer, TelemetrySnapshot};
 #[cfg(feature = "telemetry")]
 pub use world_telemetry::{ArchetypeColumnSnapshot, ArchetypeSnapshot, InspectorCpuRequest, InspectorCpuResponse, InspectorGpuRequest, InspectorGpuResponse, InspectorRequest, InspectorResponse, WorldSnapshot};
 
+/// Miri cannot load a library while running: a test whose code profiles calls this, which links the
+/// profiler in for that run. The nightly Miri job names `profiling_impl` as a dev-dependency.
+#[cfg(test)]
+pub(crate) fn link_profiler() {
+    #[cfg(miri)]
+    {
+        static LINK: std::sync::Once = std::sync::Once::new();
+        LINK.call_once(|| profiling::boundary::install(profiling_impl::profiling_impl_api()));
+    }
+}
+
 /// For a program that links this crate in instead of letting the API load the library (a fuzz target):
 /// gives the API this copy's table. Call it before any other SceneDB call.
 pub fn install_static() {

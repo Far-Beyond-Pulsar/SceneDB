@@ -362,6 +362,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "asks the file system for its free space")]
     fn the_cache_leaves_space_on_its_disk() {
         assert!(leaves_space(None, u64::MAX), "unknown: write as before");
         assert!(leaves_space(Some(KEEP_FREE + 10), 10));

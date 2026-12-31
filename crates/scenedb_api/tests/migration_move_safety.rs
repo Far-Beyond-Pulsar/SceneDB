@@ -16,6 +16,19 @@ extern crate scenedb_api as pulsar_scenedb;
 
 use pulsar_scenedb::World;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Miri cannot load a library while running: the implementations are linked in for that run. The
+/// nightly Miri job names them as dev-dependencies.
+fn link() {
+    #[cfg(miri)]
+    {
+        static LINK: std::sync::Once = std::sync::Once::new();
+        LINK.call_once(|| {
+            scenedb_impl::install_static();
+            profiling::boundary::install(profiling_impl::profiling_impl_api());
+        });
+    }
+}
 use std::sync::Arc;
 
 /// Increments a shared counter on `Drop`. Migrating this component must
@@ -73,6 +86,7 @@ struct Overaligned {
 
 #[test]
 fn drop_counted_component_never_double_drops_or_leaks_across_repeated_migration() {
+    link();
     let counter = Arc::new(AtomicUsize::new(0));
     let mut world = World::new();
     let e = world.spawn();
@@ -104,6 +118,7 @@ fn drop_counted_component_never_double_drops_or_leaks_across_repeated_migration(
 
 #[test]
 fn remove_returns_the_correct_live_value_not_a_stale_or_moved_one() {
+    link();
     let counter = Arc::new(AtomicUsize::new(0));
     let mut world = World::new();
     let e = world.spawn();
@@ -124,6 +139,7 @@ fn remove_returns_the_correct_live_value_not_a_stale_or_moved_one() {
 
 #[test]
 fn heap_owning_component_content_survives_repeated_migration_byte_exact() {
+    link();
     let mut world = World::new();
     let e = world.spawn();
     world.insert(e, Name("a genuinely non-trivial heap-allocated string value".to_string()));
@@ -147,6 +163,7 @@ fn heap_owning_component_content_survives_repeated_migration_byte_exact() {
 
 #[test]
 fn boundary_sized_component_uses_the_fast_path_and_round_trips_exactly() {
+    link();
     let mut world = World::new();
     let e = world.spawn();
     let payload = Boundary128 { data: std::array::from_fn(|i| i as u64 * 7 + 1) };
@@ -160,6 +177,7 @@ fn boundary_sized_component_uses_the_fast_path_and_round_trips_exactly() {
 
 #[test]
 fn oversized_component_forces_the_fallback_path_and_still_round_trips_exactly() {
+    link();
     let mut world = World::new();
     let e = world.spawn();
     let payload = Oversized { data: std::array::from_fn(|i| (i as u64) * 31 + 3) };
@@ -177,6 +195,7 @@ fn oversized_component_forces_the_fallback_path_and_still_round_trips_exactly() 
 
 #[test]
 fn overaligned_component_forces_the_fallback_path_via_alignment_and_round_trips_exactly() {
+    link();
     let mut world = World::new();
     let e = world.spawn();
     let payload = Overaligned { data: std::array::from_fn(|i| i as u8) };
@@ -194,6 +213,7 @@ fn overaligned_component_forces_the_fallback_path_via_alignment_and_round_trips_
 
 #[test]
 fn mixed_fast_path_and_fallback_components_migrate_together_correctly() {
+    link();
     // One entity carrying BOTH an inline-fast-path component (Pos) AND a
     // fallback-path component (Oversized) at once -- proves
     // move_column_row's per-column dispatch (fast vs fallback) doesn't
@@ -219,12 +239,16 @@ fn mixed_fast_path_and_fallback_components_migrate_together_correctly() {
 
 #[test]
 fn many_entities_churning_through_migrations_never_double_drop() {
+    link();
     // Broader stress: many entities, many migrations each, verifying total
     // drop count exactly matches total live-component count at the end.
     let counter = Arc::new(AtomicUsize::new(0));
     let mut world = World::new();
     let mut entities = Vec::new();
-    for i in 0..200u32 {
+    // Fewer under Miri, which interprets every access.
+    let count: u32 = if cfg!(miri) { 20 } else { 200 };
+    let half = count as usize / 2;
+    for i in 0..count {
         let e = world.spawn();
         world.insert(e, DropCounted { counter: Arc::clone(&counter), tag: i });
         world.insert(e, Pos(i as f32, 0.0, 0.0));
@@ -235,18 +259,18 @@ fn many_entities_churning_through_migrations_never_double_drop() {
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 
     // Despawn half of them.
-    for &e in &entities[..100] {
+    for &e in &entities[..half] {
         world.despawn(e);
     }
-    assert_eq!(counter.load(Ordering::SeqCst), 100, "exactly the despawned half must have dropped");
+    assert_eq!(counter.load(Ordering::SeqCst), half, "exactly the despawned half must have dropped");
 
     // Remaining half: remove Tag (migrates), then despawn.
-    for &e in &entities[100..] {
+    for &e in &entities[half..] {
         world.remove::<Tag>(e);
     }
-    assert_eq!(counter.load(Ordering::SeqCst), 100, "removing Tag must not touch DropCounted's drop count");
-    for &e in &entities[100..] {
+    assert_eq!(counter.load(Ordering::SeqCst), half, "removing Tag must not touch DropCounted's drop count");
+    for &e in &entities[half..] {
         world.despawn(e);
     }
-    assert_eq!(counter.load(Ordering::SeqCst), 200, "every DropCounted value drops exactly once, total");
+    assert_eq!(counter.load(Ordering::SeqCst), count as usize, "every DropCounted value drops exactly once, total");
 }

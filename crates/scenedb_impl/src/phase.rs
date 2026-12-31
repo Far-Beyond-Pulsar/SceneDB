@@ -52,6 +52,7 @@ mod tests {
 
     #[test]
     fn simulate_witness_run_tracked_drains_at_boundary() {
+        crate::link_profiler();
         let mut driver = FrameDriver::new();
         let sim_a = driver.begin();
         let mut world = crate::World::new();

@@ -225,6 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "asks the machine for its memory")]
     fn the_default_budget_follows_the_machine() {
         const GIB: u64 = 1 << 30;
         assert_eq!(default_budget(Some(64 * GIB)), 4 * GIB);

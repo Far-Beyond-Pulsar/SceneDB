@@ -201,9 +201,7 @@ jobs:
     - name: Run replication transport tests
       run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --test replication_transport --verbose
 
-  # Miri is gone from this file: the replication tests live in scenedb_impl, which depends on shared
-  # (dylib) crates, and Miri cannot produce a dylib (`cannot produce dylib ... target does not support
-  # these crate types`). The module needs an rlib build of the implementation before Miri can run it.
+  # Miri runs nightly, in miri.yml.
 
   fuzz:
     # Coverage-guided fuzzing bounded to a wall-clock budget per target. Cannot run on Windows; this

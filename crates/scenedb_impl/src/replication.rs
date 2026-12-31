@@ -2627,6 +2627,7 @@ mod tests {
 
     #[test]
     fn world_spawn_tracked_records_change() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let mut tracker = ChangeTracker::new();
         let e = world.spawn_tracked(&mut tracker);
@@ -2637,6 +2638,7 @@ mod tests {
 
     #[test]
     fn world_despawn_tracked_records_change() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let mut tracker = ChangeTracker::new();
         let e = world.spawn();
@@ -2648,6 +2650,7 @@ mod tests {
 
     #[test]
     fn world_insert_tracked_records_change() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let mut tracker = ChangeTracker::new();
         let e = world.spawn();
@@ -2661,6 +2664,7 @@ mod tests {
 
     #[test]
     fn world_remove_tracked_records_change() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let mut tracker = ChangeTracker::new();
         let e = world.spawn();
@@ -2804,6 +2808,7 @@ mod tests {
 
     #[test]
     fn apply_with_scratch_reuses_buffer_across_calls() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let e = world.spawn();
         world.insert(e, 1.0f32);
@@ -3126,6 +3131,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_reads_back_and_restores_a_world() {
+        crate::link_profiler();
         let reg = pawn_registry();
         let mut world = crate::World::new();
         let e = world.spawn();
@@ -3211,6 +3217,7 @@ mod tests {
 
     #[test]
     fn a_client_writes_only_what_it_owns_and_the_schema_leaves_to_it() {
+        crate::link_profiler();
         let reg = pawn_registry();
         let mut world = crate::World::new();
         let e = world.spawn();
@@ -3262,6 +3269,7 @@ mod tests {
     /// A new client of a long-running server: its first delta names indices far past its empty
     /// table, in any order, with gaps.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_new_receiver_takes_high_and_sparse_indices() {
         let mut world = crate::World::new();
         let indices = [3_000_000u32, 2, 1_500_000];
@@ -3354,6 +3362,7 @@ mod tests {
 
     #[test]
     fn slots_the_table_already_has_ignore_the_limit() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let held: Vec<_> = (0..10).map(|_| world.spawn()).collect();
         world.set_replication_slot_limit(0);
@@ -3366,6 +3375,7 @@ mod tests {
 
     #[test]
     fn the_free_list_holds_after_reused_and_repeated_slots() {
+        crate::link_profiler();
         let reg = ReplicationRegistry::new();
         let mut world = crate::World::new();
         spawns([8]).apply(&mut world, &reg).unwrap();
@@ -3781,6 +3791,7 @@ mod tests {
 
     #[test]
     fn snapshot_capture_full_includes_all_entities() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let e1 = world.spawn();
         let e2 = world.spawn();
@@ -3795,6 +3806,7 @@ mod tests {
 
     #[test]
     fn snapshot_capture_relevant_filters_entities() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let e1 = world.spawn();
         let e2 = world.spawn();
@@ -3811,6 +3823,7 @@ mod tests {
 
     #[test]
     fn snapshot_restore_to_world_round_trips_into_a_fresh_world() {
+        crate::link_profiler();
         let mut source = crate::World::new();
         let e1 = source.spawn();
         source.insert(e1, 1.0f32);
@@ -3838,6 +3851,7 @@ mod tests {
 
     #[test]
     fn snapshot_restore_to_world_with_unregistered_component_fails_cleanly() {
+        crate::link_profiler();
         let mut source = crate::World::new();
         let e = source.spawn();
         source.insert(e, 1.0f32);
@@ -3858,6 +3872,7 @@ mod tests {
 
     #[test]
     fn resync_via_snapshot_recovers_state_a_delta_gap_cannot() {
+        crate::link_profiler();
         // Simulates the actual scenario `restore_to_world`'s doc describes:
         // a client that missed a run of Deltas can't reconstruct the
         // missing state from a LATER Delta alone (each Delta only carries
@@ -3914,6 +3929,7 @@ mod tests {
 
     #[test]
     fn delta_apply_does_not_protect_against_out_of_order_frames() {
+        crate::link_profiler();
         // Documents an intentional, load-bearing contract: `Delta::apply`
         // unconditionally overwrites field values — it does NOT check
         // `delta.frame` against anything already applied. Frame ordering
@@ -4132,6 +4148,7 @@ mod tests {
 
     #[test]
     fn snapshot_capture_reads_field_bytes() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let e = world.spawn();
         world.insert(e, 42.0f32);
@@ -4211,6 +4228,7 @@ mod tests {
 
     #[test]
     fn cpu_simulate_witness_runs_tracked_and_advances_frame() {
+        crate::link_profiler();
         let witness = CpuSimulateWitness::new();
         let mut world = crate::World::new();
         let mut tracker = ChangeTracker::new();
@@ -4232,6 +4250,7 @@ mod tests {
 
     #[test]
     fn delta_crosses_a_real_thread_boundary_via_channel() {
+        crate::link_profiler();
         // Thread A owns a World + ChangeTracker for the frame and produces
         // a Delta; thread B (a stand-in for a network/send thread) receives
         // it over a channel and applies it to its OWN, separate World —
@@ -4293,6 +4312,7 @@ mod tests {
 
     #[test]
     fn apply_writes_component_update_to_existing_entity() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let e = world.spawn();
         world.insert(e, 1.0f32);
@@ -4320,6 +4340,7 @@ mod tests {
 
     #[test]
     fn apply_despawns_entities() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let e = world.spawn();
         assert!(world.is_alive(e));
@@ -4399,6 +4420,7 @@ mod tests {
 
     #[test]
     fn apply_respawn_evicts_old_occupant_at_same_slot() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let reg = ReplicationRegistry::new();
 
@@ -4423,6 +4445,7 @@ mod tests {
 
     #[test]
     fn drain_with_world_encodes_real_archetype_key() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let mut tracker = ChangeTracker::new();
         let e = world.spawn_tracked(&mut tracker);
@@ -4439,6 +4462,7 @@ mod tests {
 
     #[test]
     fn full_round_trip_drain_wire_apply() {
+        crate::link_profiler();
         // Server-side world: spawn + insert, drain with real archetype info.
         let mut server = crate::World::new();
         let mut tracker = ChangeTracker::new();
@@ -4474,6 +4498,7 @@ mod tests {
     // ── Fuzz / property tests ────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn delta_round_trip_random() {
         let mut rng = StdRng::seed_from_u64(0xD317A);
         for _ in 0..100 {
@@ -4643,6 +4668,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn resolve_conflict_is_deterministic_random() {
         let mut rng = StdRng::seed_from_u64(0x5EED);
         let at = AuthorityTable::new();
@@ -4668,6 +4694,7 @@ mod tests {
     // undefined behavior for non-`Pod` fields) is a test failure.
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn delta_from_bytes_truncated_at_every_offset_never_panics() {
         let mut rng = StdRng::seed_from_u64(0xBEEF01);
         for _ in 0..20 {
@@ -4687,6 +4714,7 @@ mod tests {
     /// Flipped bytes that still decode are applied, by both paths, without a panic, and leave
     /// a world that still works.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn mutated_delta_bytes_never_panic_on_apply() {
         let reg = pawn_registry();
         let pawn = crate::component::component_id::<Pawn>();
@@ -4737,6 +4765,7 @@ mod tests {
 
     #[test]
     fn a_despawn_of_a_slot_that_was_never_filled_does_nothing() {
+        crate::link_profiler();
         let mut world = crate::World::new();
         let reg = ReplicationRegistry::new();
         let mut delta = Delta {
@@ -4761,6 +4790,7 @@ mod tests {
 
     #[test]
     fn a_refused_spawn_leaves_no_entity_behind() {
+        crate::link_profiler();
         let reg = pawn_registry();
         let pawn = crate::component::component_id::<Pawn>();
         for unknown in [ComponentId(0), ComponentId(u32::MAX)] {
