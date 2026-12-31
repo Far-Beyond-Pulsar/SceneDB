@@ -279,6 +279,7 @@ pub struct QueryIter<'w, Q: WorldQuery<'w>> {
 
 impl<'w, Q: WorldQuery<'w>> QueryIter<'w, Q> {
     pub(crate) fn new(world: &'w World) -> Self {
+        world.query_counter.add();
         let mut iter = Self {
             archetypes: &world.archetypes,
             arch_idx: 0,
@@ -396,6 +397,7 @@ pub struct QueryItemsIter<'w, Q: WorldQuery<'w>> {
 
 impl<'w, Q: WorldQuery<'w>> QueryItemsIter<'w, Q> {
     pub(crate) fn new(world: &'w World) -> Self {
+        world.query_counter.add();
         let mut iter = Self {
             archetypes: &world.archetypes,
             arch_idx: 0,
@@ -543,6 +545,7 @@ impl World {
         Q: WorldQuery<'w>,
         Q::Item: Send,
     {
+        self.query_counter.add();
         let archetypes: &'w [crate::archetype::Archetype] = &self.archetypes;
         let mut segments: Vec<(Shared<Q::Fetch>, usize)> = Vec::new();
         let mut chunks: Vec<(u32, usize, usize)> = Vec::new();

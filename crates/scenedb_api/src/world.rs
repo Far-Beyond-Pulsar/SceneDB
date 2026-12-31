@@ -111,6 +111,9 @@ pub struct World {
     /// See [`Self::set_replication_slot_limit`].
     #[doc(hidden)]
     pub replication_slot_limit: u32,
+    /// See [`Self::count_queries`].
+    #[doc(hidden)]
+    pub query_counter: crate::stats::QueryCounter,
 }
 
 /// [`World::extension`]'s storage.

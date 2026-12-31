@@ -221,6 +221,7 @@ impl WorldWorldImpl for World {
             extensions: Default::default(),
             shared_stripes: Default::default(),
             replication_slot_limit: Self::DEFAULT_REPLICATION_SLOT_LIMIT,
+            query_counter: Default::default(),
         }
     }
 
