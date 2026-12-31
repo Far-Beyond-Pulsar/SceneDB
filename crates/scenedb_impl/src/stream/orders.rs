@@ -369,9 +369,15 @@ impl Grid {
         }
         let (_, source) = best?;
         let of = &self.sources[source];
-        let distance = |wait: &First| of.distance(&self.channels, &self.nodes[wait.chunk as usize]);
+        let near = |wait: &First| {
+            let node = &self.nodes[wait.chunk as usize];
+            (of.distance(&self.channels, node), wait.chunk)
+        };
         let ready = of.waiting.iter().enumerate().filter(|(_, wait)| wait.ready);
-        let (at, _) = ready.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
+        let (at, _) = ready.min_by(|(_, a), (_, b)| {
+            let at = of.place(&self.nodes[a.chunk as usize]);
+            search::sooner(&self.nodes, at, near(a), near(b))
+        })?;
         let chunk = self.sources[source].waiting.swap_remove(at).chunk;
         Some(self.give(chunk, Kind::Activate, Some(source)))
     }
