@@ -266,6 +266,37 @@ pub enum Area {
     Failed { chunks: u32 },
 }
 
+/// Who a chunk is here for: of those who hold it, the one that comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// A body stands on it or goes there.
+    Body,
+    /// It is a fixed chunk.
+    Fixed,
+    /// The source it is nearest to, in ranges.
+    Source(SourceKey),
+    /// Nobody any more: it leaves once it was here long enough, or it is on its way out.
+    Nobody,
+}
+
+/// How it stands with a chunk, for whoever looks for what is slow or never comes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChunkReport {
+    pub chunk: ChunkId,
+    pub state: ChunkState,
+    pub holder: Holder,
+    /// An order for it was given and is not done. One that is not active, is held and has no order waits for its
+    /// turn.
+    pub ordered: bool,
+    /// It could not be prepared or activated.
+    pub failed: bool,
+    /// Bytes it takes, as reported; 0 while it is out.
+    pub bytes: u64,
+    /// How long it has been in this state, for one that is out since somebody wanted it. By the time that
+    /// [`StreamGrid::next`] was told last.
+    pub since: Duration,
+}
+
 /// What becomes of the records of a tag that is lowered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Keep {
@@ -425,6 +456,7 @@ pub trait StreamGridOps: Send + Sync {
         each: &mut dyn FnMut(ChunkId, ChunkState),
     );
     fn visit_loaded(&self, each: &mut dyn FnMut(ChunkId, ChunkState));
+    fn visit_reports(&self, each: &mut dyn FnMut(ChunkReport));
     fn open_events(&self) -> EventCursor;
     fn read_events(&self, cursor: &mut EventCursor, out: &mut Vec<ChunkEvent>) -> ChangeRead;
     fn set_authority(&mut self, frame: FrameKey, within: Box3, mine: bool);
@@ -594,6 +626,12 @@ impl StreamGrid {
     /// Every chunk that is ready or active, for a reader of events that fell behind.
     pub fn visit_loaded(&self, each: &mut dyn FnMut(ChunkId, ChunkState)) {
         self.0.visit_loaded(each)
+    }
+
+    /// Every chunk that is not out, and those that are out and wanted, in no order. For a debug view: it looks
+    /// through all that sources and bodies hold.
+    pub fn visit_reports(&self, each: &mut dyn FnMut(ChunkReport)) {
+        self.0.visit_reports(each)
     }
 
     /// A cursor after every event so far.

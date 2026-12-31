@@ -544,7 +544,7 @@ impl Grid {
                 of.waits = false;
                 let node = &mut self.nodes[chunk as usize];
                 node.state = ChunkState::Out;
-                node.flags &= !EVICTED;
+                node.flags &= !(EVICTED | WANTED);
                 self.say(chunk, ChunkEventKind::Out);
                 self.unlist_loaded(chunk);
                 self.rescan |= self.is_wanting(chunk);
@@ -563,6 +563,7 @@ impl Grid {
     fn become_ready(&mut self, chunk: u32) {
         let node = &mut self.nodes[chunk as usize];
         (node.state, node.since) = (ChunkState::Ready, self.now);
+        node.flags &= !WANTED;
         self.say(chunk, ChunkEventKind::Ready);
     }
 

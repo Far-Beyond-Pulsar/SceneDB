@@ -239,6 +239,7 @@ if grid.has_work() {
 }
 ```
 
+- **Looking inside.** `visit_reports` says of every chunk that is here or wanted how far it is, for whom, how many bytes it takes and how long it has waited. It is for debug views, not for every step.
 - **Cost.** A search looks up the tiles near a source and nothing else, and a grid at rest answers `has_work` from a few flags. `cargo bench -p scenedb_api --bench stream_grid` measures both.
 - **Bodies.** The solid chunks around `Body`s come before everything else and never leave for memory. `missing_ground` says what a body must not be stepped across yet.
 - **Leaving** is an event at least one step before a chunk is taken out. Events are a ring with a cursor for each reader.
