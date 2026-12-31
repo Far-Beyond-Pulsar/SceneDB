@@ -1,10 +1,9 @@
 name: Miri
 
 # Miri interprets the tests and reports undefined behaviour: reading freed or uninitialised memory,
-# bad alignment, overlapping references. It is far too slow for every pull request.
+# bad alignment, overlapping references. It is far too slow for every pull request, and is started by
+# hand.
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 env:

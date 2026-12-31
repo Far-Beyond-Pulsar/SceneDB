@@ -201,7 +201,7 @@ jobs:
     - name: Run replication transport tests
       run: cargo test --release -p scenedb_api -p scenedb_impl -p profiling_impl --test replication_transport --verbose
 
-  # Miri runs nightly, in miri.yml.
+  # Miri runs in miri.yml, started by hand.
 
   fuzz:
     # Coverage-guided fuzzing bounded to a wall-clock budget per target. Cannot run on Windows; this
