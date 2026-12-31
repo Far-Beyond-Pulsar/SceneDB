@@ -434,6 +434,10 @@ pub(crate) trait WorldAssetsImpl: Sized {
     #[allow(dead_code, clippy::all)]
     fn imp_asset_state(&self, id: AssetId) -> AssetState;
     #[allow(dead_code, clippy::all)]
+    fn imp_failed_assets(&self) -> Vec<FailedAsset>;
+    #[allow(dead_code, clippy::all)]
+    fn imp_asset_users(&self, ids: &[AssetId]) -> Vec<Vec<Entity>>;
+    #[allow(dead_code, clippy::all)]
     fn imp_asset_version(&self, id: AssetId) -> u64;
     #[allow(dead_code, clippy::all)]
     fn imp_asset_ref_count(&self, id: AssetId) -> i64;
@@ -1155,6 +1159,77 @@ impl WorldAssetsImpl for World {
             .map_or(AssetState::Unresolved, |entry| entry.state.clone())
     }
 
+    fn imp_failed_assets(&self) -> Vec<FailedAsset> {
+        let entries = &self.assets.entries;
+        let has_failed = |id: &AssetId| {
+            let entry = entries.get(id);
+            entry.is_some_and(|entry| matches!(entry.state, AssetState::Failed(_)))
+        };
+        let mut failed: Vec<FailedAsset> = entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let AssetState::Failed(reason) = &entry.state else {
+                    return None;
+                };
+                let mut needs = entry.composed.iter().flat_map(|composed| &composed.needs);
+                // Assets that need each other are all listed.
+                let is_anothers =
+                    needs.any(|need| has_failed(need) && !self.needs_asset(*need, *id));
+                (!is_anothers && self.imp_asset_in_use(*id)).then(|| FailedAsset {
+                    id: *id,
+                    kind: entry.kind,
+                    source: entry.source.clone(),
+                    reason: reason.clone(),
+                })
+            })
+            .collect();
+        failed.sort_by(|a, b| (a.kind, &a.source).cmp(&(b.kind, &b.source)));
+        failed
+    }
+
+    fn imp_asset_users(&self, ids: &[AssetId]) -> Vec<Vec<Entity>> {
+        // Which of `ids` a reference to each asset counts for.
+        let mut counts_for: HashMap<HandleId, Vec<usize>> = HashMap::new();
+        for (at, id) in ids.iter().enumerate() {
+            let mut met = HashSet::from([*id]);
+            let mut next = vec![*id];
+            while let Some(id) = next.pop() {
+                counts_for.entry(id.imp_handle()).or_default().push(at);
+                let parents = self.assets.needed_by.get(&id).into_iter().flatten();
+                next.extend(parents.filter(|parent| met.insert(**parent)));
+            }
+        }
+        let mut users = vec![Vec::new(); ids.len()];
+        if ids.is_empty() {
+            return users;
+        }
+        let mut scratch = Vec::new();
+        for arch in &self.archetypes {
+            for (component, col) in arch.columns.iter().enumerate() {
+                let Some(col) = col else { continue };
+                let component = ComponentId(component as _);
+                let Some(collect) = crate::handle_ledger::collect_fn_for(component) else {
+                    continue;
+                };
+                for row in 0..col.len() {
+                    scratch.clear();
+                    // SAFETY: `row` is in `[0, col.len())` of this column, as in
+                    // `entities_referencing`.
+                    (collect)(unsafe { col.get_raw(row) }, &mut scratch);
+                    let of = scratch.iter().filter_map(|handle| counts_for.get(handle));
+                    for at in of.flatten() {
+                        users[*at].push(arch.entities[row]);
+                    }
+                }
+            }
+        }
+        for users in &mut users {
+            users.sort_unstable_by_key(|entity: &Entity| entity.0);
+            users.dedup();
+        }
+        users
+    }
+
     /// How many times `id` has finished (re)loading in this world.
      fn imp_asset_version(&self, id: AssetId) -> u64 {
         self.assets
@@ -1826,6 +1901,8 @@ pub(crate) const API_ASSETS_WORLD: pulsar_scenedb::assets::WorldAssetsFns = puls
     set_asset_release_delay: <World as WorldAssetsImpl>::imp_set_asset_release_delay,
     asset_in_use: <World as WorldAssetsImpl>::imp_asset_in_use,
     asset_state: <World as WorldAssetsImpl>::imp_asset_state,
+    failed_assets: <World as WorldAssetsImpl>::imp_failed_assets,
+    asset_users: <World as WorldAssetsImpl>::imp_asset_users,
     asset_version: <World as WorldAssetsImpl>::imp_asset_version,
     asset_ref_count: <World as WorldAssetsImpl>::imp_asset_ref_count,
     reload_asset: <World as WorldAssetsImpl>::imp_reload_asset,

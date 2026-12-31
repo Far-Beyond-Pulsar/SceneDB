@@ -162,6 +162,16 @@ pub enum AssetState {
     Failed(Arc<str>),
 }
 
+/// An asset in use that could not be loaded ([`World::failed_assets`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedAsset {
+    pub id: AssetId,
+    pub kind: &'static str,
+    pub source: Arc<str>,
+    /// The loader's message.
+    pub reason: Arc<str>,
+}
+
 /// A loaded asset's data, shared by every component that references it.
 pub type AssetPayload = Arc<dyn Any + Send + Sync>;
 
@@ -709,6 +719,14 @@ pulsar_boundary::boundary! {
         pub fn asset_in_use(&self, id: AssetId) -> bool;
         /// Where `id` stands in this world.
         pub fn asset_state(&self, id: AssetId) -> AssetState;
+        /// The assets in use that failed to load, by kind and source. One that
+        /// failed because an asset it needs did is left out: that one is
+        /// listed. Cheap while nothing failed; no component is read.
+        pub fn failed_assets(&self) -> Vec<FailedAsset>;
+        /// For each of `ids`, the entities with a component that references it
+        /// or an asset that needs it, however far. It reads every component
+        /// that can hold a reference: call it off the frame thread.
+        pub fn asset_users(&self, ids: &[AssetId]) -> Vec<Vec<Entity>>;
         /// How many times `id` has finished (re)loading in this world.
         pub fn asset_version(&self, id: AssetId) -> u64;
         /// How many component fields reference `id`.

@@ -287,6 +287,46 @@ fn an_asset_that_needs_itself_fails_instead_of_waiting() {
     );
     settle(&mut world);
     assert_eq!(surface(&world, entity).status, 2);
+    assert!(!world.failed_assets().is_empty(), "the cycle is somebody's fault");
+}
+
+/// A host tells a person what is missing and where it is wanted.
+#[test]
+fn a_failed_asset_is_listed_once_with_everything_that_wants_it() {
+    let (material, image) = ("dep-listed-material", "dep-listed-image");
+    kinds(material, image);
+    write("listed/one", "listed/gone listed/there");
+    write("listed/two", "listed/gone");
+    write("listed/fine", "listed/there");
+    write("listed/there", "50");
+    let mut world = World::new();
+    let mut place = |source: &str| {
+        let entity = world.spawn();
+        world.insert(entity, Surface::of(AssetId::declare(material, source)));
+        entity
+    };
+    let [one, again, two] = ["listed/one", "listed/one", "listed/two"].map(&mut place);
+    let _fine = place("listed/fine");
+    let lost = place("listed/lost");
+    assert!(world.failed_assets().is_empty(), "nothing was loaded yet");
+    settle(&mut world);
+
+    // The materials failed because of the image, so only that is listed.
+    let failed = world.failed_assets();
+    let named: Vec<_> = failed.iter().map(|it| (it.kind, &*it.source)).collect();
+    assert_eq!(named, [(image, "listed/gone"), (material, "listed/lost")]);
+    assert_eq!(&*failed[0].reason, "listed/gone is missing");
+    let ids: Vec<AssetId> = failed.iter().map(|it| it.id).collect();
+    assert_eq!(world.asset_users(&ids), [vec![one, again, two], vec![lost]]);
+    assert!(world.asset_users(&[]).is_empty());
+
+    // What nobody wants any more is no problem.
+    world.despawn(lost);
+    assert_eq!(world.failed_assets().len(), 1);
+    write("listed/gone", "20");
+    world.asset_source_changed("listed/gone");
+    settle(&mut world);
+    assert!(world.failed_assets().is_empty());
 }
 
 /// GPU textures of assets out of use are given back.
