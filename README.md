@@ -999,7 +999,7 @@ A spawn lands at the sender's entity index, so the receiver's entity table grows
 world.set_replication_slot_limit(1 << 26);
 ```
 
-- The default is `World::DEFAULT_REPLICATION_SLOT_LIMIT`, 16,777,216 slots (at most about 256 MiB).
+- The default is `World::DEFAULT_REPLICATION_SLOT_LIMIT`: 16,777,216 slots (at most about 256 MiB), and 1,048,576 slots (at most about 16 MiB) on the web, Android and iOS.
 - A delta naming an index past it returns `ErrorCode::SlotLimit { index, limit }` and applies nothing.
 - There is no limit on gaps: a client joining a long-running server takes its state in one delta.
 - Indices are recycled, so set it above the most entities the server holds at once.
