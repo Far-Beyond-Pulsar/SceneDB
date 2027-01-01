@@ -86,13 +86,14 @@ const LISTED: &[(&str, usize, &str)] = &[
     ),
     (
         "runtime.rs",
-        7,
-        "the runtime itself: OWN, ATTACHED, and the state it owns",
+        8,
+        "the runtime itself: OWN, ATTACHED, and the state it owns; and one test's other-ABI runtime",
     ),
     (
         "lib.rs",
-        1,
-        "test builds only: the constructor that installs the test binary's own table",
+        2,
+        "test builds only: the constructor that installs the test binary's own table, and Miri's \
+         once-only link of the profiler",
     ),
     ("simd.rs", 1, "a constant lookup table"),
     (

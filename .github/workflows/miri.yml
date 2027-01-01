@@ -1,0 +1,47 @@
+name: Miri
+
+# Miri interprets the tests and reports undefined behaviour: reading freed or uninitialised memory,
+# bad alignment, overlapping references. It is far too slow for every pull request, and is started by
+# hand.
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Isolation off: the tests use the clock.
+  MIRIFLAGS: -Zmiri-disable-isolation
+
+jobs:
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/siblings
+    - name: Install nightly with Miri
+      run: rustup toolchain install nightly --component miri
+    - name: Install cargo-nextest
+      # Runs the tests in parallel, each in its own Miri process.
+      run: cargo install cargo-nextest --locked
+    - name: Make the shared libraries linkable
+      # Miri cannot build a `dylib` or load a library. The APIs become rlibs, and the integration tests
+      # link the implementations in (`cfg(miri)` in each test file).
+      run: |
+        sed -i 's/^crate-type = \["dylib"\]/crate-type = ["rlib"]/' \
+          crates/scenedb_api/Cargo.toml ../pulsar-profiling/crates/profiling_api/Cargo.toml
+        cat >> crates/scenedb_api/Cargo.toml <<'TOML'
+
+        [dev-dependencies.scenedb_impl]
+        path = "../scenedb_impl"
+        default-features = false
+
+        [dev-dependencies.profiling_impl]
+        git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"
+        TOML
+    - name: Unit tests of scenedb_impl
+      run: cargo +nightly miri nextest run -p scenedb_impl --no-default-features --lib
+    - name: Component moves and shared access
+      run: >
+        cargo +nightly miri nextest run --manifest-path crates/scenedb_api/Cargo.toml --no-default-features
+        --test migration_move_safety --test shared_access

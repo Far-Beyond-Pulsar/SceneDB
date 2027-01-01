@@ -228,6 +228,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_visit_finds_the_segments_near_in_the_world() {
         let mut rng = StdRng::seed_from_u64(3);
         let (mut frames, mut at) = (Frames::new(10.0, 1.0), vec![None; 500]);

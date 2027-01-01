@@ -77,6 +77,7 @@ mod tests {
 
     #[test]
     fn reciprocal_links_pair_once_each() {
+        crate::link_profiler();
         let mut world = World::new();
         let a = world.spawn();
         let b = world.spawn();
@@ -96,6 +97,7 @@ mod tests {
 
     #[test]
     fn one_sided_link_is_unmatched_and_broken_reciprocity_is_a_conflict() {
+        crate::link_profiler();
         let mut world = World::new();
         let lonely = world.spawn();
         let target_without_component = world.spawn();

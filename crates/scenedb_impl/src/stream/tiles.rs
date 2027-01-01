@@ -239,6 +239,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_visit_finds_what_is_there_and_nothing_twice() {
         let mut rng = StdRng::seed_from_u64(5);
         let (mut level, mut there) = (Level::new(0), BTreeMap::new());

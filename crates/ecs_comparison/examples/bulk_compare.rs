@@ -15,7 +15,7 @@
 //! Neither side's numbers say anything about the other's *other* workloads; bevy's pass has no per-write
 //! atomics or hooks, SceneDB's shared write has both, and that shows.
 //!
-//! `cargo run --release --example bulk_compare -- --threads 8 --entities 1000000 --passes 9`
+//! `cargo run --release -p ecs_comparison --example bulk_compare -- --threads 8 --entities 1000000 --passes 9`
 
 extern crate scenedb_api as pulsar_scenedb;
 

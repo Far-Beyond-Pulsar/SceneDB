@@ -448,13 +448,16 @@ mod tests {
 
     #[test]
     fn attach_accepts_its_own_runtime_and_refuses_another_abi() {
+        crate::link_profiler();
         // SAFETY: `OWN` is a static.
         assert_eq!(unsafe { attach(&OWN) }, Ok(()));
         let mut other = OWN;
         other.abi ^= 1;
-        let other: &'static Runtime = Box::leak(Box::new(other));
+        // In a static, not leaked: Miri reports a leaked box.
+        static OTHER: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
+        let other: &'static Runtime = OTHER.get_or_init(|| other);
         assert_eq!(
-            // SAFETY: leaked, so it lives for the process.
+            // SAFETY: in a static, so it lives for the process.
             unsafe { attach(other) },
             Err(AttachError::Abi {
                 expected: OWN.abi,

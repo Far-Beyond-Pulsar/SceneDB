@@ -9,6 +9,28 @@ extern crate scenedb_api as pulsar_scenedb;
 use pulsar_scenedb::{ChangeRead, Entity, SharedCell, SharedMiss, SharedPlain, SharedWorld, World};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// A loop's length: far shorter under Miri, which interprets every access.
+fn runs(full: u32) -> u32 {
+    if cfg!(miri) {
+        (full / 2000).max(8)
+    } else {
+        full
+    }
+}
+
+/// Miri cannot load a library while running: the implementations are linked in for that run. The
+/// nightly Miri job names them as dev-dependencies.
+fn link() {
+    #[cfg(miri)]
+    {
+        static LINK: std::sync::Once = std::sync::Once::new();
+        LINK.call_once(|| {
+            scenedb_impl::install_static();
+            profiling::boundary::install(profiling_impl::profiling_impl_api());
+        });
+    }
+}
 use std::thread;
 
 /// Eight words that a writer always sets equal: any reader that sees them
@@ -46,6 +68,7 @@ fn world_with(n: usize) -> (World, Vec<Entity>) {
 
 #[test]
 fn readers_never_see_a_torn_value() {
+    link();
     let (w, es) = world_with(1);
     let w = Arc::new(SharedWorld::new(w));
     let stop = Arc::new(AtomicBool::new(false));
@@ -54,7 +77,7 @@ fn readers_never_see_a_torn_value() {
         .map(|t| {
             let w = w.clone();
             thread::spawn(move || {
-                for i in 0..200_000u32 {
+                for i in 0..runs(200_000) {
                     let g = w.shared();
                     g.write::<E>(e, Eight::all(t * 1_000_000 + i)).unwrap();
                 }
@@ -86,6 +109,7 @@ fn readers_never_see_a_torn_value() {
 
 #[test]
 fn updates_from_many_threads_are_atomic() {
+    link();
     let (w, es) = world_with(1);
     let w = Arc::new(SharedWorld::new(w));
     let e = es[0];
@@ -93,7 +117,7 @@ fn updates_from_many_threads_are_atomic() {
         .map(|_| {
             let w = w.clone();
             thread::spawn(move || {
-                for _ in 0..50_000 {
+                for _ in 0..runs(50_000) {
                     let g = w.shared();
                     g.update::<E>(e, |v| *v = Eight::all(v.0[0] + 1)).unwrap();
                 }
@@ -103,11 +127,12 @@ fn updates_from_many_threads_are_atomic() {
     for h in hs {
         h.join().unwrap();
     }
-    assert_eq!(w.shared().read::<E>(e).unwrap(), Eight::all(200_000));
+    assert_eq!(w.shared().read::<E>(e).unwrap(), Eight::all(4 * runs(50_000)));
 }
 
 #[test]
 fn misses_are_reported_and_a_plain_get_sees_the_write() {
+    link();
     let (mut w, es) = world_with(1);
     w.shared_view().write::<E>(es[0], Eight::all(7)).unwrap();
     // Under `&mut World` (exclusive with shared writers) a plain read is fine.
@@ -125,8 +150,9 @@ unsafe impl SharedPlain for u32x4 {}
 
 #[test]
 fn journal_has_one_entry_per_write_and_never_runs_ahead_of_the_value() {
+    link();
     const ENTITIES: usize = 8;
-    const WRITES: u32 = 400; // even if every writer shares one lane, ENTITIES x WRITES fits in it
+    const WRITES: u32 = if cfg!(miri) { 8 } else { 400 }; // even if every writer shares one lane, ENTITIES x WRITES fits in it
     let (w, es) = world_with(ENTITIES);
     let mut cursor = w.open_change_cursor::<E>();
     let w = Arc::new(SharedWorld::new(w));
@@ -174,9 +200,11 @@ fn journal_has_one_entry_per_write_and_never_runs_ahead_of_the_value() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 fn structural_changes_racing_shared_writes_lose_nothing() {
-    const N: usize = 64;
-    const WRITES: u32 = 20_000;
+    link();
+    const N: usize = if cfg!(miri) { 16 } else { 64 };
+    const WRITES: u32 = if cfg!(miri) { 8 } else { 20_000 };
     let (w, es) = world_with(N);
     let w = Arc::new(SharedWorld::new(w));
     let es = Arc::new(es);
@@ -240,6 +268,7 @@ fn structural_changes_racing_shared_writes_lose_nothing() {
 
 #[test]
 fn subscribers_are_handed_the_value_just_written() {
+    link();
     use std::sync::atomic::AtomicU32;
     let (mut w, es) = world_with(1);
     let hits = Arc::new(AtomicU32::new(0));
@@ -257,7 +286,7 @@ fn subscribers_are_handed_the_value_just_written() {
             let w = w.clone();
             let e = es[0];
             thread::spawn(move || {
-                for i in 0..5_000u32 {
+                for i in 0..runs(5_000) {
                     let g = w.shared();
                     g.write::<E>(e, Eight::all(t * 100_000 + i)).unwrap();
                 }
@@ -267,13 +296,14 @@ fn subscribers_are_handed_the_value_just_written() {
     for h in hs {
         h.join().unwrap();
     }
-    assert_eq!(hits.load(Ordering::Relaxed), 10_000);
+    assert_eq!(hits.load(Ordering::Relaxed), 2 * runs(5_000));
 }
 
 // ---- ordering against structural/exclusive writes ----------------------------
 
 #[test]
 fn journal_order_is_exact_across_shared_and_exclusive_writes() {
+    link();
     let (w, es) = world_with(1);
     let mut cursor = w.open_change_cursor::<E>();
     let w = SharedWorld::new(w);
@@ -288,7 +318,9 @@ fn journal_order_is_exact_across_shared_and_exclusive_writes() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 fn a_backlog_the_staging_lanes_cannot_hold_is_reported_as_overflow_never_silently_dropped() {
+    link();
     // One thread uses one lane: more writes than a lane holds, with no read in between.
     let (w, es) = world_with(1);
     let mut cursor = w.open_change_cursor::<E>();
@@ -311,7 +343,9 @@ fn a_backlog_the_staging_lanes_cannot_hold_is_reported_as_overflow_never_silentl
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 fn a_backlog_within_one_lane_is_read_whole_and_in_order() {
+    link();
     let (w, es) = world_with(1);
     let mut cursor = w.open_change_cursor::<E>();
     let w = SharedWorld::new(w);
@@ -332,6 +366,7 @@ unsafe impl SharedPlain for Odd {}
 
 #[test]
 fn odd_sized_values_are_never_torn() {
+    link();
     let mut w = World::new();
     let e = w.spawn();
     w.insert(e, SharedCell::new(Odd([0; 7])));
@@ -341,7 +376,7 @@ fn odd_sized_values_are_never_torn() {
         .map(|t| {
             let w = w.clone();
             thread::spawn(move || {
-                for i in 0..100_000u32 {
+                for i in 0..runs(100_000) {
                     w.shared().write::<SharedCell<Odd>>(e, Odd([t.wrapping_add(i as u8); 7])).unwrap();
                 }
             })
@@ -366,7 +401,9 @@ fn odd_sized_values_are_never_torn() {
 // ---- the renderer is not starved ---------------------------------------------
 
 #[test]
+#[cfg_attr(miri, ignore = "asserts wall-clock times")]
 fn exclusive_access_is_not_starved_by_saturating_writers() {
+    link();
     let (w, es) = world_with(8);
     let w = Arc::new(SharedWorld::new(w));
     let stop = Arc::new(AtomicBool::new(false));
@@ -402,6 +439,7 @@ fn exclusive_access_is_not_starved_by_saturating_writers() {
 
 #[test]
 fn a_despawned_entitys_row_is_dead_even_with_its_old_generation() {
+    link();
     // A despawn frees the slot but leaves its old archetype and row until reused: an entity
     // value rebuilt from the dead entity's index and the slot's *new* generation must not
     // reach whatever now lives in that row.
@@ -419,6 +457,7 @@ fn a_despawned_entitys_row_is_dead_even_with_its_old_generation() {
 
 #[test]
 fn a_panicking_update_does_not_wedge_the_row() {
+    link();
     let (w, es) = world_with(1);
     let w = Arc::new(SharedWorld::new(w));
     let e = es[0];
@@ -436,14 +475,16 @@ fn a_panicking_update_does_not_wedge_the_row() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "leaves the pool's threads running, which Miri reports")]
 fn par_for_each_visits_every_row_once_across_archetypes() {
+    link();
     #[derive(Clone, Copy)]
     struct A(u32);
     #[derive(Clone, Copy)]
     struct B(u32);
     let mut w = World::new();
     let mut n = 0;
-    for i in 0..40_000u32 {
+    for i in 0..runs(40_000) {
         let e = w.spawn();
         w.insert(e, A(i));
         if i % 3 == 0 {
@@ -459,7 +500,7 @@ fn par_for_each_visits_every_row_once_across_archetypes() {
         sum += a.0 as u64;
     }
     assert_eq!(seen, n);
-    assert_eq!(sum, (0..40_000u64).map(|i| i + 1).sum::<u64>(), "every row incremented exactly once");
+    assert_eq!(sum, (0..u64::from(runs(40_000))).map(|i| i + 1).sum::<u64>(), "every row incremented exactly once");
     let mut bs = 0;
     w.par_for_each::<(&mut A, &B)>(0, |(a, _)| {
         a.0 += 1;
@@ -474,10 +515,11 @@ fn par_for_each_visits_every_row_once_across_archetypes() {
 
 #[test]
 fn a_coalesced_cursor_sees_one_record_per_entity_however_many_writes() {
+    link();
     let (w, es) = world_with(3);
     let mut cursor = w.open_change_cursor_coalesced::<E>();
     let w = SharedWorld::new(w);
-    for k in 0..1_000u32 {
+    for k in 0..runs(1_000) {
         for e in &es {
             w.shared().write::<E>(*e, Eight::all(k)).unwrap();
         }
@@ -502,6 +544,7 @@ fn a_coalesced_cursor_sees_one_record_per_entity_however_many_writes() {
 
 #[test]
 fn a_coalesced_cursor_keeps_insert_and_remove_in_order() {
+    link();
     let (w, es) = world_with(1);
     let mut cursor = w.open_change_cursor_coalesced::<E>();
     let w = SharedWorld::new(w);
@@ -515,6 +558,7 @@ fn a_coalesced_cursor_keeps_insert_and_remove_in_order() {
 
 #[test]
 fn a_coalesced_cursor_never_misses_the_last_write_under_load() {
+    link();
     const ENTITIES: usize = 16;
     let (w, es) = world_with(ENTITIES);
     let mut cursor = w.open_change_cursor_coalesced::<E>();
@@ -524,7 +568,7 @@ fn a_coalesced_cursor_never_misses_the_last_write_under_load() {
         .map(|i| {
             let (w, es) = (w.clone(), es.clone());
             thread::spawn(move || {
-                for k in 1..=20_000u32 {
+                for k in 1..=runs(20_000) {
                     w.shared().write::<E>(es[i], Eight::all(k)).unwrap();
                 }
             })
@@ -554,13 +598,14 @@ fn a_coalesced_cursor_never_misses_the_last_write_under_load() {
         h.join().unwrap();
     }
     step(&mut last);
-    assert!(last.iter().all(|v| *v == 20_000), "the final value of every entity was reported: {last:?}");
+    assert!(last.iter().all(|v| *v == runs(20_000)), "the final value of every entity was reported: {last:?}");
 }
 
 // ---- plain reads under `&World` while writers run -----------------------------
 
 #[test]
 fn get_queries_and_dyn_reads_are_whole_while_writers_run_under_the_same_world() {
+    link();
     const ENTITIES: usize = 8;
     let (w, es) = world_with(ENTITIES);
     let cid = pulsar_scenedb::component::component_id::<E>();
@@ -571,7 +616,7 @@ fn get_queries_and_dyn_reads_are_whole_while_writers_run_under_the_same_world() 
         .map(|t| {
             let (w, es) = (w.clone(), es.clone());
             thread::spawn(move || {
-                for k in 1..=50_000u32 {
+                for k in 1..=runs(50_000) {
                     let g = w.read().unwrap();
                     g.shared_view().write::<E>(es[(t + k as usize) % ENTITIES], Eight::all(k)).unwrap();
                 }
@@ -600,6 +645,7 @@ fn get_queries_and_dyn_reads_are_whole_while_writers_run_under_the_same_world() 
 
 #[test]
 fn exclusive_access_reads_and_writes_the_value_without_atomics() {
+    link();
     let (mut w, es) = world_with(1);
     w.get_mut::<E>(es[0]).unwrap().get_mut().0 = [4; 8];
     for c in w.query_items_mut::<&mut E>() {
@@ -623,6 +669,7 @@ impl Default for Eight {
 
 #[test]
 fn a_named_component_is_written_and_read_by_its_own_name() {
+    link();
     let mut w = World::new();
     let e = w.spawn();
     w.insert(e, Named::default());
@@ -638,8 +685,9 @@ fn a_named_component_is_written_and_read_by_its_own_name() {
 
 #[test]
 fn the_change_tracker_sees_every_shared_written_entity_once() {
+    link();
     use pulsar_scenedb::replication::SharedChangeTracker;
-    const ENTITIES: usize = 64;
+    const ENTITIES: usize = if cfg!(miri) { 8 } else { 64 };
     let (mut w, es) = world_with(ENTITIES);
     let tracker = SharedChangeTracker::new();
     w.attach_change_tracker(tracker.clone());
@@ -650,7 +698,7 @@ fn the_change_tracker_sees_every_shared_written_entity_once() {
         .map(|_| {
             let (w, es) = (w.clone(), es.clone());
             thread::spawn(move || {
-                for k in 0..500u32 {
+                for k in 0..runs(500) {
                     for e in es.iter() {
                         w.shared().write::<E>(*e, Eight::all(k)).unwrap();
                     }
@@ -677,6 +725,7 @@ fn the_change_tracker_sees_every_shared_written_entity_once() {
 /// An entity index reused while its dirty mark is still set must report the new entity.
 #[test]
 fn a_mark_left_by_a_despawned_entity_does_not_swallow_its_successors_write() {
+    link();
     let (mut w, es) = world_with(1);
     let mut cursor = w.open_change_cursor_coalesced::<E>();
     w.shared_view().write::<E>(es[0], Eight::all(1)).unwrap();
@@ -700,6 +749,7 @@ fn a_mark_left_by_a_despawned_entity_does_not_swallow_its_successors_write() {
 
 #[test]
 fn a_batch_over_the_limit_writes_nothing() {
+    link();
     let (w, es) = world_with(1);
     let items = vec![(es[0], Eight::all(9)); pulsar_scenedb::MAX_BATCH + 1];
     let v = w.shared_view();

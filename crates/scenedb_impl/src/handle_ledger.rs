@@ -545,6 +545,7 @@ mod tests {
     /// property the deleted `HandleLedger` trait's own concurrency test used
     /// to prove at the trait boundary, now proved at the data-structure one.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn handle_counts_balances_exactly_under_concurrent_access() {
         use std::sync::{Arc, Barrier, Mutex};
         let counts = Arc::new(Mutex::new(HandleCounts::default()));

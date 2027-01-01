@@ -126,7 +126,7 @@ flowchart LR
 
 ## Performance
 
-`benches/vs_bevy_ecs.rs` runs matched, single-threaded `World`/`Query` scenarios head-to-head against `bevy_ecs` (pinned as a dev-dependency) with Criterion, on the exact same component shapes and entity counts on both sides:
+`crates/ecs_comparison/benches/vs_bevy_ecs.rs` runs matched, single-threaded `World`/`Query` scenarios head-to-head against `bevy_ecs` (pinned as a dev-dependency) with Criterion, on the exact same component shapes and entity counts on both sides:
 
 | Scenario | Result vs `bevy_ecs` |
 |---|---|
@@ -138,7 +138,7 @@ flowchart LR
 Run it yourself:
 
 ```bash
-cargo bench -p pulsar_scenedb --bench vs_bevy_ecs
+cargo bench -p ecs_comparison --bench vs_bevy_ecs
 ```
 
 Three changes got the ECS here from an early baseline that was 18–27x behind on query iteration and ~2.9x behind on spawn:
@@ -1505,7 +1505,7 @@ Reallocation preserves existing bytes via a `copy_buffer_to_buffer`, and bumps `
 
 **How fast is it?**
 
-See [Performance](#performance) — a head-to-head Criterion bench against `bevy_ecs` on matched scenarios, checked into `benches/vs_bevy_ecs.rs`.
+See [Performance](#performance) — a head-to-head Criterion bench against `bevy_ecs` on matched scenarios, checked into `crates/ecs_comparison/benches/vs_bevy_ecs.rs`.
 
 **What atomic operations does SceneDB use?**
 
