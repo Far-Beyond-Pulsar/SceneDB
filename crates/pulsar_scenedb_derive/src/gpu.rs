@@ -225,7 +225,7 @@ pub fn generate_gpu_column_set(
         .filter(|f| !f.heavy)
         .map(|f| {
             let field_name = f.ident.to_string();
-            let field_ident = &f.ident;
+            let _field_ident = &f.ident;
             let wrapper = f.gpu_wrapper.as_ref().expect("gpu field has a wrapper ident");
             let ty = &f.ty;
             // Effective buffer key: the declared `#[gpu(buffer = "...")]`

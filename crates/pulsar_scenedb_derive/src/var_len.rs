@@ -319,7 +319,7 @@ pub fn generate_var_len_bearing_type(
                         let ok_key = format!("{key}::ok");
                         let err_key = format!("{key}::err");
                         let (ok_id_expr, err_id_expr) = if let Some(sibling_ident) = &f.content_id_field {
-                            let sibling_ty = resolve_content_id_sibling(f, sibling_ident, field_infos)?;
+                            let _sibling_ty = resolve_content_id_sibling(f, sibling_ident, field_infos)?;
                             (
                                 quote! { ::pulsar_scenedb::handle_ledger::ContentAddressed::content_id(&data.#sibling_ident) },
                                 quote! { ::pulsar_scenedb::handle_ledger::ContentAddressed::content_id(&data.#sibling_ident) },
@@ -393,7 +393,7 @@ pub fn generate_var_len_bearing_type(
                     }
                     crate::scene_store::VarLenShape::HeavyHandle => {
                         let id_expr = if let Some(sibling_ident) = &f.content_id_field {
-                            let sibling_ty = resolve_content_id_sibling(f, sibling_ident, field_infos)?;
+                            let _sibling_ty = resolve_content_id_sibling(f, sibling_ident, field_infos)?;
                             quote! { ::pulsar_scenedb::handle_ledger::ContentAddressed::content_id(&data.#sibling_ident) }
                         } else {
                             quote! { ::pulsar_scenedb::gpu::structural_content_id(&__handles) }
@@ -425,7 +425,7 @@ pub fn generate_var_len_bearing_type(
                     }
                     crate::scene_store::VarLenShape::HeavyOptionHandle => {
                         let id_expr = if let Some(sibling_ident) = &f.content_id_field {
-                            let sibling_ty = resolve_content_id_sibling(f, sibling_ident, field_infos)?;
+                            let _sibling_ty = resolve_content_id_sibling(f, sibling_ident, field_infos)?;
                             quote! { ::pulsar_scenedb::handle_ledger::ContentAddressed::content_id(&data.#sibling_ident) }
                         } else {
                             quote! { ::pulsar_scenedb::gpu::structural_content_id(&__handles) }

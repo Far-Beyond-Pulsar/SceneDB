@@ -475,3 +475,9 @@ impl StagedChanges {
         }
     }
 }
+
+impl Default for StagedChanges {
+    fn default() -> Self {
+        Self::new()
+    }
+}

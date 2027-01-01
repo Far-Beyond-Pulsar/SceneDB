@@ -130,7 +130,7 @@ pub struct MeshMetadata {
     pub meshlet_count: u32,          // 68
 }
 
-#[doc(hidden)] pub const _: () = assert!(std::mem::size_of::<MeshMetadata>() == 72);
+#[doc(hidden)] const _: () = assert!(std::mem::size_of::<MeshMetadata>() == 72);
 
 unsafe impl crate::page::Pod for MeshMetadata {}
 
@@ -231,7 +231,7 @@ pub struct ClusterNode {
     pub bounding_sphere: [f32; 4],// 32  xyz center, w radius
 }
 
-#[doc(hidden)] pub const _: () = assert!(std::mem::size_of::<ClusterNode>() == 48);
+#[doc(hidden)] const _: () = assert!(std::mem::size_of::<ClusterNode>() == 48);
 
 unsafe impl crate::page::Pod for ClusterNode {}
 
@@ -349,7 +349,7 @@ pub struct MeshletEntry {
     pub reserved: u32, // 28 — must be 0
 }
 
-#[doc(hidden)] pub const _: () = assert!(std::mem::size_of::<MeshletEntry>() == 32);
+#[doc(hidden)] const _: () = assert!(std::mem::size_of::<MeshletEntry>() == 32);
 
 unsafe impl crate::page::Pod for MeshletEntry {}
 
@@ -494,7 +494,7 @@ pub struct MaterialRow {
     pub reserved: u32,               // 60 must be zero
 }
 
-#[doc(hidden)] pub const _: () = assert!(std::mem::size_of::<MaterialRow>() == 64);
+#[doc(hidden)] const _: () = assert!(std::mem::size_of::<MaterialRow>() == 64);
 
 unsafe impl crate::page::Pod for MaterialRow {}
 

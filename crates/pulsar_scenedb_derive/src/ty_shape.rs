@@ -30,7 +30,7 @@ pub(crate) enum TyShape {
     /// `Result<ok, err>` — a discriminant plus both sides lowered.
     Either(Box<TyShape>, Box<TyShape>),
     /// Everything else — an opaque Pod leaf (scalar or plain handle).
-    Leaf(Type),
+    Leaf,
 }
 
 pub(crate) fn analyze(ty: &Type) -> TyShape {
@@ -46,7 +46,7 @@ pub(crate) fn analyze(ty: &Type) -> TyShape {
     if let Some((ok, err)) = as_result_tys(ty) {
         return TyShape::Either(Box::new(analyze(&ok)), Box::new(analyze(&err)));
     }
-    TyShape::Leaf(ty.clone())
+    TyShape::Leaf
 }
 
 impl TyShape {
@@ -56,18 +56,7 @@ impl TyShape {
             TyShape::Heavy(_) => true,
             TyShape::List(inner) | TyShape::Optional(inner) => inner.contains_heavy(),
             TyShape::Either(ok, err) => ok.contains_heavy() || err.contains_heavy(),
-            TyShape::Leaf(_) => false,
-        }
-    }
-
-    /// The `H` behind a top-level `Heavy`, when this shape is exactly
-    /// `Heavy(H)` / `Optional(Heavy(H))` / one side of an `Either` pair of
-    /// heavies — the three placements the var-len lowering implements.
-    pub(crate) fn heavy_handle(&self) -> Option<Type> {
-        match self {
-            TyShape::Heavy(h) => Some(h.clone()),
-            TyShape::Optional(inner) => inner.heavy_handle(),
-            _ => None,
+            TyShape::Leaf => false,
         }
     }
 }

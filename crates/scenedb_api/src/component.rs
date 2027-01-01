@@ -295,6 +295,12 @@ impl<T: Component> Column<T> {
     }
 }
 
+impl<T: Component> Default for Column<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Component> ErasedColumn for Column<T> {
     fn type_id(&self) -> TypeId {
         TypeId::of::<T>()
