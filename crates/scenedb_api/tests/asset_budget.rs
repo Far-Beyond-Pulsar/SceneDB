@@ -7,7 +7,7 @@
 
 extern crate scenedb_api as pulsar_scenedb;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -355,4 +355,84 @@ fn one_asset_shared_by_many_entities_is_bound_over_several_pumps() {
     for entity in entities {
         assert_eq!(world.get::<Thing>(entity).unwrap().binds, 1, "bound exactly once");
     }
+}
+
+/// A viewer that keeps moving while new assets keep being requested: what it
+/// arrives at must still be ranked by where it is now, not where it was.
+#[test]
+fn waiting_requests_are_rescored_while_new_ones_keep_arriving() {
+    static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static PERMITS: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    register_loader("b-moving", |source| {
+        let turn = {
+            let mut started = STARTED.lock().unwrap();
+            started.push(source.to_owned());
+            started.len()
+        };
+        while PERMITS.load(Ordering::SeqCst) < turn {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        DONE.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(1u32) as AssetPayload)
+    });
+    register_binding::<Thing>("b-moving", bind_thing);
+    let mut world = World::new();
+    world.set_max_loads_in_flight(1);
+    world.set_asset_priority(Some(|world: &World, entity| {
+        let thing = world.get::<Thing>(entity)?;
+        Some((f64::from(thing.rank) - world.asset_focus()[0]).abs() as f32)
+    }));
+    let spawn = |world: &mut World, rank: u32| {
+        let id = AssetId::declare("b-moving", &format!("moving/{rank}"));
+        let entity = world.spawn();
+        world.insert(entity, Thing::new(id, rank));
+    };
+    // A line of assets; the viewer starts at one end of it.
+    for rank in 0..200 {
+        spawn(&mut world, rank);
+    }
+    let wait_for = |what: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    world.pump_assets();
+    wait_for(&|| STARTED.lock().unwrap().len() == 1);
+
+    // Each step: one load finishes, something new and far away is requested,
+    // the viewer moves on, and the next load starts.
+    let mut arrived_after = None;
+    for step in 1..=100usize {
+        spawn(&mut world, 10_000 + step as u32);
+        world.set_asset_focus([(step as f64 * 10.0).min(199.0), 0.0, 0.0]);
+        PERMITS.store(step, Ordering::SeqCst);
+        wait_for(&|| DONE.load(Ordering::SeqCst) == step);
+        // Pump until the finished load is taken in and the next one has started.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pumps = 0;
+        while STARTED.lock().unwrap().len() <= step {
+            std::thread::sleep(Duration::from_millis(2));
+            if world.pump_assets().started == 0 {
+                assert!(Instant::now() < deadline, "no load started at step {step}");
+                pumps += 1;
+                continue;
+            }
+            wait_for(&|| STARTED.lock().unwrap().len() > step);
+        }
+        assert!(pumps < 20, "the loader thread lagged by {pumps} pumps at step {step}");
+        if STARTED.lock().unwrap().iter().any(|s| s == "moving/199") {
+            arrived_after = Some(step);
+            break;
+        }
+    }
+    PERMITS.store(usize::MAX, Ordering::SeqCst);
+    // The viewer reaches the far end at step 20; a rescore is due within 30 pumps.
+    assert!(
+        arrived_after.is_some_and(|step| step <= 60),
+        "the asset at the viewer started after {arrived_after:?} steps: {:?}",
+        STARTED.lock().unwrap()
+    );
 }

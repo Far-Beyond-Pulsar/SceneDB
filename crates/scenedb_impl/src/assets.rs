@@ -809,15 +809,24 @@ impl WorldAssetsImpl for World {
             return;
         };
         let stale = self.assets.pumps - self.assets.scored_at >= RESCORE_PUMPS;
-        let wanted: Vec<AssetId> = ids
+        let mut wanted: Vec<AssetId> = ids
             .iter()
             .copied()
             .filter(|id| stale || !self.assets.scores.contains_key(id))
             .collect();
+        if stale {
+            // Every kept score is from where the viewer was, so all of them
+            // are redone. Only this moves `scored_at`: scoring a newly
+            // requested asset must not put the rescore off, or a steady
+            // stream of requests would leave the waiting ones ranked for a
+            // place the viewer has left.
+            self.assets.scored_at = self.assets.pumps;
+            let asked: HashSet<AssetId> = wanted.iter().copied().collect();
+            wanted.extend(self.assets.scores.keys().filter(|id| !asked.contains(id)));
+        }
         if wanted.is_empty() {
             return;
         }
-        self.assets.scored_at = self.assets.pumps;
         let mut by_kind: HashMap<&'static str, HashSet<HandleId>> = HashMap::new();
         // An asset others need has no entity of its own: it ranks as the
         // nearest of what needs it, so those are scored too.
