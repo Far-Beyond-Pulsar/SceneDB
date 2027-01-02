@@ -40,7 +40,7 @@ impl RegionPoolGpuRegionImpl for RegionPool {
      fn imp_free_pinned(&mut self, base: u32, serial: u64) {
         debug_assert!(
             base >= self.base_offset
-                && (base - self.base_offset) % self.region_size == 0
+                && (base - self.base_offset).is_multiple_of(self.region_size)
                 && (base - self.base_offset) / self.region_size < self.count,
             "region base {base} does not belong to this pool"
         );

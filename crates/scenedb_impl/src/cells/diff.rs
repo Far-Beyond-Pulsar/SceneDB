@@ -26,7 +26,7 @@ pub(super) const fn worst(size: usize) -> usize {
 #[inline]
 fn set_bytes(word: u64) -> u64 {
     const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    let high = ((word & LOW) + LOW | word) & !LOW;
+    let high = (((word & LOW) + LOW) | word) & !LOW;
     (high >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
 }
 
@@ -39,7 +39,7 @@ fn word(bytes: &[u8]) -> u64 {
 #[inline]
 fn differing(new: &[u8], old: &[u8]) -> [u64; 4] {
     let mut masks = [0; 4];
-    for (at, (new, old)) in new.chunks_exact(8).zip(old.chunks_exact(8)).enumerate() {
+    for (at, (new, old)) in new.as_chunks::<8>().0.iter().zip(old.as_chunks::<8>().0).enumerate() {
         masks[at / 8] |= set_bytes(word(new) ^ word(old)) << (at % 8 * 8);
     }
     masks

@@ -12,7 +12,7 @@ use crate::imps::*;
 use super::freelist::RangeList;
 use std::sync::Arc;
 use pulsar_scenedb::gpu::texture_entry::{self, TextureEntry};
-use super::{BufferAccess, BufferKey, BufferRegistrationError, EngineGpuContext, GpuBufferRegistry, MirrorMode};
+use super::{BufferAccess, BufferRegistrationError, EngineGpuContext, GpuBufferRegistry, MirrorMode};
 
 
 
@@ -324,6 +324,7 @@ impl ClusterBufferGpuAssetsImpl for ClusterBuffer {
     /// padding == 0 for EVERY node BEFORE reserving space (a rejected batch
     /// must not consume offsets). Checks capacity (BufferFull), then writes
     /// the batch at `node_offset as u64 * 48` and returns the starting offset.
+    #[expect(clippy::neg_cmp_op_on_partial_ord, reason = "NaN must take the rejecting branch")]
      fn imp_append(&mut self, queue: &wgpu::Queue, nodes: &[ClusterNode]) -> Result<u32, ClusterError> {
         // Validate EVERY node before allocating offsets.
         for node in nodes {
@@ -445,6 +446,7 @@ impl MeshletBufferGpuAssetsImpl for MeshletBuffer {
     /// counts) BEFORE reserving space (a rejected batch must not consume
     /// offsets). Checks capacity (`BufferFull`), then writes the batch at
     /// `entry_offset as u64 * 32` and returns the starting offset.
+     #[expect(clippy::neg_cmp_op_on_partial_ord, reason = "NaN must take the rejecting branch")]
      fn imp_append(&mut self, queue: &wgpu::Queue, entries: &[MeshletEntry]) -> Result<u32, MeshletError> {
         // Validate EVERY entry before allocating offsets.
         for entry in entries {

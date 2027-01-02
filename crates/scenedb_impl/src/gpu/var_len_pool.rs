@@ -45,13 +45,6 @@
 pub use pulsar_scenedb::gpu::var_len_pool::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use super::dynamic_buffer::{elem_align, CapacityError, DynamicGpuBuffer};
-use super::freelist::RangeList;
-use super::tier::{ByteRange, TierAuditKey, TierAuditRecord, TierEngine, TieredPoolHooks, NO_SLOT};
-use crate::page::Pod;
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
 /// Rounds `count` up to the nearest multiple of `align` — the element count
 /// actually reserved/freed in the freelist for a `count`-element logical
@@ -89,6 +82,8 @@ fn padded_alloc_len(count: u32, align: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use crate::page::Pod;
 
     fn test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         let (device, queue) = crate::gpu::test_device()?;

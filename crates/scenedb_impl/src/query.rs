@@ -2,11 +2,6 @@
 pub use pulsar_scenedb::query::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use crate::archetype::Archetype;
-use crate::component::{component_id, Column, Component};
-use crate::entity::Entity;
-use crate::world::World;
-use std::marker::PhantomData;
 
 
 

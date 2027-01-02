@@ -895,7 +895,7 @@ impl SceneGpuStore {
         };
         let state = self.cells[id.0 as usize].as_mut().expect("cell unregistered");
         debug_assert!(
-            state.pending.back().map_or(true, |q| q.serial <= serial),
+            state.pending.back().is_none_or(|q| q.serial <= serial),
             "free_deferred serials must be nondecreasing per cell — the retire \
              drain's FIFO early-break would silently stall retirement behind an \
              out-of-order serial"

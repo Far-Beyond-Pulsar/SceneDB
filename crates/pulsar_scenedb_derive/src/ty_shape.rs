@@ -17,6 +17,7 @@
 
 use syn::Type;
 
+#[expect(clippy::large_enum_variant, reason = "a few short-lived values at macro expansion")]
 pub(crate) enum TyShape {
     /// `GpuHeavy<handle>` — `inner` is the lightweight Pod reference type,
     /// unwrapped.

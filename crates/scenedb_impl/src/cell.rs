@@ -6,9 +6,8 @@ use crate::cell_type::RegisteredCellType;
 use crate::component::ComponentId;
 use crate::handle::Handle;
 use crate::liveness::LivenessMask;
-use crate::page::{ColumnDesc, GenericColumn, LayoutError, Page, PageLayout};
+use crate::page::{ColumnDesc, LayoutError, Page, PageLayout};
 use crate::registry::HandleRegistry;
-use crate::token::TypeToken;
 use std::any::TypeId;
 
 

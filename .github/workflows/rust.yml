@@ -32,6 +32,17 @@ jobs:
         PULSAR_REQUIRE_GPU: 1
       run: cargo test --release -p gpu_test -p scenedb_api -p scenedb_impl -p profiling_impl -p pulsar_scenedb_derive --no-fail-fast
 
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get install -y libsqlite3-0 libsqlite3-dev
+    - uses: ./.github/actions/siblings
+    - name: Clippy on the libraries, warnings denied
+      run: |
+        cargo clippy --lib -- -D warnings
+        cargo clippy --lib --all-features -- -D warnings
+
   git-consumer:
     # A consumer that takes SceneDB as a git dependency gets this repository alone: every path
     # dependency has to stay inside it. No sibling checkouts and no patches here, on purpose.

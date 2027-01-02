@@ -58,7 +58,7 @@ pub use pulsar_scenedb::gpu::phase::*;
 use crate::imps::*;
 use std::sync::atomic::{fence, Ordering};
 
-use super::{CellId, CellSlot, SceneGpuStore, SyncStats};
+use super::{CellSlot, SceneGpuStore, SyncStats};
 
 pub(crate) trait SimulateBGpuPhaseImpl: Sized {
     #[allow(dead_code, clippy::all)]

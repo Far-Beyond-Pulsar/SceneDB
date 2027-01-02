@@ -60,8 +60,10 @@ pub struct World {
     /// Optional external inspector sink. The callback receives a complete snapshot
     /// after authoritative SceneDB mutations and GPU mirror flushes.
     #[cfg(feature = "telemetry")]
+    #[allow(clippy::type_complexity, reason = "a boxed callback, named by its field")]
     #[doc(hidden)] pub inspector_callback: Option<Box<dyn Fn(&crate::WorldSnapshot) + Send + Sync>>,
     #[cfg(feature = "telemetry")]
+    #[allow(clippy::type_complexity, reason = "a boxed callback, named by its field")]
     #[doc(hidden)] pub inspector_metadata_callback: Option<Box<dyn Fn(&crate::WorldSnapshot) + Send + Sync>>,
     #[cfg(feature = "telemetry")]
     #[doc(hidden)] pub inspector_last_publish: std::sync::Mutex<Option<std::time::Instant>>,
@@ -651,6 +653,7 @@ impl World {
     /// Get a shared reference to the `ErasedColumn` at `cid` in `arch`.
     #[doc(hidden)]
     #[inline]
+    #[expect(clippy::borrowed_box, reason = "a column is stored boxed, and the move paths take the box")]
     pub fn get_erased(arch: &Archetype, cid: ComponentId) -> Option<&Box<dyn ErasedColumn>> {
         arch.columns.get(cid.0 as usize)?.as_ref()
     }

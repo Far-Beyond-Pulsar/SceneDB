@@ -2,12 +2,8 @@
 pub use pulsar_scenedb::token::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use crate::component::{component_id, ComponentId};
-use crate::page::{ColumnDesc, Pod};
 #[cfg(feature = "reflection")]
 use pulsar_reflection::{RuntimeTypeInfo, RUNTIME_TYPE_REGISTRY};
-use std::any::TypeId;
-use std::hash::{Hash, Hasher};
 
 
 
@@ -17,20 +13,20 @@ use std::hash::{Hash, Hasher};
 
 
 
+#[cfg(feature = "reflection")]
 pub(crate) trait TypeTokenTokenImpl: Sized {
-    #[cfg(feature = "reflection")]
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_type_info(self) -> Option<&'static RuntimeTypeInfo>;
 }
 
+#[cfg(feature = "reflection")]
 impl TypeTokenTokenImpl for TypeToken {
-     #[cfg(feature = "reflection")]
     /// The `pulsar_reflection` metadata for this type, if it was registered
     /// (via `#[derive(Reflectable)]` / `#[pulsar_type]`). `None` for bare Pod
     /// types with no reflection registration — those still work as columns;
     /// they just carry no serialization/editor metadata.
     #[inline]
-    #[must_use]
      fn imp_type_info(self) -> Option<&'static RuntimeTypeInfo> {
         RUNTIME_TYPE_REGISTRY.get_by_id(self.type_id)
     }

@@ -2,6 +2,11 @@
 //! `BOUNDARY.md`). Built as a cdylib that links `scenedb_dylib`; the API loads it on first use.
 //! Nothing depends on it.
 
+#![allow(
+    hidden_glob_reexports,
+    reason = "a module re-exports the API's items and then defines the private ones behind them, under the same names"
+)]
+
 mod imps;
 mod table;
 

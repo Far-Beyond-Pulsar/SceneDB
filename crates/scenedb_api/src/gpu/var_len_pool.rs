@@ -317,9 +317,6 @@ impl<T: Pod + Send + Sync + 'static> VarLenGpuPool<T> {
         Ok(range)
     }
 
-    /// Frees `prev` and writes `data` into a new range, without regard to
-    /// which view owns either.
-
     /// Attaches the tier engine to this pool (the store's plain-pool
     /// registration path calls this; interned underlays deliberately do not
     /// — statics have no tier data plane). Idempotent; the LAST call wins.

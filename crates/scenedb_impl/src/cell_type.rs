@@ -3,7 +3,7 @@ pub use pulsar_scenedb::cell_type::*;
 #[allow(unused_imports)]
 use crate::imps::*;
 use crate::component::ComponentId;
-use crate::page::{ColumnDesc, GenericColumnAny, LayoutError, MAX_STRIDE_BYTES};
+use crate::page::{ColumnDesc, MAX_STRIDE_BYTES};
 use crate::token::TypeToken;
 use std::any::TypeId;
 
@@ -33,22 +33,22 @@ pub(crate) const API_CELL_TYPE_CELLTYPE_DEBUG: pulsar_scenedb::cell_type::CellTy
 
 pub(crate) trait CellTypeCellTypeImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_new(name: &'static str) -> Self;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_with(self, token: TypeToken) -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_build(self) -> Result<RegisteredCellType, CellTypeError>;
 }
 
 impl CellTypeCellTypeImpl for CellType {
-    #[must_use]
      fn imp_new(name: &'static str) -> Self {
         Self { name, tokens: Vec::new(), generic_entries: Vec::new() }
     }
 
     /// Declare the next user Pod column. Order is significant: it becomes the
     /// user-column index.
-    #[must_use]
      fn imp_with(mut self, token: TypeToken) -> Self {
         self.tokens.push(token);
         self
@@ -122,10 +122,13 @@ pub(crate) const API_CELL_TYPE_REGISTEREDCELLTYPE_DEBUG: pulsar_scenedb::cell_ty
 
 pub(crate) trait RegisteredCellTypeCellTypeImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_column_index(&self, token: TypeToken) -> Option<usize>;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_user_descs(&self) -> Vec<ColumnDesc>;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_token_ids(&self) -> Vec<ComponentId>;
     #[allow(dead_code, clippy::all)]
     fn generic_descs(&self) -> Vec<(ComponentId, TypeId)>;
@@ -134,20 +137,17 @@ pub(crate) trait RegisteredCellTypeCellTypeImpl: Sized {
 impl RegisteredCellTypeCellTypeImpl for RegisteredCellType {
     /// User-column index for a token, or None if the token isn't part of this
     /// cell type.
-    #[must_use]
      fn imp_column_index(&self, token: TypeToken) -> Option<usize> {
         self.tokens.iter().position(|t| t.id() == token.id())
     }
 
     /// The Pod user-column `ColumnDesc` list (in declaration order) for building
     /// the page layout.
-    #[must_use]
      fn imp_user_descs(&self) -> Vec<ColumnDesc> {
         self.tokens.iter().map(|t| t.desc()).collect()
     }
 
     /// Token dense ids in declaration order (for building token→index maps).
-    #[must_use]
      fn imp_token_ids(&self) -> Vec<ComponentId> {
         self.tokens.iter().map(|t| t.id()).collect()
     }

@@ -430,6 +430,7 @@ pulsar_boundary::boundary! {
         pub fn keys(&self) -> Vec<BufferKey>;
         /// Return a stable description of every registered SceneDB GPU entry.
         /// This is the source for the SceneDB inspector inventory.
+        #[allow(clippy::type_complexity, reason = "the row the inspector shows")]
         pub fn telemetry_entries(&self) -> Vec<(BufferKey, &'static str, usize, BufferAccess, Option<MirrorMode>, Option<u64>, Option<u64>)>;
         /// Read back bounded raw chunks for any buffer-backed registry entry.
         pub fn inspect_bytes(&self, device: &wgpu::Device, queue: &wgpu::Queue, key: BufferKey, max_bytes: u64) -> Vec<(u64, String)>;
@@ -443,6 +444,7 @@ pulsar_boundary::boundary! {
         /// Read back a bounded set of row cells for diagnostic inspection.
         /// Returns the reflected value when the registered element type has a
         /// reflection serializer, plus the raw bytes for every returned cell.
+        #[allow(clippy::type_complexity, reason = "the row the inspector shows")]
         pub fn inspect_rows(&self, device: &wgpu::Device, queue: &wgpu::Queue, key: BufferKey, max_bytes: u64) -> Option<(Option<&'static str>, Vec<(u32, String, Value)>, bool)>;
         /// Number of registered entries.
         pub fn len(&self) -> usize;

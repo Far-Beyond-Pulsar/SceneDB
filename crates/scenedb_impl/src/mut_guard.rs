@@ -15,7 +15,6 @@ pub use pulsar_scenedb::mut_guard::*;
 #[allow(unused_imports)]
 use crate::imps::*;
 use std::any::Any;
-use std::ops::{Deref, DerefMut};
 
 use crate::component::ComponentId;
 use crate::entity::Entity;

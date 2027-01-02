@@ -978,6 +978,7 @@ impl WorldWorldImpl for World {
         let slot = &mut self.entity_slots[entity.index() as usize];
         slot.generation = slot.generation.wrapping_add(1);
         slot.row = FREE_ROW;
+        #[cfg(feature = "gpu")]
         let new_generation = slot.generation;
         self.free_slots.push(entity.index());
 

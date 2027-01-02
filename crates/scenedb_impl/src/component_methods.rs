@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
 
 use pulsar_reflection::methods::{
-    CallError, MethodInfo, Receiver, ReceiverKind, ReflectedMethod, TypeRef, METHOD_REGISTRY,
+    CallError, MethodInfo, Receiver, ReceiverKind, ReflectedMethod, METHOD_REGISTRY,
 };
 
 use crate::component::{type_name, type_of, ComponentId};
