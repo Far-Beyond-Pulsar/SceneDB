@@ -202,7 +202,7 @@ fn a_replacing_upload_keeps_the_old_texture_until_it_is_whole() {
     let (small_desc, small) = rgba_chain(8, 8);
     let mut store = TextureStore::new(4);
     let slot = store
-        .register_mips_staged(&gpu.device, &small_desc, small.clone(), None, 1, None, None, 0)
+        .register_mips_staged(&gpu.device, &small_desc, small, None, 1, None, None, 0)
         .unwrap();
     store.advance_uploads(&gpu.queue, UploadBudget { bytes: usize::MAX, time: None }, None);
     let coarse = store.texture(slot).unwrap().clone();
@@ -232,7 +232,7 @@ fn the_nearest_upload_is_written_first_and_leaving_cancels() {
     let (desc, source) = rgba_chain(16, 16);
     let mut store = TextureStore::new(4);
     let far = store.register_mips_staged(&gpu.device, &desc, source.clone(), None, 10, None, None, 0).unwrap();
-    let near = store.register_mips_staged(&gpu.device, &desc, source.clone(), None, 20, None, None, 0).unwrap();
+    let near = store.register_mips_staged(&gpu.device, &desc, source, None, 20, None, None, 0).unwrap();
     // Key 20 is nearer than key 10.
     let rank = |key: u128| if key == 20 { 1.0 } else { 9.0 };
     let report = store.advance_uploads(

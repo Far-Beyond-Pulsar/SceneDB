@@ -383,7 +383,7 @@ fn odd_sized_values_are_never_torn() {
         })
         .collect();
     let reader = {
-        let (w, stop) = (w.clone(), stop.clone());
+        let stop = stop.clone();
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let v = w.shared().read::<SharedCell<Odd>>(e).unwrap();
@@ -624,7 +624,7 @@ fn get_queries_and_dyn_reads_are_whole_while_writers_run_under_the_same_world() 
         })
         .collect();
     let reader = {
-        let (w, es, stop) = (w.clone(), es.clone(), stop.clone());
+        let stop = stop.clone();
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let g = w.read().unwrap();

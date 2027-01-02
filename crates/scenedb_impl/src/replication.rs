@@ -2588,7 +2588,7 @@ mod tests {
             channel: EventChannel::ReliableOrdered,
             target_client: None,
         };
-        t.record_event(ev.clone());
+        t.record_event(ev);
         let (delta, _) = t.drain(&test_schema(ComponentId(1)), ClientId(0), &AuthorityTable::new());
         assert_eq!(delta.events.len(), 1);
         assert_eq!(delta.events[0].entity, e);
@@ -3782,7 +3782,7 @@ mod tests {
 
         let ev2 = ReplicatedEvent {
             channel: EventChannel::ReliableOrdered,
-            ..ev.clone()
+            ..ev
         };
         assert_eq!(ev2.channel, EventChannel::ReliableOrdered);
     }

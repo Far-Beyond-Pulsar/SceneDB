@@ -1225,7 +1225,7 @@ fn stress_swap_remove_correctness() {
 
     // Despawn from the front: each despawn should move the last living
     // entity into the vacated position.
-    let mut living = entities.clone();
+    let mut living = entities;
     while living.len() > 1 {
         let front = living[0];
         let expected_last = *living.last().unwrap();
