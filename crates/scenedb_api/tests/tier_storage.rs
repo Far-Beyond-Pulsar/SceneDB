@@ -218,7 +218,7 @@ fn case_2_segmented_promotion_is_prefix_complete_and_evicts_in_reverse_rank() {
     let e = world.spawn();
     let row = e.index();
     let payload: Vec<Texel> = (0..16u8).map(Texel).collect();
-    world.insert(e, SegBlob { texels: payload.clone() });
+    world.insert(e, SegBlob { texels: payload });
     world.flush_gpu_mirror(ctx.queue()).unwrap();
 
     let handle = SegBlob::texels_gpu_handle(&store, row).expect("row registered");
@@ -906,7 +906,7 @@ fn materialization_places_promoted_payload_into_scenedb_owned_texture() {
 
     let e = world.spawn();
     let payload: Vec<Texel> = (0..512u32).map(|i| Texel((i % 251) as u8)).collect();
-    world.insert(e, SegBlob { texels: payload.clone() });
+    world.insert(e, SegBlob { texels: payload });
     world.flush_gpu_mirror(ctx.queue()).unwrap();
 
     let handle = SegBlob::texels_gpu_handle(&store, e.index()).unwrap();

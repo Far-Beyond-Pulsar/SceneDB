@@ -703,7 +703,7 @@ mod tests {
         };
         let first = make_buffer(&device, "first", 64);
         registry
-            .register_row::<u32>(BufferKey::of("k"), first.clone(), BufferAccess::ReadWrite, MirrorMode::DirtyTracked)
+            .register_row::<u32>(BufferKey::of("k"), first, BufferAccess::ReadWrite, MirrorMode::DirtyTracked)
             .expect("register");
 
         let h0 = registry.resolve(BufferKey::of("k")).expect("registered");
@@ -714,7 +714,7 @@ mod tests {
         // consumer holding h0 knows to rebind.
         let second = make_buffer(&device, "second", 128);
         registry
-            .register_row::<u32>(BufferKey::of("k"), second.clone(), BufferAccess::ReadWrite, MirrorMode::DirtyTracked)
+            .register_row::<u32>(BufferKey::of("k"), second, BufferAccess::ReadWrite, MirrorMode::DirtyTracked)
             .expect("compatible re-registration");
         let h1 = registry.resolve(BufferKey::of("k")).expect("still registered");
         assert_eq!(h1.epoch, 1);
@@ -741,7 +741,7 @@ mod tests {
         // reflected by `sync`, which sets the ABSOLUTE epoch the caller
         // already knows is current — not a blind bump.
         let grown = make_buffer(&device, "grown", 256);
-        registry.sync(BufferKey::of("k"), grown.clone(), 3);
+        registry.sync(BufferKey::of("k"), grown, 3);
         let h = registry.resolve(BufferKey::of("k")).expect("still registered");
         assert_eq!(h.epoch, 3, "sync adopts the caller-supplied epoch");
         assert_eq!(h.buffer.size(), 256, "sync adopts the caller-supplied buffer");
@@ -846,7 +846,7 @@ mod tests {
         };
         let arena = make_buffer(&device, "vertex-arena", 4096);
         registry
-            .register_resource(BufferKey::of("builtin_mesh_vertex"), 4096, arena.clone(), BufferAccess::ReadOnly)
+            .register_resource(BufferKey::of("builtin_mesh_vertex"), 4096, arena, BufferAccess::ReadOnly)
             .expect("resource registration");
         assert_eq!(registry.element_type(BufferKey::of("builtin_mesh_vertex")), Some(None));
         let h = registry.resolve(BufferKey::of("builtin_mesh_vertex")).expect("resolvable");

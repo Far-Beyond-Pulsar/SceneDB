@@ -257,7 +257,7 @@ mod tests {
         p.upsert_row(&queue, 0, HandleId(1), &data);
 
         // Past the range: a new one, with room.
-        let mut longer = data.clone();
+        let mut longer = data;
         longer.push(1);
         let moved = p.upsert_row(&queue, 0, HandleId(2), &longer);
         // Shorter and then longer again, inside the room.

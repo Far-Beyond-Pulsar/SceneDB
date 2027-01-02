@@ -60,7 +60,7 @@ fn test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
 /// Pulsar-Native, minus everything renderer-specific.
 fn mirrored_world() -> (World, Arc<SceneGpuStore>, Arc<wgpu::Queue>) {
     let (device, queue) = test_device();
-    let ctx = EngineGpuContext::new(device.clone(), queue.clone());
+    let ctx = EngineGpuContext::new(device, queue.clone());
     let gpu_cfg = SceneGpuConfig {
         classes: vec![],
         tombstone_headroom: 8,

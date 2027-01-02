@@ -166,7 +166,7 @@ fn attaching_a_new_mirror_replays_into_it_and_reattaching_a_clone_does_not() {
 
     // Re-attaching a clone of the current handle replays nothing: no row is
     // queued for upload.
-    world.attach_gpu_mirror(first.clone());
+    world.attach_gpu_mirror(first);
     let stats = world.flush_gpu_mirror(ctx.queue()).expect("mirror attached");
     assert_eq!(stats.bytes, 0, "re-attaching the same mirror must not rewrite rows");
 
