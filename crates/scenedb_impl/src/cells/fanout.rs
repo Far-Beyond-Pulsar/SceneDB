@@ -394,6 +394,10 @@ impl FanoutOps for FanoutState {
     }
 
     fn clear_values(&mut self) {
+        #[expect(
+            clippy::needless_collect,
+            reason = "forgetting an object removes it from the map"
+        )]
         for id in self.objects.keys().copied().collect::<Vec<_>>() {
             self.forget(id);
         }

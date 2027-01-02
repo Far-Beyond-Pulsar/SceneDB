@@ -374,12 +374,12 @@ fn the_journal_says_what_changed_once_and_nothing_when_nothing_did() {
     assert_ne!(store.version(), version);
     out.clear();
     let next = store.changes_since(cursor, &mut out);
-    let entries: Vec<_> = out.iter().filter(|c| matches!(c, TextureChange::Entry { .. })).collect();
+    let entries = out.iter().filter(|c| matches!(c, TextureChange::Entry { .. })).count();
     let physical: Vec<_> = out.iter().filter_map(|c| match c {
         TextureChange::Physical { slot, texture } => Some((*slot, texture.is_some())),
         _ => None,
     }).collect();
-    assert_eq!(entries.len(), 1, "id 1's entry once, though it changed twice (allocated, bound)");
+    assert_eq!(entries, 1, "id 1's entry once, though it changed twice (allocated, bound)");
     assert_eq!(physical, vec![(1, true)]);
 
     // Several changes to one id and one slot are one change each.

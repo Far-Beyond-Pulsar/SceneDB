@@ -319,6 +319,10 @@ fn server_handles_multiple_concurrent_clients_over_tcp() {
     });
 
     let registry = position_registry();
+    #[expect(
+        clippy::needless_collect,
+        reason = "every client starts before the first is joined"
+    )]
     let clients: Vec<_> = (0..CLIENT_COUNT)
         .map(|i| {
             let registry = position_registry();

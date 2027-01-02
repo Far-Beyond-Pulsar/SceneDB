@@ -84,6 +84,10 @@ fn readers_never_see_a_torn_value() {
             })
         })
         .collect();
+    #[expect(
+        clippy::needless_collect,
+        reason = "the readers must run while the writers do"
+    )]
     let readers: Vec<_> = (0..3)
         .map(|_| {
             let (w, stop) = (w.clone(), stop.clone());
