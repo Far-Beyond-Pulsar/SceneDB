@@ -1169,7 +1169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 let pairs: Vec<(pulsar_scenedb::gpu::CellId, &CellStorage)> = _telemetry.ids
                     .iter().copied()
-                    .zip(_telemetry.cells.iter().collect::<Vec<_>>())
+                    .zip(_telemetry.cells.iter())
                     .collect();
                 let mut snap = pulsar_scenedb::telemetry::TelemetrySnapshot::collect(&_telemetry.store, &pairs);
                 let mut ws: Vec<pulsar_scenedb::telemetry::CellSnapshot> = Vec::new();

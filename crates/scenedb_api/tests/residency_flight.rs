@@ -31,6 +31,10 @@ fn concurrent_callers_share_one_rebuild() {
     });
     let before = residency_stats().joined;
     let barrier = Arc::new(Barrier::new(16));
+    #[expect(
+        clippy::needless_collect,
+        reason = "all sixteen must start or the barrier never opens"
+    )]
     let threads: Vec<_> = (0..16)
         .map(|_| {
             let (value, barrier) = (value.clone(), barrier.clone());
