@@ -133,6 +133,7 @@ fn mat(seed: f32) -> [f32; 16] {
 /// call (bench-local equivalent of the crate's private `gpu::as_bytes`, same
 /// as `gpu_timing.rs`).
 fn as_bytes(s: &[[f32; 16]]) -> &[u8] {
+    // SAFETY: `[f32; 16]` has no padding, and the bytes borrow `s`.
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 

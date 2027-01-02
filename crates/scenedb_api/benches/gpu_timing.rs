@@ -179,6 +179,7 @@ fn bench_transform_cell(capacity: u32) -> CellStorage {
 /// (not visible across the crate boundary from an integration bench) — safe
 /// because `[f32; 16]` has no padding and no interior pointers.
 fn as_bytes(s: &[[f32; 16]]) -> &[u8] {
+    // SAFETY: `[f32; 16]` has no padding, and the bytes borrow `s`.
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 

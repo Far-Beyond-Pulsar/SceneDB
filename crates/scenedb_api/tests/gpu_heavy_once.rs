@@ -74,6 +74,7 @@ fn scene_cfg() -> SceneGpuConfig {
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MeshHandle(u32);
+// SAFETY: one `u32`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for MeshHandle {}
 
 /// The heavy GPU-resident record -- 32 bytes, only ever assembled by
@@ -86,6 +87,7 @@ struct MeshMetadataRow {
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
 }
+// SAFETY: only `u32`s and float arrays, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for MeshMetadataRow {}
 
 impl GpuUploadSource for MeshHandle {
@@ -105,6 +107,7 @@ impl GpuUploadSource for MeshHandle {
 }
 
 fn row_bytes(row: &MeshMetadataRow) -> Vec<u8> {
+    // SAFETY: `MeshMetadataRow` is `repr(C)` with 4-byte fields only, so it has no padding.
     unsafe {
         std::slice::from_raw_parts(row as *const MeshMetadataRow as *const u8, std::mem::size_of::<MeshMetadataRow>())
             .to_vec()

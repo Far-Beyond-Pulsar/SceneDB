@@ -99,8 +99,12 @@ pub struct MutDyn<'a> {
 /// the guard's whole life.
 #[doc(hidden)] pub struct ValuePtr(#[doc(hidden)] pub *const dyn Any);
 
+// SAFETY: a guard owns this pointer beside the `&mut` it was made from, so it changes threads only when that
+// borrow may.
 unsafe impl Send for ValuePtr {}
 
+// SAFETY: the pointer is only read through while the guard is being dropped or consumed, which takes the
+// guard itself.
 unsafe impl Sync for ValuePtr {}
 
 #[doc(hidden)] pub struct JournalHook {
@@ -154,11 +158,11 @@ impl<'a, T> Mut<'a, T> {
     pub fn into_inner(mut self) -> &'a mut T {
         self.__guard_hooks.fire_now(self.__guard_value as *const T as *const ());
         let ptr: *mut T = self.__guard_value as *mut T;
+        std::mem::forget(self);
         // SAFETY: `ptr` is `self.__guard_value`, a `&'a mut T` this guard uniquely
         // owned. `fire_now` took every hook, and `mem::forget` means the
         // guard's `Drop` never runs, so handing the same unique borrow back
         // under its original lifetime aliases nothing.
-        std::mem::forget(self);
         unsafe { &mut *ptr }
     }
 }

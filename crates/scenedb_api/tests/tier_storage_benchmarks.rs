@@ -26,6 +26,7 @@ use pulsar_scenedb::{Entity, SceneStore, World};
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Texel(pub u8);
+// SAFETY: one `u8`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl pulsar_scenedb::page::Pod for Texel {}
 
 #[derive(Clone, Debug, SceneStore)]

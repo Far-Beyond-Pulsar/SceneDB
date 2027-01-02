@@ -60,6 +60,8 @@ use pulsar_reflection::RUNTIME_TYPE_REGISTRY;
 
 #[doc(hidden)] pub fn inspect_row<T: Pod + pulsar_reflection::Reflectable + 'static>(bytes: &[u8]) -> Value {
     assert_eq!(bytes.len(), std::mem::size_of::<T>());
+    // SAFETY: the length is `size_of::<T>()` (asserted), the read is unaligned, and any bytes are a `Pod`
+    // value.
     let value = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const T) };
     let mut serializer = pulsar_reflection::JsonSerializer::new();
     <T as pulsar_reflection::Reflectable>::serialize(&value, &mut serializer)

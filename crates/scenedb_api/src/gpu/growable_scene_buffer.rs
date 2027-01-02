@@ -139,6 +139,7 @@ impl<T: Pod + Send + Sync + 'static> GrowableSceneBuffer<T> {
 }
 
 impl<T: Pod + Send + Sync + 'static> GrowableGpuBufferDispatch for GrowableSceneBuffer<T> {
+    #[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: a safe method casts `&[u8]` to `&[T]` without checking alignment")]
     fn write_row_growing(&self, queue: &wgpu::Queue, row: u32, data: &[u8]) -> Result<(), CapacityError> {
         assert_eq!(
             data.len() % std::mem::size_of::<T>(),

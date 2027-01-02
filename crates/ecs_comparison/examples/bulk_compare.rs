@@ -27,6 +27,7 @@ use std::time::Instant;
 #[derive(Clone, Copy, PartialEq)]
 #[repr(C)]
 struct Eight([u32; 8]);
+// SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: one `u32` array.
 unsafe impl SharedPlain for Eight {}
 #[derive(BevyComponent, Clone, Copy)]
 struct BevyEight([u32; 8]);

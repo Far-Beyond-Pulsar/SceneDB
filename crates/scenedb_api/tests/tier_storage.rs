@@ -69,6 +69,7 @@ struct Blob {
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Texel(pub u8);
+// SAFETY: one `u8`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl pulsar_scenedb::page::Pod for Texel {}
 
 /// Var-len payload of the segmented class.
@@ -973,21 +974,26 @@ fn bump_if_armed() {
         COUNT.with(|c| c.set(c.get() + 1));
     }
 }
+// SAFETY: every method forwards to `System`; the counting beside it does not allocate.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         bump_if_armed();
+        // SAFETY: forwards to `System` with the arguments unchanged, so the caller's contract is `System`'s.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // Deliberately not counted — see alloc_gate.rs's module doc.
+        // SAFETY: forwards to `System` with the arguments unchanged, so the caller's contract is `System`'s.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         bump_if_armed();
+        // SAFETY: forwards to `System` with the arguments unchanged, so the caller's contract is `System`'s.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         bump_if_armed();
+        // SAFETY: forwards to `System` with the arguments unchanged, so the caller's contract is `System`'s.
         unsafe { System.alloc_zeroed(layout) }
     }
 }

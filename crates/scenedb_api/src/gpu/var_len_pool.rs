@@ -89,6 +89,7 @@ pub struct VarLenHandle {
     pub count: u32,
 }
 
+// SAFETY: two `u32`s, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for VarLenHandle {}
 
 /// What a free gave up that an uploaded handle table may still name.

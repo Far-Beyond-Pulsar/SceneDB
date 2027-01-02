@@ -31,7 +31,10 @@ pub const COLUMN_ALIGN: usize = 64;
 pub unsafe trait Pod: Copy {}
 
 macro_rules! impl_pod {
-    ($($t:ty),*) => { $( unsafe impl Pod for $t {} )* };
+    ($($t:ty),*) => { $(
+        // SAFETY: zero is a value of every primitive integer and float.
+        unsafe impl Pod for $t {}
+    )* };
 }
 
 impl_pod!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
@@ -47,6 +50,7 @@ impl_pod!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f
 /// every other fixed-size Pod array a `#[gpu]`-mirrored struct might want
 /// (`[f32; 3]`/`[f32; 4]` colors and positions, `[u32; N]`, ...) that
 /// previously had no coverage at all short of a one-off impl per size.
+// SAFETY: an array of zero-valid, `Copy` elements is both.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 
 /// Type-erased operations on a generic (non-Pod) column, so that `Page` and
@@ -69,8 +73,10 @@ pub struct GenericColumn<T: 'static> {
     #[doc(hidden)] pub init_bits: Vec<u64>,
 }
 
+#[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: holds for any `T`, so a column of `Rc` or `Cell` crosses threads")]
 unsafe impl<T: 'static> Send for GenericColumn<T> {}
 
+#[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: holds for any `T`, so a column of `Rc` or `Cell` is shared between threads")]
 unsafe impl<T: 'static> Sync for GenericColumn<T> {}
 
 impl<T: 'static> GenericColumn<T> {
@@ -89,6 +95,7 @@ impl<T: 'static> GenericColumn<T> {
 
     pub fn get(&self, idx: usize) -> Option<&T> {
         if idx < self.data.len() && self.is_init(idx) {
+            // SAFETY: the init bit of `idx` is set, so the slot holds a value.
             Some(unsafe { self.data[idx].assume_init_ref() })
         } else {
             None
@@ -97,6 +104,7 @@ impl<T: 'static> GenericColumn<T> {
 
     pub fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
         if idx < self.data.len() && self.is_init(idx) {
+            // SAFETY: the init bit of `idx` is set, so the slot holds a value.
             Some(unsafe { self.data[idx].assume_init_mut() })
         } else {
             None
@@ -106,6 +114,7 @@ impl<T: 'static> GenericColumn<T> {
     /// Write a value into slot `idx`.  Drops any previously-initialized value.
     pub fn set(&mut self, idx: usize, value: T) {
         if idx < self.data.len() && self.is_init(idx) {
+            // SAFETY: the init bit is set, and the slot is overwritten below, so the value drops once.
             unsafe { self.data[idx].assume_init_drop(); }
             self.data[idx] = MaybeUninit::new(value);
         } else {
@@ -122,6 +131,7 @@ impl<T: 'static> GenericColumn<T> {
     /// Drop the value at `idx` and mark the slot uninitialized.
     pub fn free(&mut self, idx: usize) {
         if idx < self.data.len() && self.is_init(idx) {
+            // SAFETY: the init bit is set, and the slot is overwritten below, so the value drops once.
             unsafe { self.data[idx].assume_init_drop(); }
             self.data[idx] = MaybeUninit::uninit();
             self.clear_init(idx);
@@ -129,9 +139,12 @@ impl<T: 'static> GenericColumn<T> {
     }
 
     /// Swap elements and initialization bits at indices `a` and `b`.
+    #[expect(
+        clippy::undocumented_unsafe_blocks,
+        reason = "unsound: writes through pointers made from shared borrows of the slots"
+    )]
     pub fn swap(&mut self, a: u32, b: u32) {
         let (a, b) = (a as usize, b as usize);
-        // SAFETY: index bounds are caller's responsibility.
         unsafe {
             std::ptr::swap(
                 self.data[a].as_ptr() as *mut MaybeUninit<T>,
@@ -166,6 +179,7 @@ impl<T: 'static> Drop for GenericColumn<T> {
     fn drop(&mut self) {
         for idx in 0..self.data.len() {
             if self.is_init(idx) {
+                // SAFETY: the init bit is set; the column is being dropped, so the value drops once.
                 unsafe { self.data[idx].assume_init_drop(); }
             }
         }
@@ -180,6 +194,7 @@ impl<T: 'static> GenericColumnAny for GenericColumn<T> {
     fn pop_row(&mut self) {
         let idx = self.data.len().wrapping_sub(1);
         if self.is_init(idx) {
+            // SAFETY: the init bit is set; it is cleared and the slot popped, so the value drops once.
             unsafe { self.data[idx].assume_init_drop(); }
             self.clear_init(idx);
         }
@@ -212,6 +227,7 @@ pub struct PodColumn<T: Pod> {
 }
 
 impl<T: Pod> PodColumn<T> {
+    #[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: nothing ties the view to the page it points into, and its fields are public")]
     pub fn as_slice(&self) -> &[T] {
         unsafe { std::slice::from_raw_parts(self.data, self.len) }
     }
@@ -297,8 +313,10 @@ pub struct Page {
     #[doc(hidden)] pub generic_columns: Vec<Box<dyn GenericColumnAny>>,
 }
 
+// SAFETY: the page alone owns `data`, and the generic columns are `Send` by their trait.
 unsafe impl Send for Page {}
 
+// SAFETY: `data` is written only through `&mut self`, and the generic columns are `Sync` by their trait.
 unsafe impl Sync for Page {}
 
 impl Page {

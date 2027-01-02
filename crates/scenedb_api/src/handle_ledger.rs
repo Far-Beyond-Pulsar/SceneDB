@@ -125,6 +125,7 @@ impl HandleId {
     }
 }
 
+// SAFETY: one `u128`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for HandleId {}
 
 /// A field type that can supply a stable content identity for a SIBLING

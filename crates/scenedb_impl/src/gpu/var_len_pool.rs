@@ -273,11 +273,13 @@ mod tests {
     #[repr(transparent)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
     struct OneByte(u8);
+    // SAFETY: one `u8`, so all-zero bytes are a value; `Copy`, no `Drop`.
     unsafe impl Pod for OneByte {}
 
     #[repr(transparent)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
     struct ThreeBytes([u8; 3]);
+    // SAFETY: one byte array, so all-zero bytes are a value; `Copy`, no `Drop`.
     unsafe impl Pod for ThreeBytes {}
 
     #[test]

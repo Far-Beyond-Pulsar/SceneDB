@@ -425,12 +425,14 @@ mod tests {
     #[repr(transparent)]
     #[derive(Clone, Copy)]
     struct TestField(u32);
+    // SAFETY: one `u32`, so all-zero bytes are a value; `Copy`, no `Drop`.
     unsafe impl crate::page::Pod for TestField {}
 
     #[derive(Clone, Copy)]
     struct TestComponent {
         value: TestField,
     }
+    // SAFETY: one zero-valid field, so all-zero bytes are a value; `Copy`, no `Drop`.
     unsafe impl crate::page::Pod for TestComponent {}
     impl GpuColumnSet for TestComponent {
         fn gpu_columns() -> Vec<GpuColumnDesc> {
@@ -454,6 +456,8 @@ mod tests {
     }
 
     fn test_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
+        // SAFETY: registered for `TestComponent`'s component id, so the mirror passes a pointer to a live
+        // one.
         let data = unsafe { &*(data as *const TestComponent) };
         write_gpu_columns_at_row(mirror.store(), mirror.queue(), row, data, is_new_insert);
     }

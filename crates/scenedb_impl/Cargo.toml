@@ -51,3 +51,6 @@ gpu_test = { path = "../gpu_test" }
 rand = "0.8"
 pollster = "1.0"
 naga = { version = "31", features = ["wgsl-in"] }
+
+[lints]
+workspace = true

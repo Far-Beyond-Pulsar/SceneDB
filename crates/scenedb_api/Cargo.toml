@@ -8,6 +8,10 @@ description = "SceneDB's public API: types, signatures, function tables and gene
 # The shared library itself: the implementation, the engine and every plugin library link it.
 crate-type = ["dylib"]
 
+# Not a member of this repository's workspace, so it cannot inherit the lints.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 [features]
 default = ["reflection"]
 # Reflection metadata, component methods and `Handle`'s reflected type.

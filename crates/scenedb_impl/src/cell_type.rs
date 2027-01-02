@@ -199,8 +199,11 @@ mod tests {
     #[allow(dead_code)] #[derive(Copy, Clone)] struct E32([u8; 32]);
     // SAFETY: all-zero is valid for a byte array; Copy, no Drop.
     unsafe impl crate::page::Pod for B32 {}
+    // SAFETY: as above.
     unsafe impl crate::page::Pod for C32 {}
+    // SAFETY: as above.
     unsafe impl crate::page::Pod for D32 {}
+    // SAFETY: as above.
     unsafe impl crate::page::Pod for E32 {}
 
     #[test]

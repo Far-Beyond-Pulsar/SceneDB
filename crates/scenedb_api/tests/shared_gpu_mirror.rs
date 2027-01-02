@@ -50,6 +50,7 @@ struct Hp {
     #[gpu]
     mirror_of_hp: u32,
 }
+// SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: two `u32`s.
 unsafe impl SharedPlain for Hp {}
 
 pulsar_scenedb::shared_component! {

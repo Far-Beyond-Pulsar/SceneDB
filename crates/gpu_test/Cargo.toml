@@ -8,3 +8,6 @@ publish = false
 
 # No dependencies, so it fits tests on any wgpu version.
 [dependencies]
+
+[lints]
+workspace = true

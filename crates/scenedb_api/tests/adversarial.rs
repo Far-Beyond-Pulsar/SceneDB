@@ -21,6 +21,7 @@ use pulsar_scenedb::*;
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 struct PackedU64Pair(u32, u32);
+// SAFETY: two `u32`s, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for PackedU64Pair {}
 
 #[test]
@@ -511,6 +512,7 @@ fn max_stride_exact_boundary() {
     #[derive(Copy, Clone)]
     #[repr(C)]
     struct BigCol([u8; 64]);
+    // SAFETY: a byte array, so all-zero bytes are a value; `Copy`, no `Drop`.
     unsafe impl Pod for BigCol {}
     let ct = CellType::new("big").with(TypeToken::of::<BigCol>()).build().unwrap();
     let _cell = CellStorage::from_cell_type(&ct, 16).unwrap();
@@ -518,6 +520,7 @@ fn max_stride_exact_boundary() {
     #[derive(Copy, Clone)]
     #[repr(C)]
     struct BigCol2([u8; 64]);
+    // SAFETY: a byte array, so all-zero bytes are a value; `Copy`, no `Drop`.
     unsafe impl Pod for BigCol2 {}
     let ct2 = CellType::new("too-big")
         .with(TypeToken::of::<BigCol>())

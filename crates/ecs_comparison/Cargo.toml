@@ -31,3 +31,6 @@ flecs_ecs = "0.2"
 [[bench]]
 name = "vs_bevy_ecs"
 harness = false
+
+[lints]
+workspace = true
