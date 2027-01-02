@@ -69,6 +69,7 @@ impl<T: Copy> From<T> for GpuHeavy<T> {
     }
 }
 
+// SAFETY: a transparent wrapper of a `T: Pod`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl<T: Pod> Pod for GpuHeavy<T> {}
 
 /// What an OPTIONAL heavy position requires of its handle type: a NULL

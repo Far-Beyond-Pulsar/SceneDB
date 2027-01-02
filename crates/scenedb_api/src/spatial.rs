@@ -33,6 +33,7 @@ pub struct InstanceInfo {
 
 #[doc(hidden)]  const _: () = assert!(std::mem::size_of::<InstanceInfo>() == 8);
 
+// SAFETY: two `u32`s, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for InstanceInfo {}
 
 /// User-column index of the GPU-mirrored instance-info column on cells built

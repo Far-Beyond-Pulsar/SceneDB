@@ -584,6 +584,7 @@ impl WorldWorldImpl for World {
                     // and each dispatch was registered under this column's
                     // own `ComponentId`.
                     for dispatch in dispatches {
+                        // SAFETY: `row` is below `arch.entities.len()`, which is the column's length.
                         dispatch(mirror, entity.index(), unsafe { col.get_raw(row) }, true);
                     }
                 }
@@ -1393,11 +1394,14 @@ impl WorldWorldImpl for World {
             // Fallback: an element too large or too strictly aligned for
             // the inline scratch buffer (rare) -- the original Box-based
             // path. Still fully correct, just not allocation-free.
+            // SAFETY: `old_row` is the entity's row in `old_arch_id`, so it is inside this column.
             let ptr = unsafe {
                 Self::get_erased_mut(&mut self.archetypes[old_arch_id.0 as usize], cid)
                     .unwrap()
                     .swap_remove_erased(old_row)
             };
+            // SAFETY: `ptr` is the box `swap_remove_erased` just returned for the same component, so the same
+            // type; used once.
             unsafe {
                 Self::get_erased_mut(&mut self.archetypes[new_arch_id.0 as usize], cid)
                     .unwrap()

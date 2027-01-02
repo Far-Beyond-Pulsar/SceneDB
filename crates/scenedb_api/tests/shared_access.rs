@@ -38,6 +38,7 @@ use std::thread;
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 struct Eight([u32; 8]);
+// SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: one `u32` array.
 unsafe impl SharedPlain for Eight {}
 /// The component holding an [`Eight`].
 type E = SharedCell<Eight>;
@@ -146,6 +147,7 @@ fn misses_are_reported_and_a_plain_get_sees_the_write() {
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 struct u32x4([u32; 4]);
+// SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: one `u32` array.
 unsafe impl SharedPlain for u32x4 {}
 
 #[test]
@@ -362,6 +364,7 @@ fn a_backlog_within_one_lane_is_read_whole_and_in_order() {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Odd([u8; 7]);
+// SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: one byte array.
 unsafe impl SharedPlain for Odd {}
 
 #[test]

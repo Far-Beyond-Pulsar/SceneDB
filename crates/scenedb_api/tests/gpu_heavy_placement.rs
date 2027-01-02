@@ -71,6 +71,7 @@ fn attach(store: &Arc<SceneGpuStore>, ctx: &EngineGpuContext) -> (World, GpuMirr
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SlotHandle(u32);
+// SAFETY: one `u32`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for SlotHandle {}
 
 #[derive(SceneStore, Clone)]
@@ -156,6 +157,7 @@ fn vec_of_heavy_handles_interns_by_content() {
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TexHandle(u64);
+// SAFETY: one `u64`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for TexHandle {}
 impl pulsar_scenedb::gpu::GpuRef for TexHandle {
     const NULL: Self = TexHandle(0);
@@ -216,11 +218,13 @@ fn option_slots_roundtrip_null_and_set() {
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OkHandle(u32);
+// SAFETY: one `u32`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for OkHandle {}
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ErrHandle(u16);
+// SAFETY: one `u16`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for ErrHandle {}
 
 #[derive(SceneStore, Clone)]
@@ -285,6 +289,7 @@ fn result_slots_split_into_tagged_pools() {
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MeshHandle(u32);
+// SAFETY: one `u32`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for MeshHandle {}
 
 #[repr(C)]
@@ -295,6 +300,7 @@ struct MeshMetadataRow {
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
 }
+// SAFETY: only `u32`s and float arrays, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for MeshMetadataRow {}
 
 impl pulsar_scenedb::gpu::GpuUploadSource for MeshHandle {
@@ -338,6 +344,8 @@ fn legacy_scalar_heavy_shape_unchanged() {
         got = readback_bytes(&ctx, buf, row * stride, stride);
     });
     let uploaded: MeshMetadataRow =
+        // SAFETY: `got` holds `stride` bytes, the size of the row, and any bytes are a value of its integers
+        // and floats.
         unsafe { std::ptr::read_unaligned(got.as_ptr() as *const _) };
     assert_eq!(
         uploaded,

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq)]
 #[repr(C)]
 struct Eight([u32; 8]);
+// SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: one `u32` array.
 unsafe impl SharedPlain for Eight {}
 type E = SharedCell<Eight>;
 #[derive(BevyComponent, Clone, Copy)]
@@ -193,6 +194,7 @@ mod mirrored {
         #[gpu]
         v: [u32; 8],
     }
+    // SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: one `u32` array.
     unsafe impl SharedPlain for Words {}
 
     pulsar_scenedb::shared_component! {

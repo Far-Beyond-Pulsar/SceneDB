@@ -17,6 +17,7 @@ struct Value {
     rotation: [f32; 3],
     scale: [f32; 3],
 }
+// SAFETY: `Copy`, no `Drop`, no handle fields, and no padding: `repr(C)`, 24 + 12 + 12 bytes at alignment 8.
 unsafe impl SharedPlain for Value {}
 
 fn value(i: usize) -> Value {

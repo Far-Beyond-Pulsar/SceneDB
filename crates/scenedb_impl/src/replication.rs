@@ -2791,6 +2791,7 @@ mod tests {
     fn encode_pod_raw_writes_bytes_directly() {
         let value = 0xDEAD_BEEFu32.to_le_bytes();
         let mut buf = [0u8; 8];
+        // SAFETY: `buf` is at least as long as `value`.
         let n = unsafe { encode_pod_raw(&value, &mut buf) };
         assert_eq!(n, 4);
         assert_eq!(&buf[..4], &value);
@@ -2801,6 +2802,7 @@ mod tests {
     fn encode_pod_raw_into_exact_size_buffer() {
         let value = [1u8, 2, 3];
         let mut buf = [0u8; 3];
+        // SAFETY: `buf` is at least as long as `value`.
         let n = unsafe { encode_pod_raw(&value, &mut buf) };
         assert_eq!(n, 3);
         assert_eq!(buf, value);
@@ -2858,6 +2860,7 @@ mod tests {
                 // (caught by Miri); `read_unaligned` is the correct,
                 // portable way to read a differently-typed value through a
                 // pointer with weaker alignment.
+                // SAFETY: `ptr` points at the 8 bytes of the encoded `u64`, and the read is unaligned.
                 let val = unsafe { (ptr as *const u64).read_unaligned() };
                 buf.copy_from_slice(&val.to_le_bytes());
                 ErrorCode::Ok
@@ -2865,6 +2868,7 @@ mod tests {
             decode: |data, dst| {
                 let val = u64::from_le_bytes([data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]]);
                 // Same alignment caveat as `encode` above, for `dst`.
+                // SAFETY: `dst` points at an 8-byte buffer, and the write is unaligned.
                 unsafe { (dst as *mut u64).write_unaligned(val) };
                 ErrorCode::Ok
             },
@@ -4580,6 +4584,7 @@ mod tests {
             let opaque = ReplicationEncoding::Opaque {
                 encode_size: |_| 0,
                 encode: |_, _| ErrorCode::Ok,
+                // SAFETY: the test passes a `dst` as long as `data`, in a separate allocation.
                 decode: |data, dst| unsafe {
                     std::ptr::copy_nonoverlapping(data.as_ptr(), dst as *mut u8, data.len());
                     ErrorCode::Ok

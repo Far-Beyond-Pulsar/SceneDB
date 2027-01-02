@@ -116,6 +116,7 @@ use crate::World;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
 pub struct AssetId(pub u128);
 
+// SAFETY: one `u128`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for AssetId {}
 
 impl AssetId {

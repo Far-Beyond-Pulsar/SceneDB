@@ -17,6 +17,7 @@ use std::hint::black_box;
 struct Position {
     xyz: [f32; 3],
 }
+// SAFETY: one `f32` array, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl Pod for Position {}
 
 fn registry_with_position() -> ReplicationRegistry {

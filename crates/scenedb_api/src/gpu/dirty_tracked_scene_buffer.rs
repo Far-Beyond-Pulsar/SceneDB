@@ -96,6 +96,7 @@ use std::sync::RwLock;
 /// `SceneGpuStore`, itself shared across threads via `Arc`).
 #[doc(hidden)] pub struct ShadowRow<T>(#[doc(hidden)] pub UnsafeCell<T>);
 
+#[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: safe `&self` methods let two threads write and read one row")]
 unsafe impl<T: Send> Sync for ShadowRow<T> {}
 
 impl<T: Copy> ShadowRow<T> {

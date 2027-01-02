@@ -17,3 +17,6 @@ pulsar_reflection_codegen = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar
 default = ["reflection"]
 # `#[component_methods]`, which generates reflection registrations.
 reflection = ["dep:pulsar_reflection_codegen"]
+
+[lints]
+workspace = true

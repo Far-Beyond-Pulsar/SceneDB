@@ -220,6 +220,7 @@ struct AuthoredGpu {
 }
 
 fn authored_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
+    // SAFETY: registered for `Authored`'s component id, so the mirror passes a pointer to a live one.
     let authored = unsafe { &*(data as *const Authored) };
     let derived = AuthoredGpu { doubled: authored.value * 2 };
     assert!(pulsar_scenedb::gpu::world_mirror::write_derived_row(mirror, row, &derived, is_new_insert));
@@ -285,6 +286,7 @@ struct OwnAndDerivedExtra {
 }
 
 fn own_and_derived_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
+    // SAFETY: registered for `OwnAndDerived`'s component id, so the mirror passes a pointer to a live one.
     let value = unsafe { &*(data as *const OwnAndDerived) };
     let derived = OwnAndDerivedExtra { tripled: value.value * 3 };
     assert!(pulsar_scenedb::gpu::world_mirror::write_derived_row(mirror, row, &derived, is_new_insert));

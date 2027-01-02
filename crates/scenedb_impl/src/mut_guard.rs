@@ -253,8 +253,8 @@ impl<'a> MutDynMutGuardImpl<'a> for MutDyn<'a> {
      fn imp_into_inner(mut self) -> &'a mut dyn Any {
         let value: *mut dyn Any = self.__guard_value;
         self.__guard_hooks.imp_fire_now(value as *const ());
-        // SAFETY: same argument as `Mut::into_inner`.
         std::mem::forget(self);
+        // SAFETY: same argument as `Mut::into_inner`.
         unsafe { &mut *value }
     }
 

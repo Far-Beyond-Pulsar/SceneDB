@@ -123,6 +123,8 @@ impl<'w, T: Component> WorldQuery<'w> for &'w T {
     // valid, initialized `T`.
     #[inline]
     unsafe fn fetch(fetch: Self::Fetch, row: usize) -> &'w T {
+        // SAFETY: the caller's contract puts `row` inside the column `fetch` points into, which stays
+        // borrowed for `'w`.
         unsafe { &*fetch.add(row) }
     }
 }
@@ -165,6 +167,7 @@ impl<'w, T: Component> WorldQuery<'w> for &'w mut T {
     // SAFETY: caller guarantees `fetch` came from `init_fetch` on this
     // archetype and `row` is in bounds.
     #[inline]
+    #[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: `query_mut` accepts a pattern naming one component twice, which yields two `&mut` to it")]
     unsafe fn fetch(fetch: Self::Fetch, row: usize) -> &'w mut T {
         unsafe { &mut *fetch.add(row) }
     }
@@ -202,6 +205,7 @@ macro_rules! impl_world_query_tuple {
             // satisfied too.
             #[inline]
             unsafe fn init_fetch(arch: &'w Archetype) -> Self::Fetch {
+                // SAFETY: the caller guarantees `matches(arch)`, which implies it for every element.
                 unsafe { ($($Q::init_fetch(arch),)+) }
             }
 
@@ -214,6 +218,8 @@ macro_rules! impl_world_query_tuple {
             unsafe fn fetch(fetch: Self::Fetch, row: usize) -> Self::Item {
                 #[allow(non_snake_case)]
                 let ($($Q,)+) = fetch;
+                // SAFETY: each element of `fetch` is from its own `init_fetch` on this archetype, and `row`
+                // is in bounds.
                 unsafe { ($($Q::fetch($Q, row),)+) }
             }
         }
@@ -450,6 +456,7 @@ impl<'w, Q: WorldQuery<'w>> Iterator for QueryItemsIter<'w, Q> {
         // on this exact archetype at the last transition, and `row` is in
         // bounds (checked above).
         let fetch = unsafe { self.fetch.unwrap_unchecked() };
+        // SAFETY: `fetch` came from `Q::init_fetch` on this archetype, and `row` is in bounds.
         let item = unsafe { Q::fetch(fetch, self.row) };
         self.row += 1;
         Some(item)
@@ -519,6 +526,7 @@ impl World {
 struct Shared<F>(F);
 // SAFETY: see the type's doc; `World::par_for_each` is the only user.
 unsafe impl<F> Send for Shared<F> {}
+// SAFETY: as above.
 unsafe impl<F> Sync for Shared<F> {}
 
 /// Rows a worker claims at a time: large enough that claiming is noise, small enough to balance.

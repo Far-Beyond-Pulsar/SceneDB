@@ -231,6 +231,7 @@ pub(crate) trait PagePageImpl2: Sized {
 
 impl PagePageImpl2 for Page {
     /// Raw bytes of a Pod column up to `rows` elements (for GPU sync).
+     #[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: `rows` is a safe argument that is not checked against the capacity")]
      fn imp_column_raw_bytes(&self, col: usize, rows: u32) -> &[u8] {
         let desc = self.layout.column_descs[col];
         let byte_len = desc.size as usize * rows as usize;
@@ -240,6 +241,7 @@ impl PagePageImpl2 for Page {
     /// Mutable counterpart to [`Self::column_raw_bytes`] — for restoring a
     /// replicated snapshot's bytes directly into column memory
     /// (`crate::replication::Snapshot::restore_to_cells`).
+     #[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: `rows` is a safe argument that is not checked against the capacity")]
      fn column_raw_bytes_mut(&mut self, col: usize, rows: u32) -> &mut [u8] {
         let desc = self.layout.column_descs[col];
         let byte_len = desc.size as usize * rows as usize;

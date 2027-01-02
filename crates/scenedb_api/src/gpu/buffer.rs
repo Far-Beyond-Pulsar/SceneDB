@@ -232,6 +232,7 @@ impl<T: Pod> SceneBuffer<T> {
 }
 
 impl<T: Pod + Send + Sync + 'static> GpuBufferDispatch for SceneBuffer<T> {
+    #[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: a safe method casts `&[u8]` to `&[T]` without checking alignment")]
     fn sync_region(
         &self,
         queue: &wgpu::Queue,
@@ -266,6 +267,7 @@ impl<T: Pod + Send + Sync + 'static> GpuBufferDispatch for SceneBuffer<T> {
         self
     }
 
+    #[expect(clippy::undocumented_unsafe_blocks, reason = "unsound: a safe method casts `&[u8]` to `&[T]` without checking alignment")]
     fn write_rows_raw(&self, queue: &wgpu::Queue, data: &[u8], row_base: u32) {
         assert_eq!(data.len() % std::mem::size_of::<T>(), 0);
         let typed: &[T] = unsafe {

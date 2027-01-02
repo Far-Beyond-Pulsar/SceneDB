@@ -219,6 +219,7 @@ impl WorldWorldTelemetryImpl for World {
             if let Some(values) = rows_reflected.as_mut() {
                 values.push(RUNTIME_TYPE_REGISTRY.serialize_json_for_any(col.get_any(row)).unwrap_or_else(|error| serde_json::json!({"__reflection_error__": error.to_string()})));
             } else {
+                // SAFETY: `row` is below `end`, at most `col.len()`.
                 let ptr = unsafe { col.get_raw(row) } as *const u8;
                 // SAFETY: as above.
                 let bytes = unsafe { racy_bytes(ptr, col.element_size()) };

@@ -254,6 +254,8 @@ fn concurrent_buffer_access() {
                     scope.spawn(move || {
                         let base = t * per_thread;
                         let value = sample_instance(t);
+                        // SAFETY: `BenchInstance` is four `[f32; 16]`, so it has no padding, and the bytes
+                        // borrow `value`.
                         let bytes: &[u8] = unsafe {
                             std::slice::from_raw_parts(&value as *const BenchInstance as *const u8, std::mem::size_of::<BenchInstance>())
                         };

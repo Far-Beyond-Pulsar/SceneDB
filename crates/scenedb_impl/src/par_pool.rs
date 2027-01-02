@@ -29,6 +29,7 @@ struct Inner {
 }
 // SAFETY: `Job` is only dereferenced between `run`'s publish and its wait for `running == 0`.
 unsafe impl Send for Inner {}
+// SAFETY: as above; the closure behind `Job` is also `Sync`.
 unsafe impl Sync for Inner {}
 
 struct Pool {

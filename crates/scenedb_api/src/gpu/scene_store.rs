@@ -111,6 +111,7 @@ pub struct CellMetadataRow {
 
 #[doc(hidden)] const _: () = assert!(std::mem::size_of::<CellMetadataRow>() == 8);
 
+// SAFETY: an `f32` and a `u32`, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for CellMetadataRow {}
 
 /// How a GPU-mirrored field is synced to the GPU buffer.

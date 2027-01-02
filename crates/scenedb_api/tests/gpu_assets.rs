@@ -19,6 +19,7 @@ use std::sync::Arc;
 /// `const _: () = assert!(size_of::<MeshMetadata>() == 72)` pins its layout
 /// to exactly 72 bytes with no padding.
 fn mesh_bytes(entries: &[MeshMetadata]) -> Vec<u8> {
+    // SAFETY: `MeshMetadata` has no padding (see above), and the bytes borrow the slice.
     unsafe {
         std::slice::from_raw_parts(entries.as_ptr() as *const u8, std::mem::size_of_val(entries))
     }
@@ -223,6 +224,7 @@ fn register_fails_hard_once_registry_is_full() {
 /// `const _: () = assert!(size_of::<ClusterNode>() == 48)` pins its layout
 /// to exactly 48 bytes with no padding.
 fn cluster_bytes(nodes: &[ClusterNode]) -> Vec<u8> {
+    // SAFETY: `ClusterNode` has no padding (see above), and the bytes borrow the slice.
     unsafe {
         std::slice::from_raw_parts(nodes.as_ptr() as *const u8, std::mem::size_of_val(nodes))
     }
@@ -611,6 +613,7 @@ fn rebuild_reuploads_entries_over_corrupted_buffers() {
 /// `const _: () = assert!(size_of::<MaterialRow>() == 64)` pins its layout
 /// to exactly 64 bytes with no padding.
 fn material_bytes(entries: &[MaterialRow]) -> Vec<u8> {
+    // SAFETY: `MaterialRow` has no padding (see above), and the bytes borrow the slice.
     unsafe {
         std::slice::from_raw_parts(entries.as_ptr() as *const u8, std::mem::size_of_val(entries))
     }
@@ -1101,6 +1104,7 @@ fn unregister_error_paths_do_not_duplicate_the_free_list() {
 /// `const _: () = assert!(size_of::<MeshletEntry>() == 32)` pins its layout
 /// to exactly 32 bytes with no padding.
 fn meshlet_bytes(entries: &[MeshletEntry]) -> Vec<u8> {
+    // SAFETY: `MeshletEntry` has no padding (see above), and the bytes borrow the slice.
     unsafe {
         std::slice::from_raw_parts(entries.as_ptr() as *const u8, std::mem::size_of_val(entries))
     }

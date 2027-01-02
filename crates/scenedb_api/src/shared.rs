@@ -480,6 +480,8 @@ const fn words<T>() -> bool {
 #[inline]
 unsafe fn load_atomic<T>(src: *const T) -> MaybeUninit<T> {
     let mut out = MaybeUninit::<T>::uninit();
+    // SAFETY: by the caller's contract `src` is live and only accessed atomically. `words` guarantees the
+    // size and alignment of the `u32` path, and `SharedPlain` has no padding.
     unsafe {
         if words::<T>() {
             let (s, d) = (src as *const u32, out.as_mut_ptr() as *mut u32);
@@ -502,6 +504,8 @@ unsafe fn load_atomic<T>(src: *const T) -> MaybeUninit<T> {
 /// As [`load_atomic`], and `dst` comes from an `UnsafeCell`.
 #[inline]
 unsafe fn store_atomic<T>(dst: *mut T, value: &T) {
+    // SAFETY: by the caller's contract `dst` is writable and only accessed atomically. `words` guarantees the
+    // size and alignment of the `u32` path, and `value` has no padding to read.
     unsafe {
         if words::<T>() {
             let (s, d) = (value as *const T as *const u32, dst as *mut u32);
@@ -893,6 +897,7 @@ pub struct SharedWorld {
 // SAFETY: access to `world` is mediated by `gate`: shared guards give only
 // `&World`, exclusive guards exclude them.
 unsafe impl Sync for SharedWorld where World: Send + Sync {}
+// SAFETY: the `UnsafeCell<World>` is owned, so it may move when `World` may.
 unsafe impl Send for SharedWorld where World: Send {}
 
 /// A shared hold on a [`SharedWorld`]; derefs to [`SharedView`].

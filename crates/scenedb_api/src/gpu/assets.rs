@@ -132,6 +132,7 @@ pub struct MeshMetadata {
 
 #[doc(hidden)] const _: () = assert!(std::mem::size_of::<MeshMetadata>() == 72);
 
+// SAFETY: only integers, floats and float arrays, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for MeshMetadata {}
 
 /// Hard mesh-registry errors (§8): surfaced to the caller, never silently
@@ -233,6 +234,7 @@ pub struct ClusterNode {
 
 #[doc(hidden)] const _: () = assert!(std::mem::size_of::<ClusterNode>() == 48);
 
+// SAFETY: only integers, floats and float arrays, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for ClusterNode {}
 
 /// Hard cluster-buffer errors (§8): surfaced to the caller, never silently
@@ -351,6 +353,7 @@ pub struct MeshletEntry {
 
 #[doc(hidden)] const _: () = assert!(std::mem::size_of::<MeshletEntry>() == 32);
 
+// SAFETY: only integers and floats, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for MeshletEntry {}
 
 /// Hard meshlet-buffer errors (§8): surfaced to the caller, never silently
@@ -496,6 +499,7 @@ pub struct MaterialRow {
 
 #[doc(hidden)] const _: () = assert!(std::mem::size_of::<MaterialRow>() == 64);
 
+// SAFETY: only integers and floats, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl crate::page::Pod for MaterialRow {}
 
 /// Hard material-registry errors (§8): surfaced to the caller, never

@@ -495,7 +495,9 @@ mod tests {
         for v in extremes {
             let h = HandleId(v);
             let bytes =
+                // SAFETY: `HandleId` is one `u128`: 16 bytes, no padding.
                 unsafe { std::slice::from_raw_parts(&h as *const HandleId as *const u8, 16) };
+            // SAFETY: `bytes` is 16 long, the read is unaligned, and any bytes are a `u128`.
             let back = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const HandleId) };
             assert_eq!(back, h);
         }

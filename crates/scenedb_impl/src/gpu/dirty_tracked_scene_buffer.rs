@@ -368,6 +368,7 @@ mod tests {
         #[derive(Clone, Copy)]
         #[repr(C)]
         struct ThreeBytes([u8; 3]);
+        // SAFETY: one byte array, so all-zero bytes are a value; `Copy`, no `Drop`.
         unsafe impl Pod for ThreeBytes {}
 
         let Some((device, _queue)) = test_device() else {

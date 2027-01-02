@@ -83,6 +83,7 @@ pub struct FakeVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
 }
+// SAFETY: only float arrays, so all-zero bytes are a value; `Copy`, no `Drop`.
 unsafe impl pulsar_scenedb::page::Pod for FakeVertex {}
 
 /// A fake mesh component -- deliberately the same `#[gpu] Vec<T>` var-len
