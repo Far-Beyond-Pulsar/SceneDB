@@ -49,5 +49,6 @@ pulsar_scenedb_derive = { path = "../pulsar_scenedb_derive", default-features = 
 [dev-dependencies]
 gpu_test = { path = "../gpu_test" }
 rand = "0.8"
+proptest = { workspace = true }
 pollster = "1.0"
 naga = { version = "31", features = ["wgsl-in"] }

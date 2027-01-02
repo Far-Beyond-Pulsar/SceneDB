@@ -2429,20 +2429,6 @@ mod tests {
 
     // ── Fuzz / property-test helpers ─────────────────────────────────
 
-    /// Random `ReplicationEncoding`, excluding `Opaque` — its fn pointers
-    /// don't round-trip through the wire handshake format (see
-    /// `u8_from_encoding`'s doc), so a generator feeding handshake/wire
-    /// round-trip tests must not produce it.
-    fn random_encoding(rng: &mut impl Rng) -> ReplicationEncoding {
-        match rng.gen_range(0..5) {
-            0 => ReplicationEncoding::Pod,
-            1 => ReplicationEncoding::Serialized,
-            2 => ReplicationEncoding::GpuHandle,
-            3 => ReplicationEncoding::Quantized(Number::steps(0.1)),
-            _ => ReplicationEncoding::Event,
-        }
-    }
-
     fn random_condition(rng: &mut impl Rng) -> ReplicationCondition {
         match rng.gen_range(0..11) {
             0 => ReplicationCondition::Always,
@@ -2727,38 +2713,6 @@ mod tests {
         assert!(reg.schema(ComponentId(999)).is_none());
     }
 
-    #[test]
-    fn registry_handshake_round_trip() {
-        let mut reg = ReplicationRegistry::new();
-
-        let b1 = reg.register::<f32>();
-        reg.insert(b1);
-
-        let msg = reg.handshake_message();
-        let reg2 = ReplicationRegistry::from_handshake(&msg).unwrap();
-
-        assert_eq!(reg.schemas.len(), reg2.schemas.len());
-        for (cid, s1) in &reg.schemas {
-            let s2 = reg2.schema(*cid).unwrap();
-            assert_eq!(s1.fields.len(), s2.fields.len());
-        }
-    }
-
-    #[test]
-    fn registry_handshake_empty() {
-        let reg = ReplicationRegistry::new();
-        let msg = reg.handshake_message();
-        let reg2 = ReplicationRegistry::from_handshake(&msg).unwrap();
-        assert_eq!(reg2.schemas.len(), 0);
-    }
-
-    #[test]
-    fn registry_handshake_invalid_truncated() {
-        let result = ReplicationRegistry::from_handshake(&[0x01, 0x00, 0x00, 0x00]);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), ErrorCode::InvalidData);
-    }
-
     /// Regression test for a fuzz-discovered off-by-3 in `from_handshake`'s
     /// per-field truncation check: it required 10 bytes remaining per field
     /// but only ever consumes 7 (field_index:4 + encoding:1 + condition:1 +
@@ -2775,16 +2729,6 @@ mod tests {
         // the shape that used to trip the bug.
         let reg2 = ReplicationRegistry::from_handshake(&msg).expect("well-formed handshake must parse");
         assert_eq!(reg2.schemas.len(), 1);
-    }
-
-    #[test]
-    fn encode_decode_pod_round_trip() {
-        let original = vec![1u8, 2, 3, 4, 5];
-        let mut buf = Vec::new();
-        assert_eq!(encode_field_value(&ReplicationEncoding::Pod, &original, &mut buf), ErrorCode::Ok);
-        let mut decoded = vec![0u8; 5];
-        assert_eq!(decode_field_value(&ReplicationEncoding::Pod, &buf, &mut decoded), ErrorCode::Ok);
-        assert_eq!(original, decoded);
     }
 
     #[test]
@@ -2832,16 +2776,6 @@ mod tests {
             assert_eq!(delta.apply_with_scratch(&mut world, &reg, &mut scratch), Ok(()));
             assert_eq!(*world.get::<f32>(e).unwrap(), v);
         }
-    }
-
-    #[test]
-    fn encode_decode_gpu_handle_round_trip() {
-        let original = 42u64.to_le_bytes().to_vec();
-        let mut buf = Vec::new();
-        assert_eq!(encode_field_value(&ReplicationEncoding::GpuHandle, &original, &mut buf), ErrorCode::Ok);
-        let mut decoded = vec![0u8; 8];
-        assert_eq!(decode_field_value(&ReplicationEncoding::GpuHandle, &buf, &mut decoded), ErrorCode::Ok);
-        assert_eq!(original, decoded);
     }
 
     #[test]
@@ -4085,65 +4019,6 @@ mod tests {
         assert_eq!(r.pending_inputs().len(), 2);
     }
 
-    // ── Delta serialization ──────────────────────────────────────────
-
-    #[test]
-    fn delta_to_bytes_round_trip_empty() {
-        let d = Delta {
-            frame: 0, base_frame: 0,
-            spawned: vec![], despawned: vec![],
-            component_deltas: vec![], events: vec![],
-        };
-        let bytes = d.to_bytes();
-        let d2 = Delta::from_bytes(&bytes).unwrap();
-        assert_eq!(d2.frame, 0);
-        assert!(d2.spawned.is_empty());
-        assert!(d2.despawned.is_empty());
-    }
-
-    #[test]
-    fn delta_to_bytes_round_trip_full() {
-        let e1 = make_entity(0, 1);
-        let e2 = make_entity(1, 1);
-        let cid = ComponentId(5);
-
-        let d = Delta {
-            frame: 42, base_frame: 40,
-            spawned: vec![(e1, vec![1, 2, 3])],
-            despawned: vec![e2],
-            component_deltas: vec![ComponentDelta {
-                entity: e1, component_type: cid,
-                field_data: vec![vec![10], vec![20, 30]],
-            }],
-            events: vec![ReplicatedEvent {
-                entity: e1, component_type: cid,
-                event_field: 0, payload: vec![99],
-                channel: EventChannel::Unreliable,
-                target_client: None,
-            }],
-        };
-        let bytes = d.to_bytes();
-        let d2 = Delta::from_bytes(&bytes).unwrap();
-
-        assert_eq!(d2.frame, 42);
-        assert_eq!(d2.base_frame, 40);
-        assert_eq!(d2.spawned.len(), 1);
-        assert_eq!(d2.spawned[0].0, e1);
-        assert_eq!(d2.spawned[0].1, vec![1, 2, 3]);
-        assert_eq!(d2.despawned, vec![e2]);
-        assert_eq!(d2.component_deltas.len(), 1);
-        assert_eq!(d2.component_deltas[0].field_data[0], vec![10]);
-        assert_eq!(d2.component_deltas[0].field_data[1], vec![20, 30]);
-        assert_eq!(d2.events.len(), 1);
-        assert_eq!(d2.events[0].payload, vec![99]);
-    }
-
-    #[test]
-    fn delta_from_bytes_truncated_returns_none() {
-        assert!(Delta::from_bytes(&[]).is_none());
-        assert!(Delta::from_bytes(&[0u8; 7]).is_none());
-    }
-
     // ── Snapshot field bytes ──────────────────────────────────────────
 
     #[test]
@@ -4498,101 +4373,6 @@ mod tests {
     // ── Fuzz / property tests ────────────────────────────────────────
 
     #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
-    fn delta_round_trip_random() {
-        let mut rng = StdRng::seed_from_u64(0xD317A);
-        for _ in 0..100 {
-            let d = random_delta(&mut rng);
-            let bytes = d.to_bytes();
-            let d2 = Delta::from_bytes(&bytes).expect("round trip should decode");
-            assert_deltas_equal(&d, &d2);
-        }
-    }
-
-    #[test]
-    fn handshake_round_trip_random_schemas() {
-        // component_id() can't mint an arbitrary ComponentId out of thin
-        // air, so schemas are built directly (registry internals are
-        // visible within this module) with random ComponentIds and random
-        // field descriptors — the actual variability this test wants to
-        // exercise is the field-level encode/decode, not the id allocator.
-        let mut rng = StdRng::seed_from_u64(0xC0FFEE);
-        for _ in 0..30 {
-            let mut reg = ReplicationRegistry::new();
-            let n_schemas = rng.gen_range(1..6);
-            let mut expected: Vec<ReplicationSchema> = Vec::new();
-            for _ in 0..n_schemas {
-                let component_type = ComponentId(rng.gen_range(1..1000));
-                let n_fields = rng.gen_range(0..8);
-                let fields = (0..n_fields)
-                    .map(|field_index| {
-                        let encoding = random_encoding(&mut rng);
-                        let condition = random_condition(&mut rng);
-                        let event_channel = if matches!(encoding, ReplicationEncoding::Event) {
-                            Some(if rng.gen_bool(0.5) { EventChannel::ReliableOrdered } else { EventChannel::Unreliable })
-                        } else {
-                            None
-                        };
-                        FieldDescriptor { field_index, encoding, condition, event_channel, ops: None, value: None }
-                    })
-                    .collect();
-                let schema = ReplicationSchema { component_type, fields, row_ops: None };
-                reg.schemas.insert(component_type, schema.clone());
-                expected.push(schema);
-            }
-
-            let msg = reg.handshake_message();
-            let reg2 = ReplicationRegistry::from_handshake(&msg).expect("valid handshake");
-
-            assert_eq!(reg2.schemas.len(), expected.len());
-            for schema in &expected {
-                let s2 = reg2.schema(schema.component_type).expect("schema present after round trip");
-                assert_eq!(s2.fields.len(), schema.fields.len());
-                for (f1, f2) in schema.fields.iter().zip(s2.fields.iter()) {
-                    assert_eq!(f1.field_index, f2.field_index);
-                    assert_eq!(encoding_to_u8(&f1.encoding), encoding_to_u8(&f2.encoding));
-                    assert_eq!(f1.condition, f2.condition);
-                    assert_eq!(f1.event_channel, f2.event_channel);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn encode_decode_round_trip_random_bytes() {
-        let mut rng = StdRng::seed_from_u64(0xFEED);
-        for _ in 0..200 {
-            let len = rng.gen_range(1..=16);
-            let original: Vec<u8> = (0..len).map(|_| rng.gen()).collect();
-
-            for encoding in [ReplicationEncoding::Pod, ReplicationEncoding::Serialized, ReplicationEncoding::GpuHandle] {
-                let mut buf = Vec::new();
-                assert_eq!(encode_field_value(&encoding, &original, &mut buf), ErrorCode::Ok);
-                let mut decoded = vec![0u8; original.len()];
-                assert_eq!(decode_field_value(&encoding, &buf, &mut decoded), ErrorCode::Ok);
-                assert_eq!(decoded, original, "encoding {encoding:?} round trip");
-            }
-
-            // Opaque: `decode` here is a raw memcpy from `data`, so it
-            // round-trips any random payload regardless of length —
-            // `encode`/`encode_size` aren't exercised on this path since
-            // `decode_field_value` only calls `decode`.
-            let opaque = ReplicationEncoding::Opaque {
-                encode_size: |_| 0,
-                encode: |_, _| ErrorCode::Ok,
-                decode: |data, dst| unsafe {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), dst as *mut u8, data.len());
-                    ErrorCode::Ok
-                },
-            };
-            let mut decoded_opaque = vec![0u8; original.len()];
-            let code = decode_field_value(&opaque, &original, &mut decoded_opaque);
-            assert_eq!(code, ErrorCode::Ok);
-            assert_eq!(decoded_opaque, original, "Opaque decode is a raw memcpy from `data`");
-        }
-    }
-
-    #[test]
     fn relevance_set_filter_matches_manual_condition_evaluation_random() {
         let mut rng = StdRng::seed_from_u64(0xABCD);
         for _ in 0..200 {
@@ -4686,30 +4466,8 @@ mod tests {
 
     // ── Adversarial / boundary fuzzing ──────────────────────────────
     //
-    // The tests above feed well-formed random *content*. These feed
-    // well-formed messages truncated at every possible byte offset — the
-    // shape a hostile or simply out-of-sync peer's traffic actually takes.
-    // Every decoder here must return a clean `Err`/`None` for a truncated
-    // or malformed buffer; a panic (or, before this hardening pass, actual
-    // undefined behavior for non-`Pod` fields) is a test failure.
-
-    #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
-    fn delta_from_bytes_truncated_at_every_offset_never_panics() {
-        let mut rng = StdRng::seed_from_u64(0xBEEF01);
-        for _ in 0..20 {
-            let d = random_delta(&mut rng);
-            let bytes = d.to_bytes();
-            for cut in 0..bytes.len() {
-                // Must not panic; a `Some` result (rare — only when `cut`
-                // happens to land on a valid message boundary) must itself
-                // be internally consistent, not garbage.
-                let _ = Delta::from_bytes(&bytes[..cut]);
-            }
-            // The untruncated buffer must still decode correctly.
-            assert!(Delta::from_bytes(&bytes).is_some());
-        }
-    }
+    // Every decoder must return a clean `Err`/`None` for a malformed buffer; a
+    // panic is a test failure.
 
     /// Flipped bytes that still decode are applied, by both paths, without a panic, and leave
     /// a world that still works.
@@ -4870,46 +4628,6 @@ mod tests {
     }
 
     #[test]
-    fn handshake_truncated_at_every_offset_never_panics() {
-        let mut rng = StdRng::seed_from_u64(0xBEEF02);
-        for _ in 0..20 {
-            let mut reg = ReplicationRegistry::new();
-            let n_schemas = rng.gen_range(1..4);
-            for _ in 0..n_schemas {
-                let component_type = ComponentId(rng.gen_range(1..1000));
-                let n_fields = rng.gen_range(0..5);
-                let fields = (0..n_fields)
-                    .map(|field_index| FieldDescriptor {
-                        field_index,
-                        encoding: random_encoding(&mut rng),
-                        condition: random_condition(&mut rng),
-                        event_channel: None,
-                        ops: None,
-                        value: None,
-                    })
-                    .collect();
-                reg.schemas.insert(component_type, ReplicationSchema { component_type, fields, row_ops: None });
-            }
-            let msg = reg.handshake_message();
-            for cut in 0..msg.len() {
-                let _ = ReplicationRegistry::from_handshake(&msg[..cut]);
-            }
-            assert!(ReplicationRegistry::from_handshake(&msg).is_ok());
-        }
-    }
-
-    #[test]
-    fn string_replicate_decode_never_panics_on_random_bytes() {
-        let mut rng = StdRng::seed_from_u64(0xBEEF03);
-        for _ in 0..500 {
-            let bytes = random_bytes(&mut rng, 32);
-            // Either a valid UTF-8 string comes back, or a clean error —
-            // never a panic, regardless of what garbage bytes arrive.
-            let _ = String::replicate_decode(&bytes);
-        }
-    }
-
-    #[test]
     fn vec_replicate_decode_rejects_truncated_length_prefix() {
         // Declares 100 elements but supplies none — must error, not read
         // out of bounds or loop forever.
@@ -4922,16 +4640,6 @@ mod tests {
         bytes.extend_from_slice(&1_000_000u32.to_le_bytes());
         bytes.extend_from_slice(&[1, 2, 3]);
         assert_eq!(Vec::<u32>::replicate_decode(&bytes), Err(ErrorCode::InvalidData));
-
-        // Fuzz: random short buffers must never panic, even though they
-        // often start with a `count` prefix implying far more data than
-        // is actually present.
-        let mut rng = StdRng::seed_from_u64(0xBEEF04);
-        for _ in 0..500 {
-            let bytes = random_bytes(&mut rng, 16);
-            let _ = Vec::<u32>::replicate_decode(&bytes);
-            let _ = Vec::<String>::replicate_decode(&bytes);
-        }
     }
 
     #[test]
@@ -4961,6 +4669,264 @@ mod tests {
             buf
         };
         assert_eq!(<[f32; 3]>::replicate_decode(&encoded), Ok([1.0, 2.0, 3.0]));
+    }
+
+    /// Random values of the types the fuzz targets in `scenedb_api/fuzz` give random bytes: here a
+    /// message is valid, or a valid one cut short, which random bytes rarely are.
+    #[cfg(not(miri))] // too slow under Miri
+    mod random {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn any_entity() -> impl Strategy<Value = Entity> {
+            any::<(u32, u32)>().prop_map(|(index, gen)| make_entity(index, gen))
+        }
+
+        fn any_bytes() -> impl Strategy<Value = Vec<u8>> {
+            prop::collection::vec(any::<u8>(), 0..24)
+        }
+
+        fn any_channel() -> impl Strategy<Value = EventChannel> {
+            prop_oneof![
+                Just(EventChannel::ReliableOrdered),
+                Just(EventChannel::Unreliable)
+            ]
+        }
+
+        fn any_event() -> impl Strategy<Value = ReplicatedEvent> {
+            (
+                any_entity(),
+                any::<(u32, u32)>(),
+                any_bytes(),
+                any_channel(),
+                any::<Option<u64>>(),
+            )
+                .prop_map(|(entity, (component_type, event_field), payload, channel, target)| {
+                    ReplicatedEvent {
+                        entity,
+                        component_type: ComponentId(component_type),
+                        event_field,
+                        payload,
+                        channel,
+                        target_client: target.map(ClientId),
+                    }
+                })
+        }
+
+        fn any_delta() -> impl Strategy<Value = Delta> {
+            let component = (
+                any_entity(),
+                any::<u32>(),
+                prop::collection::vec(any_bytes(), 0..4),
+            )
+                .prop_map(|(entity, component_type, field_data)| ComponentDelta {
+                    entity,
+                    component_type: ComponentId(component_type),
+                    field_data,
+                });
+            (
+                any::<(u64, u64)>(),
+                prop::collection::vec((any_entity(), any_bytes()), 0..5),
+                prop::collection::vec(any_entity(), 0..5),
+                prop::collection::vec(component, 0..5),
+                prop::collection::vec(any_event(), 0..5),
+            )
+                .prop_map(
+                    |((frame, base_frame), spawned, despawned, component_deltas, events)| Delta {
+                        frame,
+                        base_frame,
+                        spawned,
+                        despawned,
+                        component_deltas,
+                        events,
+                    },
+                )
+        }
+
+        /// Any encoding. The handshake carries which one it is, not its step or closures.
+        fn any_encoding() -> impl Strategy<Value = ReplicationEncoding> {
+            prop_oneof![
+                Just(ReplicationEncoding::Pod),
+                Just(ReplicationEncoding::Serialized),
+                Just(ReplicationEncoding::GpuHandle),
+                Just(ReplicationEncoding::Quantized(Number::steps(0.1))),
+                Just(ReplicationEncoding::Position { step: 0.1 }),
+                Just(ReplicationEncoding::Event),
+                Just(ReplicationEncoding::Opaque {
+                    encode_size: |_| 0,
+                    encode: |_, _| ErrorCode::Ok,
+                    decode: |_, _| ErrorCode::Ok,
+                }),
+            ]
+        }
+
+        fn any_field() -> impl Strategy<Value = FieldDescriptor> {
+            (
+                any::<u32>(),
+                any_encoding(),
+                0u8..=10,
+                prop::option::of(any_channel()),
+            )
+                .prop_map(|(field_index, encoding, condition, event_channel)| FieldDescriptor {
+                    field_index,
+                    encoding,
+                    condition: u8_from_condition(condition).expect("0..=10 are conditions"),
+                    event_channel,
+                    ops: None,
+                    value: None,
+                })
+        }
+
+        fn any_registry() -> impl Strategy<Value = ReplicationRegistry> {
+            prop::collection::hash_map(
+                any::<u32>(),
+                prop::collection::vec(any_field(), 0..8),
+                0..6,
+            )
+            .prop_map(|schemas| {
+                let mut reg = ReplicationRegistry::new();
+                for (id, fields) in schemas {
+                    let component_type = ComponentId(id);
+                    let schema = ReplicationSchema {
+                        component_type,
+                        fields,
+                        row_ops: None,
+                    };
+                    reg.schemas.insert(component_type, schema);
+                }
+                reg
+            })
+        }
+
+        /// `value` is read back from its own encoding, and the check agrees.
+        fn comes_back<T: Replicable + PartialEq + std::fmt::Debug>(
+            value: T,
+        ) -> Result<(), TestCaseError> {
+            let mut bytes = Vec::new();
+            value.replicate_encode(&mut bytes);
+            prop_assert_eq!(T::replicate_check(&bytes), Ok(()));
+            prop_assert_eq!(T::replicate_decode(&bytes), Ok(value));
+            Ok(())
+        }
+
+        /// The check accepts exactly the bytes the decoder does.
+        fn agrees<T: Replicable>(bytes: &[u8]) -> Result<(), TestCaseError> {
+            prop_assert_eq!(
+                T::replicate_check(bytes),
+                T::replicate_decode(bytes).map(drop)
+            );
+            Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn any_delta_comes_back_and_a_cut_one_is_refused(
+                delta in any_delta(),
+                cut in any::<prop::sample::Index>(),
+            ) {
+                let bytes = delta.to_bytes();
+                let read = Delta::from_bytes(&bytes);
+                prop_assert!(read.is_some());
+                assert_deltas_equal(&delta, &read.unwrap());
+                prop_assert!(Delta::from_bytes(&bytes[..cut.index(bytes.len())]).is_none());
+            }
+
+            #[test]
+            fn any_handshake_comes_back_and_a_cut_one_is_refused(
+                reg in any_registry(),
+                cut in any::<prop::sample::Index>(),
+            ) {
+                let message = reg.handshake_message();
+                let read = ReplicationRegistry::from_handshake(&message).unwrap();
+                prop_assert_eq!(read.schemas.len(), reg.schemas.len());
+                for (id, schema) in &reg.schemas {
+                    let back = &read.schemas[id];
+                    prop_assert_eq!(back.component_type, schema.component_type);
+                    prop_assert_eq!(back.fields.len(), schema.fields.len());
+                    for (a, b) in schema.fields.iter().zip(&back.fields) {
+                        prop_assert_eq!(a.field_index, b.field_index);
+                        prop_assert_eq!(encoding_to_u8(&a.encoding), encoding_to_u8(&b.encoding));
+                        prop_assert_eq!(a.condition, b.condition);
+                        prop_assert_eq!(a.event_channel, b.event_channel);
+                    }
+                }
+                let cut = &message[..cut.index(message.len())];
+                prop_assert!(ReplicationRegistry::from_handshake(cut).is_err());
+            }
+
+            /// From one peer to the other: every state field of every spawn, bit for bit.
+            #[test]
+            fn any_spawned_values_reach_the_other_world(
+                pawns in prop::collection::btree_map(
+                    0u32..1000,
+                    (0u32..1000, any::<[u32; 3]>()),
+                    0..8,
+                ),
+            ) {
+                crate::link_profiler();
+                let reg = pawn_registry();
+                let component = crate::component::component_id::<Pawn>();
+                let mut delta = spawns([]);
+                for (&index, &(gen, values)) in &pawns {
+                    let entity = make_entity(index, gen);
+                    delta.spawned.push((entity, encode_archetype_key(&[component])));
+                    delta.component_deltas.push(ComponentDelta {
+                        entity,
+                        component_type: component,
+                        field_data: values.iter().map(|v| v.to_le_bytes().to_vec()).collect(),
+                    });
+                }
+                let delta = Delta::from_bytes(&delta.to_bytes()).unwrap();
+                let mut world = crate::World::new();
+                prop_assert_eq!(delta.apply(&mut world, &reg), Ok(()));
+                for (&index, &(gen, values)) in &pawns {
+                    let pawn = world.get::<Pawn>(make_entity(index, gen)).unwrap();
+                    let back = [pawn.health, pawn.aim, pawn.secret].map(f32::to_bits);
+                    prop_assert_eq!(back, values);
+                }
+            }
+
+            #[test]
+            fn any_field_bytes_come_back(bytes in any_bytes()) {
+                for encoding in [
+                    ReplicationEncoding::Pod,
+                    ReplicationEncoding::Serialized,
+                    ReplicationEncoding::GpuHandle,
+                    ReplicationEncoding::Quantized(Number::steps(0.1)),
+                    ReplicationEncoding::Position { step: 0.1 },
+                ] {
+                    let mut wire = Vec::new();
+                    prop_assert_eq!(encode_field_value(&encoding, &bytes, &mut wire), ErrorCode::Ok);
+                    let mut back = vec![0u8; bytes.len()];
+                    prop_assert_eq!(decode_field_value(&encoding, &wire, &mut back), ErrorCode::Ok);
+                    prop_assert_eq!(&back, &bytes);
+                }
+            }
+
+            #[test]
+            fn any_replicable_value_comes_back(
+                number in any::<u64>(),
+                array in any::<[i32; 3]>(),
+                strings in prop::collection::vec(".{0,8}", 0..4),
+                nested in prop::option::of(prop::collection::vec(any::<u32>(), 0..4)),
+            ) {
+                comes_back(number)?;
+                comes_back(array)?;
+                comes_back(strings)?;
+                comes_back(nested)?;
+            }
+
+            /// What `replicable_decode` fuzzes for crashes: also that the two readers agree.
+            #[test]
+            fn replicate_check_accepts_what_decode_does(bytes in any_bytes()) {
+                agrees::<String>(&bytes)?;
+                agrees::<Vec<u32>>(&bytes)?;
+                agrees::<Vec<String>>(&bytes)?;
+                agrees::<Option<Vec<u32>>>(&bytes)?;
+                agrees::<[f32; 3]>(&bytes)?;
+            }
+        }
     }
 }
 
