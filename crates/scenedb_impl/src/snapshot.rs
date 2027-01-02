@@ -9,12 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) trait LivenessSnapshotSnapshotImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_capture(mask: &LivenessMask, len: u32) -> Self;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_capture_words(mask: &LivenessMask, len: u32, out: &mut [u64]) -> usize;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_is_live(&self, row: u32) -> bool;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_live_count(&self) -> u32;
 }
 
@@ -36,7 +40,6 @@ impl LivenessSnapshotSnapshotImpl for LivenessSnapshot {
     /// it synchronizes only via an atomic handoff witnessed by a real
     /// cross-thread link (spawn/join, a channel, a mutex) — see `gpu::phase`'s
     /// module doc.
-    #[must_use]
      fn imp_capture(mask: &LivenessMask, len: u32) -> Self {
         let n_words = (len as usize).div_ceil(64);
         debug_assert!(n_words <= mask.words().len(), "len exceeds mask capacity");
@@ -68,7 +71,6 @@ impl LivenessSnapshotSnapshotImpl for LivenessSnapshot {
     /// mechanism: it synchronizes only via an atomic handoff witnessed by a
     /// real cross-thread link (spawn/join, a channel, a mutex) — see
     /// `gpu::phase`'s module doc.
-    #[must_use]
      fn imp_capture_words(mask: &LivenessMask, len: u32, out: &mut [u64]) -> usize {
         let n_words = (len as usize).div_ceil(64);
         debug_assert!(n_words <= mask.words().len(), "len exceeds mask capacity");
@@ -80,14 +82,12 @@ impl LivenessSnapshotSnapshotImpl for LivenessSnapshot {
     }
 
     #[inline]
-    #[must_use]
      fn imp_is_live(&self, row: u32) -> bool {
         row < self.len && self.words[(row / 64) as usize] & (1u64 << (row % 64)) != 0
     }
 
     /// Number of live rows in `[0, len)`. Exact regardless of any stray bits
     /// beyond `len` in the final partial word.
-    #[must_use]
      fn imp_live_count(&self) -> u32 {
         let full_words = (self.len / 64) as usize;
         let remainder = self.len % 64;
@@ -113,15 +113,16 @@ pub(crate) const API_SNAPSHOT_LIVENESSSNAPSHOT: pulsar_scenedb::snapshot::Livene
 
 pub(crate) trait RevocationFlagSnapshotImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_new() -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_revoke(&self);
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_is_revoked(&self) -> bool;
 }
 
 impl RevocationFlagSnapshotImpl for RevocationFlag {
-    #[must_use]
      fn imp_new() -> Self {
         Self { revoked: AtomicBool::new(false) }
     }
@@ -130,7 +131,6 @@ impl RevocationFlagSnapshotImpl for RevocationFlag {
         self.revoked.store(true, Ordering::Release);
     }
 
-    #[must_use]
      fn imp_is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
     }

@@ -77,7 +77,7 @@ fn place(cell: Cell) -> [i64; 3] {
     cell.0.map(i64::from)
 }
 
-fn frame(key: FrameKey, side: f64, overhang: f64) -> Frame {
+fn frame(key: FrameKey, overhang: f64) -> Frame {
     let mut cells = Level::new(0);
     cells.overhang = overhang;
     Frame { key, placed: None, cells, segments: 0 }
@@ -89,7 +89,7 @@ impl Frames {
         Self {
             side,
             overhang,
-            frames: vec![frame(world, side, overhang)],
+            frames: vec![frame(world, overhang)],
             index: std::iter::once((world, 0)).collect(),
             free: Vec::new(),
             next: Vec::new(),
@@ -101,7 +101,7 @@ impl Frames {
         if let Some(&number) = self.index.get(&key) {
             return number;
         }
-        let new = frame(key, self.side, self.overhang);
+        let new = frame(key, self.overhang);
         let number = match self.free.pop() {
             Some(number) => {
                 self.frames[number as usize] = new;

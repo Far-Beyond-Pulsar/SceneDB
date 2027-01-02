@@ -144,6 +144,7 @@ pub struct WorldPublisher(#[doc(hidden)] pub Box<dyn WorldPublisherOps>);
 pub struct WorldMirror(#[doc(hidden)] pub Box<dyn WorldMirrorOps>);
 
 #[doc(hidden)]
+#[expect(clippy::len_without_is_empty, reason = "a hidden boundary trait; is_empty would be a table entry with no caller")]
 pub trait WorldPublisherOps: Send {
     fn publish(&mut self, world: &World) -> WorldFrame;
     fn set_owner(&mut self, entity: Entity, owner: Option<u32>);

@@ -137,7 +137,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::buffer_registry::BufferKey;
 use super::tier_layout::{execution_plan, RankUnit};
 use crate::component::ComponentId;
-use crate::handle_ledger::HandleId;
 
 
 

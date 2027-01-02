@@ -237,7 +237,6 @@ use crate::entity::Entity;
 use crate::snapshot::LivenessSnapshot;
 use crate::spatial::{Aabb, SpatialCell};
 use std::collections::HashMap;
-use std::marker::PhantomData;
 use std::mem;
 use std::sync::{Arc, Mutex};
 
@@ -642,7 +641,7 @@ pub fn decode_archetype_key(bytes: &[u8]) -> Option<Vec<ComponentId>> {
     }
     let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     // Not `4 + count * 4`: the count is off the wire and could overflow.
-    if (bytes.len() - 4) % 4 != 0 || count != (bytes.len() - 4) / 4 {
+    if !(bytes.len() - 4).is_multiple_of(4) || count != (bytes.len() - 4) / 4 {
         return None;
     }
     let mut ids = Vec::with_capacity(count);
@@ -1697,7 +1696,7 @@ pub fn can_send_event(direction: &ReplicationCondition, sender: ClientId, recipi
         ReplicationCondition::ClientToServer => true,
         ReplicationCondition::ServerToClient => sender == recipient,
         ReplicationCondition::Multicast => sender != recipient,
-        other => {
+        _ => {
             // Other conditions don't make sense for events — treat as always
             // sendable (the state path handles them).
             true
@@ -2397,6 +2396,7 @@ pub(crate) const API_REPLICATION_RECONCILER: pulsar_scenedb::replication::Reconc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::marker::PhantomData;
     use crate::Entity;
     use rand::{Rng, SeedableRng};
     use rand::rngs::StdRng;

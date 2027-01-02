@@ -21,7 +21,7 @@
 pub use pulsar_scenedb::gpu::harvest::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use crate::lease::{Lease, LeaseMask};
+use crate::lease::LeaseMask;
 use crate::registry::NULL_ROW;
 use crate::snapshot::{LivenessSnapshot, RevocationFlag};
 use crate::spatial::SpatialCell;
@@ -40,13 +40,13 @@ use super::HarvestPhase;
 
 pub(crate) trait HarvestStagingGpuHarvestImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_new() -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_clear(&mut self);
 }
 
 impl HarvestStagingGpuHarvestImpl for HarvestStaging {
-    #[must_use]
      fn imp_new() -> Self {
         Self::default()
     }
@@ -78,13 +78,13 @@ pub(crate) const API_GPU_HARVEST_HARVESTSTAGING: pulsar_scenedb::gpu::harvest::H
 
 pub(crate) trait HarvestLeaseGpuHarvestImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_slot(&self) -> u32;
 }
 
 impl HarvestLeaseGpuHarvestImpl for HarvestLease<'_> {
     /// The underlying cell-lease slot index (delegates to [`Lease::slot`]).
     #[inline]
-    #[must_use]
      fn imp_slot(&self) -> u32 {
         self.lease.slot()
     }
@@ -100,21 +100,23 @@ pub(crate) const API_GPU_HARVEST_HARVESTLEASE: pulsar_scenedb::gpu::harvest::Har
 
 pub(crate) trait HarvestPipelineGpuHarvestImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_new() -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_harvest_cell(&self, cell: &SpatialCell, region_base: u32, class: MeshClass, view: &View, pad: &mut Scratchpad, staging: &mut HarvestStaging, _h: &HarvestPhase) -> u32;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_acquire_lease<'a>(&self, mask: &'a LeaseMask, now_ms: f64, client: &'static str) -> Option<HarvestLease<'a>>;
     #[allow(dead_code, clippy::all)]
     fn imp_revoke_overdue(&self, leases: &[&HarvestLease<'_>], now_ms: f64, budget_ms: f64) -> u32;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_compaction_ready(&self, mask: &LeaseMask, leases: &[&HarvestLease<'_>], now_ms: f64, budget_ms: f64) -> bool;
     #[allow(dead_code, clippy::all)]
     fn imp_harvest_views(&self, cells: &[(&SpatialCell, u32 /* region_base */, MeshClass)], views: &[View], pads: &mut [Scratchpad], stagings: &mut [HarvestStaging], _h: &HarvestPhase);
 }
 
 impl HarvestPipelineGpuHarvestImpl for HarvestPipeline {
-    #[must_use]
      fn imp_new() -> Self {
         Self(())
     }
@@ -212,7 +214,6 @@ impl HarvestPipelineGpuHarvestImpl for HarvestPipeline {
     /// is exhausted — spec §9.2's blocking-retry loop around exhaustion is
     /// the World driver's scope, not this crate's; a caller that wants to
     /// block simply calls this in a loop with its own backoff/yield policy.
-    #[must_use]
      fn imp_acquire_lease<'a>(
         &self,
         mask: &'a LeaseMask,
@@ -338,7 +339,6 @@ impl HarvestPipelineGpuHarvestImpl for HarvestPipeline {
     /// every existing call site constructing a bare `CellSlot { id, cell }`)
     /// that this task deliberately does NOT make — see the M3-b T2 report.
     /// That driver-level wiring is M4 World-driver scope.
-    #[must_use]
      fn imp_compaction_ready(
         &self,
         mask: &LeaseMask,

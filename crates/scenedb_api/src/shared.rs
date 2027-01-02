@@ -353,6 +353,7 @@ struct Stripe {
 /// Rows written shared since the last GPU flush, and how to upload each
 /// component type.
 #[cfg(feature = "gpu")]
+#[expect(clippy::type_complexity, reason = "one lazily set hook for each component")]
 struct MirrorPending {
     dirty: StagedChanges,
     flush: Box<[OnceLock<fn(&World, Entity)>]>,

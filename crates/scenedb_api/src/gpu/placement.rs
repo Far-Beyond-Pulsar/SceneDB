@@ -117,7 +117,7 @@ pub fn structural_content_id<H: Pod>(handles: &[H]) -> HandleId {
         // SAFETY: `H: Pod` and the slice came from a live `[H]`/`Vec<H>` —
         // every byte in range is initialized, no padding exists between
         // elements.
-        ::std::slice::from_raw_parts(handles.as_ptr() as *const u8, handles.len() * ::std::mem::size_of::<H>())
+        ::std::slice::from_raw_parts(handles.as_ptr() as *const u8, std::mem::size_of_val(handles))
     };
 
     let mut lane_a = FNV_OFFSET_A;

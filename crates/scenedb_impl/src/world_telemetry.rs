@@ -37,8 +37,6 @@
 pub use pulsar_scenedb::world_telemetry::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::component::{self, ComponentId, ErasedColumn};
 use crate::world::World;
@@ -367,7 +365,7 @@ unsafe fn racy_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     // SAFETY: in bounds and aligned (checked for the word path).
     unsafe {
-        if len % 4 == 0 && ptr as usize % 4 == 0 {
+        if len.is_multiple_of(4) && (ptr as usize).is_multiple_of(4) {
             for i in 0..len / 4 {
                 let word = AtomicU32::from_ptr((ptr as *mut u32).add(i)).load(Ordering::Relaxed);
                 out.extend_from_slice(&word.to_ne_bytes());

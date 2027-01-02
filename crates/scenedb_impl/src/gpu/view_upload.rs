@@ -49,6 +49,7 @@ use super::{
 
 pub(crate) trait ViewTokenBuffersGpuViewUploadImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_new(ctx: &EngineGpuContext, label: &str, initial_capacity: u32) -> Self;
     #[allow(dead_code, clippy::all)]
     fn alloc_pair(ctx: &EngineGpuContext, label: &str, capacity: u32) -> (wgpu::Buffer, wgpu::Buffer);
@@ -64,7 +65,6 @@ impl ViewTokenBuffersGpuViewUploadImpl for ViewTokenBuffers {
     /// `initial_capacity` may be 0 (a zero-size wgpu buffer is valid; the
     /// first non-empty upload grows it). `label` is a debug label prefix —
     /// `"{label}-tokens"` / `"{label}-expected-gens"` name the two buffers.
-    #[must_use]
      fn imp_new(ctx: &EngineGpuContext, label: &str, initial_capacity: u32) -> Self {
         let (tokens, expected_gens) = Self::alloc_pair(ctx, label, initial_capacity);
         Self {

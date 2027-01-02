@@ -69,7 +69,7 @@ use crate::imps::*;
 use crate::component::ComponentId;
 use crate::runtime::AppendTable;
 use crate::gpu::scatter_write::ScatterBatch;
-use crate::gpu::{DirtyTrackedSceneBuffer, GpuColumnSet, SceneGpuStore, SyncStats, TextureStore};
+use crate::gpu::{DirtyTrackedSceneBuffer, SceneGpuStore, SyncStats, TextureStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -415,6 +415,7 @@ pub(crate) fn release_dispatch_for(id: ComponentId) -> Option<&'static [ReleaseF
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::GpuColumnSet;
     use crate::gpu::{GpuColumnDesc, MirrorMode};
     use crate::token::TypeToken;
 

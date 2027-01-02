@@ -181,6 +181,7 @@ pulsar_boundary::boundary! {
         /// the cell into a different region would emit wrong global-row tokens
         /// SILENTLY (a stale `CellId` fails loud; a stale `u32` does not). The
         /// World driver owns this chain (M4).
+        #[allow(clippy::too_many_arguments, reason = "the inputs of one harvest, borrowed from different owners")]
         pub fn harvest_cell(&self, cell: &SpatialCell, region_base: u32, class: MeshClass, view: &View, pad: &mut Scratchpad, staging: &mut HarvestStaging, _h: &HarvestPhase) -> u32;
         /// Acquire a harvest lease from `mask` (spec §9.2), tagging it with
         /// `client` for revocation attribution and `now_ms` as its acquire-time

@@ -20,11 +20,7 @@
 pub use pulsar_scenedb::relation::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use std::collections::{HashMap, HashSet};
 
-use crate::component::Component;
-use crate::entity::Entity;
-use crate::world::World;
 
 
 
@@ -67,6 +63,8 @@ pub(crate) const API_RELATION_RELATIONINDEX: pulsar_scenedb::relation::RelationI
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity::Entity;
+    use crate::world::World;
 
     // `Component` is blanket-implemented for every `Any + Send + Sync +
     // 'static` type (see `component.rs`) — no manual impl needed here.

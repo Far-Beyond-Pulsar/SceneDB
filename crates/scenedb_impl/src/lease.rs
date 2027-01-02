@@ -12,17 +12,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) trait LeaseMaskLeaseImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_new() -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_acquire(&self) -> Option<Lease<'_>>;
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_any_held(&self) -> bool;
     #[allow(dead_code, clippy::all)]
     fn imp_release(&self, slot: u32);
 }
 
 impl LeaseMaskLeaseImpl for LeaseMask {
-    #[must_use]
      fn imp_new() -> Self {
         Self { bits: AtomicU64::new(0) }
     }
@@ -46,7 +47,6 @@ impl LeaseMaskLeaseImpl for LeaseMask {
         }
     }
 
-    #[must_use]
      fn imp_any_held(&self) -> bool {
         self.bits.load(Ordering::Acquire) != 0
     }
@@ -108,6 +108,7 @@ impl LeaseLeaseImpl for Lease<'_> {
 
 pub(crate) trait ScratchpadLeaseImpl: Sized {
     #[allow(dead_code, clippy::all)]
+    #[must_use]
     fn imp_new() -> Self;
     #[allow(dead_code, clippy::all)]
     fn imp_get_u32(&mut self, len: usize) -> &mut [u32];
@@ -120,7 +121,6 @@ pub(crate) trait ScratchpadLeaseImpl: Sized {
 }
 
 impl ScratchpadLeaseImpl for Scratchpad {
-    #[must_use]
      fn imp_new() -> Self {
         Self {
             u32_buf: Vec::new(),

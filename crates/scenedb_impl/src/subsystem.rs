@@ -42,8 +42,6 @@
 pub use pulsar_scenedb::subsystem::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
 
 #[cfg(feature = "gpu")]
 use crate::gpu::{HarvestPhase, RetiredPhase, SceneGpuStore};
@@ -177,6 +175,7 @@ pub(crate) const API_SUBSYSTEM_SUBSYSTEMDISPATCHERROR_DISPLAY: pulsar_scenedb::s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
     use crate::phase::FrameDriver;
 
     struct Counter {

@@ -50,8 +50,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Source of journal-set ids; 0 is never handed out.
-
 /// Ring capacity per component type. At 64k entries a reader may skip over
 /// a thousand frames of a thousand changes each before it must rescan.
 pub const DEFAULT_JOURNAL_CAPACITY: usize = 1 << 16;

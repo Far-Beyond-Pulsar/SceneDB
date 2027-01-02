@@ -94,13 +94,12 @@
 pub use pulsar_scenedb::assets::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::component::{component_id, Component, ComponentId};
+use crate::component::ComponentId;
 use crate::entity::Entity;
 use crate::handle_ledger::HandleId;
 use crate::World;
@@ -327,7 +326,7 @@ pub(crate) fn is_declared(id: HandleId) -> bool {
 
 
 
-enum LoadStart {
+pub(crate) enum LoadStart {
     Started,
     Failed,
     Undeclared,
@@ -1132,6 +1131,7 @@ impl WorldAssetsImpl for World {
             .filter(|(_, since)| pump.saturating_sub(**since) >= delay)
             .map(|(id, _)| *id)
             .collect();
+        #[cfg_attr(not(feature = "gpu"), expect(unused_mut, reason = "only the GPU mirror releases anything"))]
         let mut released = 0;
         let mut seen = HashSet::new();
         while let Some(id) = due.pop() {
@@ -1142,7 +1142,7 @@ impl WorldAssetsImpl for World {
             profiling::profile_scope!("Assets::release_unused");
             #[cfg(feature = "gpu")]
             if let Some(mirror) = self.gpu_mirror() {
-                released += crate::gpu::shared_textures::release(&mirror, id);
+                released += crate::gpu::shared_textures::release(mirror, id);
             }
             // What it needs may only have been in use through it.
             if let Some(composed) = self

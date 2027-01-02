@@ -258,6 +258,7 @@ pub(crate) fn aabb_scan_scalar(
 /// Strips `NULL_ROW` sentinels from a positional token run, pushing
 /// `base + token` into `dense` and the ORIGINAL run index into `remap` (C4
 /// M3-frozen layout: `remap[dense_i] = run index`). Returns the dense count.
+#[cfg(any(feature = "gpu", test))]
 #[inline]
 pub(crate) fn compress_tokens(run: &[u32], base: u32, dense: &mut Vec<u32>, remap: &mut Vec<u32>) -> u32 {
     #[cfg(target_arch = "x86_64")]
@@ -274,6 +275,7 @@ pub(crate) fn compress_tokens(run: &[u32], base: u32, dense: &mut Vec<u32>, rema
 /// positional token run, pushing `base + token` into `dense` and the ORIGINAL
 /// run index into `remap` (C4 M3-frozen layout: `remap[dense_i] = run index`).
 /// Returns the dense count. The AVX2 arm (M2b-b T7) matches this bit-for-bit.
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn compress_tokens_scalar(run: &[u32], base: u32, dense: &mut Vec<u32>, remap: &mut Vec<u32>) -> u32 {
     let mut count = 0;
     for (i, &t) in run.iter().enumerate() {
@@ -295,7 +297,7 @@ pub(crate) fn compress_tokens_scalar(run: &[u32], base: u32, dense: &mut Vec<u32
 /// prefix of the permuted result).
 ///
 /// Built at compile time so there is no runtime table-construction cost.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "gpu", test)))]
 const fn build_compress_lut() -> [[i32; 8]; 256] {
     let mut table = [[0i32; 8]; 256];
     let mut mask = 0usize;
@@ -316,7 +318,7 @@ const fn build_compress_lut() -> [[i32; 8]; 256] {
     table
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "gpu", test)))]
 static COMPRESS_LUT: [[i32; 8]; 256] = build_compress_lut();
 
 /// AVX2 backend for the §8.5 dense compaction, processing 8 tokens per
@@ -336,7 +338,7 @@ static COMPRESS_LUT: [[i32; 8]; 256] = build_compress_lut();
 /// (verify with `is_x86_feature_detected!("avx2")`). Both the
 /// [`compress_tokens`] dispatcher and the property test guard the call this
 /// way.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "gpu", test)))]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn compress_tokens_avx2(run: &[u32], base: u32, dense: &mut Vec<u32>, remap: &mut Vec<u32>) -> u32 {
     use std::arch::x86_64::*;

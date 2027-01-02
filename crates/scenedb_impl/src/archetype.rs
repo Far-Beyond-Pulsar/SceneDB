@@ -273,7 +273,8 @@ impl ArchetypeArchetypeImpl for Archetype {
             // column's concrete type.
             unsafe { col.drop_erased(ptr) };
         }
-        let moved = if row < last {
+
+        if row < last {
             // NOTE: swap_remove returns the *removed* element â€” we want the
             // one that was *moved into* `row` (which is now at position `row`).
             self.entities.swap_remove(row);
@@ -281,8 +282,7 @@ impl ArchetypeArchetypeImpl for Archetype {
         } else {
             self.entities.pop();
             None
-        };
-        moved
+        }
     }
 
 }

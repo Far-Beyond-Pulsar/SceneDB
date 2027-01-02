@@ -77,6 +77,7 @@ pub(crate) use crate::telemetry::TelemetrySnapshotTelemetryImpl;
 #[cfg(feature = "telemetry")]
 pub(crate) use crate::telemetry::TelemetryServerTelemetryImpl;
 pub(crate) use crate::time::GameTimeTimeImpl;
+#[cfg(feature = "reflection")]
 pub(crate) use crate::token::TypeTokenTokenImpl;
 pub(crate) use crate::world::WorldWorldImpl;
 pub(crate) use crate::world::InsertDynErrorWorldImpl;

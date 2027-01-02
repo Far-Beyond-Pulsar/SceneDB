@@ -51,6 +51,7 @@ unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 
 /// Type-erased operations on a generic (non-Pod) column, so that `Page` and
 /// `CellStorage` can swap / drop elements without knowing the concrete type.
+#[expect(clippy::len_without_is_empty, reason = "no caller asks an erased column whether it is empty")]
 #[doc(hidden)] pub trait GenericColumnAny: Send + Sync {
     fn push_row(&mut self);
     fn pop_row(&mut self);
@@ -81,6 +82,7 @@ impl<T: 'static> GenericColumn<T> {
         }
     }
 
+    #[expect(clippy::len_without_is_empty, reason = "no caller asks a column whether it is empty")]
     pub fn len(&self) -> usize {
         self.data.len()
     }

@@ -2,12 +2,11 @@
 pub use pulsar_scenedb::telemetry::*;
 #[allow(unused_imports)]
 use crate::imps::*;
-use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -15,11 +14,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use serde::Serialize;
 
 use crate::cell::CellStorage;
-use crate::cell_type::RegisteredCellType;
-use crate::component::ComponentId;
-use crate::gpu::{CellId, GpuBufferDispatch, SceneGpuStore, TextureStore};
-use crate::page::Pod;
-use crate::token::TypeToken;
+use crate::gpu::{CellId, SceneGpuStore, TextureStore};
 
 // ── Telemetry data types ──────────────────────────────────────────────────
 
@@ -107,7 +102,7 @@ impl QueryLogTelemetryImpl for QueryLog {
                 avg_duration_ns: total_dur / count,
             })
             .collect();
-        result.sort_by(|a, b| b.count.cmp(&a.count));
+        result.sort_by_key(|entry| std::cmp::Reverse(entry.count));
         result.truncate(n);
         result
     }
@@ -364,7 +359,7 @@ fn collect_cell_snapshot(id: u32, cell: &CellStorage) -> CellSnapshot {
     // Pod column data: dump raw bytes per column.
     let mut pod_data: Vec<ColumnData> = Vec::new();
     for (cid, col_idx) in cell.token_index_slice() {
-        let element_size = cell.column_size_pub(*col_idx + 1) as usize;
+        let element_size = cell.column_size_pub(*col_idx + 1);
         let mut rows_hex: Vec<String> = Vec::new();
         for row in 0..rows {
             let raw = cell.imp_column_raw_bytes(*cid).unwrap_or(&[]);
@@ -382,11 +377,11 @@ fn collect_cell_snapshot(id: u32, cell: &CellStorage) -> CellSnapshot {
 
     // Slot column.
     let slot_col = cell.slot_column();
-    let slot_column: Vec<u32> = slot_col.iter().copied().collect();
+    let slot_column: Vec<u32> = slot_col.to_vec();
 
     // Liveness mask.
     let liveness = cell.liveness();
-    let liveness_words = (rows as usize + 63) / 64;
+    let liveness_words = (rows as usize).div_ceil(64);
     let liveness_bits: Vec<u64> = (0..liveness_words)
         .map(|w| {
             let mut bits = 0u64;

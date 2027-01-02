@@ -206,6 +206,7 @@ impl<T: Pod> SceneBuffer<T> {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the arguments of one flush")]
     #[doc(hidden)] pub fn flush(
         &self,
         queue: &wgpu::Queue,

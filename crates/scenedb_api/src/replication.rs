@@ -593,6 +593,7 @@ impl<T: Numbers, const N: usize> Numbers for [T; N] {
 /// [`crate::World::get_dyn`] and [`crate::World::get_dyn_mut`].
 #[derive(Clone)]
 #[doc(hidden)]
+#[expect(clippy::type_complexity, reason = "each field is one closure; an alias would only move its signature")]
 pub struct ValueOps {
     /// [`Replicable::SIZE`].
     pub size: Option<usize>,
@@ -622,6 +623,7 @@ impl std::fmt::Debug for ValueOps {
 /// `ReplicationEncoding::Opaque`'s fn pointers already have — see
 /// `u8_from_encoding`'s doc).
 #[derive(Clone)]
+#[expect(clippy::type_complexity, reason = "each field is one closure; an alias would only move its signature")]
 #[doc(hidden)] pub struct FieldOps {
     pub encode: Arc<dyn Fn(&dyn crate::component::ErasedColumn, usize, &mut Vec<u8>) -> Result<(), ErrorCode> + Send + Sync>,
     pub decode_into: Arc<dyn Fn(&mut dyn crate::component::ErasedColumn, usize, &[u8]) -> Result<(), ErrorCode> + Send + Sync>,
@@ -685,6 +687,7 @@ impl<T: crate::Component> SchemaBuilder<T> {
     /// qualifies (every [`crate::page::Pod`] type already does, plus
     /// `String`/`Vec<T>`/`Option<T>` out of the box). `field_index` is
     /// auto-incremented per call in declaration order.
+    #[allow(clippy::type_complexity, reason = "the closure types are written where the closures are made")]
     pub fn field<F: Replicable + 'static>(
         mut self,
         _name: &str,
@@ -1255,8 +1258,7 @@ impl RelevanceSet {
             let (out, words) = scratch.get_u32_u64(len, len.div_ceil(64));
             let nw = LivenessSnapshot::capture_words(cell.liveness(), len as u32, words);
             let nh = cell.query_frustum_in(frustum, &words[..nw], out) as usize;
-            for row in 0..nh.min(len) {
-                let token = out[row];
+            for &token in &out[..nh.min(len)] {
                 if token != crate::registry::NULL_ROW {
                     if let Some(entity) = resolve(i, token) {
                         set.relevant_entities.push(entity);

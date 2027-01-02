@@ -44,7 +44,7 @@ impl HandleReflectableImpl for Handle {
         let bits = fields.get("bits")
             .and_then(|value| value.downcast_ref::<u64>())
             .copied()
-            .ok_or_else(|| pulsar_reflection::ReflectError::MissingField { struct_name: "Handle", field_name: "bits" })?;
+            .ok_or(pulsar_reflection::ReflectError::MissingField { struct_name: "Handle", field_name: "bits" })?;
         Ok(Self(bits))
     }
     fn imp_fwd_reflectable_clone_any(&self) -> Box<dyn std::any::Any> { Box::new(*self) }

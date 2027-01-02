@@ -1,6 +1,5 @@
 //! The server's side: from the changes of a world to records and values.
 
-use std::hash::BuildHasher;
 
 use ahash::{AHashMap, RandomState};
 

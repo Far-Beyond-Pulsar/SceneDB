@@ -14,17 +14,13 @@ pub use pulsar_scenedb::gpu::scene_store::*;
 #[allow(unused_imports)]
 use crate::imps::*;
 use super::{
-    BufferAccess, BufferHandle, BufferKey, CapacityError, DirtyMask, DirtyTrackedGpuBufferDispatch,
-    DirtyTrackedSceneBuffer, EngineGpuContext, FlushedRows, GenerationBuffer, GpuBufferDispatch,
-    GpuBufferRegistry, GrowableGpuBufferDispatch, GrowableSceneBuffer, RegionError, RegionPool,
-    SceneBuffer, SimulateWitness, SubmissionTracker, SyncStats,
+    BufferAccess, BufferHandle, BufferKey, CapacityError, DirtyMask, EngineGpuContext, FlushedRows, GenerationBuffer, GpuBufferDispatch,
+    GpuBufferRegistry, RegionError, RegionPool,
+    SceneBuffer, SubmissionTracker, SyncStats,
 };
-use crate::page::Pod;
-use crate::cell::{CellStorage, PendingRetire};
+use crate::cell::CellStorage;
 use crate::component::{component_id, ComponentId};
-use crate::handle::Handle;
 use crate::spatial::InstanceInfo;
-use crate::token::HasTypeToken;
 use super::tier::{Tier, TierAuditKey, TierSpan};
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
@@ -812,7 +808,7 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
         let idx = id.0 as usize;
         let state = self.cells[idx].take().expect("cell already unregistered");
         debug_assert!(
-            state.pending.back().map_or(true, |q| q.serial <= last_serial),
+            state.pending.back().is_none_or(|q| q.serial <= last_serial),
             "unregister_cell: last_serial must dominate every queued pending serial — the region pin IS the C6 protection for in-flight reads"
         );
         for QueuedRetire { pending, .. } in state.pending {
@@ -990,8 +986,8 @@ impl SceneGpuStoreGpuSceneStoreImpl for SceneGpuStore {
             .map(|b| b.buffer().clone())
     }
 
-    /// Raw, `ComponentId`-keyed counterpart to [`Self::register_gpu_buffer`]
-    /// + [`GpuBufferDispatch::write_rows_raw`], for callers that only have a
+    /// Raw, `ComponentId`-keyed counterpart to [`Self::register_gpu_buffer`] and
+    /// [`GpuBufferDispatch::write_rows_raw`], for callers that only have a
     /// `ComponentId` at hand (not the concrete `T`) — e.g. a generic helper
     /// walking `GpuColumnSet::gpu_columns()`'s per-field metadata, which
     /// carries each field's `TypeToken`/`ComponentId` but not its Rust type.

@@ -49,7 +49,7 @@ pub use pulsar_scenedb::residency::*;
 #[allow(unused_imports)]
 use crate::imps::*;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Mutex, Weak};
 
 
 

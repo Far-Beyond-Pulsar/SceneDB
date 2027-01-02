@@ -169,7 +169,7 @@ fn begin(
     if let Some(held) = table.slots.get(&store_key) {
         if held.revision == request.revision
             && held.first_level != NOT_RESIDENT
-            && base.as_ref().map_or(true, |(_, first)| held.first_level < *first)
+            && base.as_ref().is_none_or(|(_, first)| held.first_level < *first)
         {
             if let Ok(store) = texture_store.read() {
                 if let Some(texture) = store.imp_texture(held.slot) {
@@ -492,7 +492,7 @@ pub fn release(mirror: &GpuMirrorHandle, asset: AssetId) -> usize {
 fn forget_user(table: &mut Table, store: &Arc<Store>, asset: AssetId, only: Option<u64>) {
     let me = Arc::downgrade(store);
     table.devices.retain(|(_, shared_asset, shared_variant), shared| {
-        if *shared_asset == asset && only.map_or(true, |variant| variant == *shared_variant) {
+        if *shared_asset == asset && only.is_none_or(|variant| variant == *shared_variant) {
             shared.users.retain(|user| !user.ptr_eq(&me));
         }
         !shared.users.is_empty()
@@ -525,7 +525,7 @@ fn evict_matching(mirror: &GpuMirrorHandle, asset: AssetId, only: Option<u64>) -
         .filter(|(store, held, variant)| {
             *store == store_address
                 && *held == asset
-                && only.map_or(true, |only| only == *variant)
+                && only.is_none_or(|only| only == *variant)
         })
         .copied()
         .collect();
@@ -589,8 +589,8 @@ pub fn trim(
     let (old_width, old_height) = (shared.texture.width(), shared.texture.height());
     let aligned = |level: u32| {
         let delta = level - shared.first_level;
-        (old_width >> delta).max(1) % block_width == 0
-            && (old_height >> delta).max(1) % block_height == 0
+        (old_width >> delta).max(1).is_multiple_of(block_width)
+            && (old_height >> delta).max(1).is_multiple_of(block_height)
     };
     let Some(first) = (shared.first_level + 1..=wanted).rev().find(|level| aligned(*level)) else {
         return Ok(TrimOutcome::NotBlockAligned);
@@ -628,7 +628,6 @@ pub fn trim(
     };
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("scenedb texture trim"),
-        ..Default::default()
     });
     for level in 0..desc.mip_level_count {
         let extent = wgpu::Extent3d {
@@ -719,6 +718,7 @@ pub fn advance(
 /// totals. When the device already has the revision at the same level or a
 /// finer one (another store got there first), that record stays, and the owner's
 /// slot is switched to it: the coarser texture the owner just made is dropped.
+#[expect(clippy::too_many_arguments, reason = "one publish step; a struct would only rename the arguments")]
 fn publish_shared(
     device_key: Key,
     revision: u64,
@@ -740,7 +740,7 @@ fn publish_shared(
         let still_waiting = owner.strong_count() != 0
             && table.slots.get(&owner_key).is_some_and(|held| {
                 held.revision == revision
-                    && ticket.map_or(true, |ticket| {
+                    && ticket.is_none_or(|ticket| {
                         held.pending.is_some_and(|pending| pending.ticket == ticket)
                     })
             });

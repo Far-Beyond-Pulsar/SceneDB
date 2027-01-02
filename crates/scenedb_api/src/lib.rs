@@ -45,8 +45,8 @@
 //! with serial-pinned eviction and recycled-region tail scrub, no-alloc
 //! `query_*_in` harvest seams, `HarvestPipeline`/DEI dense compaction, lease
 //! timeout/revocation) **complete** — verified by Test 10 (lease
-//! timeout/revocation), Test 12 (DEI scalar
-//! + AVX2 bit-identity), the D2-tail carry-forward (recycled-region
+//! timeout/revocation), Test 12 (DEI scalar + AVX2
+//! bit-identity), the D2-tail carry-forward (recycled-region
 //! generation scrub), and eviction serial-pinning, on top of the α suites
 //! above. M3-α (wgpu-30 alignment, `SceneDbBinding` seam) **complete** —
 //! `gpu` feature migrated onto upstream crates.io `wgpu = "30"` (own dep;

@@ -159,6 +159,7 @@ pub struct MeshRegistry {
 }
 
 impl MeshRegistry {
+    #[expect(clippy::len_without_is_empty, reason = "len counts the slots given out; nothing asks whether there are none")]
     pub fn len(&self) -> u32 {
         self.entries.len() as u32
     }
@@ -263,6 +264,7 @@ pub struct ClusterBuffer {
 }
 
 impl ClusterBuffer {
+    #[expect(clippy::len_without_is_empty, reason = "len counts the slots given out; nothing asks whether there are none")]
     pub fn len(&self) -> u32 {
         self.nodes.len() as u32
     }
@@ -398,6 +400,7 @@ pub struct MeshletBuffer {
 }
 
 impl MeshletBuffer {
+    #[expect(clippy::len_without_is_empty, reason = "len counts the slots given out; nothing asks whether there are none")]
     pub fn len(&self) -> u32 {
         self.entries.len() as u32
     }
@@ -546,6 +549,7 @@ pub struct MaterialRegistry {
 }
 
 impl MaterialRegistry {
+    #[expect(clippy::len_without_is_empty, reason = "len counts the slots given out; nothing asks whether there are none")]
     pub fn len(&self) -> u32 {
         self.entries.len() as u32
     }
@@ -704,6 +708,7 @@ pub type UploadPriorityFn<'a> = dyn Fn(u128) -> f32 + 'a;
     /// The copy from the base texture, encoded when the upload was staged and
     /// submitted once, before the first band.
     #[doc(hidden)] pub copy: Option<wgpu::CommandBuffer>,
+    #[allow(clippy::type_complexity, reason = "a boxed callback, named by its field")]
     #[doc(hidden)] pub on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
 }
 
@@ -716,6 +721,7 @@ pub struct CompletedUpload {
     /// The texture's handle.
     #[doc(hidden)] pub slot: u32,
     #[doc(hidden)] pub texture: wgpu::Texture,
+    #[allow(clippy::type_complexity, reason = "a boxed callback, named by its field")]
     #[doc(hidden)] pub on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>,
 }
 
@@ -1054,6 +1060,7 @@ pulsar_boundary::boundary! {
         /// ignored and everything is written. Textures made here carry `COPY_SRC`
         /// and `COPY_DST` in addition to the descriptor's usage, so they can be a
         /// base. `on_complete` runs from [`CompletedUpload::run`], not under the lock.
+        #[allow(clippy::too_many_arguments, clippy::type_complexity, reason = "the signature of the boundary entry")]
         pub fn register_mips_staged(&mut self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>, source: Arc<dyn MipSource>, replace: Option<u32>, key: u128, on_complete: Option<Box<dyn FnOnce(&wgpu::Texture) + Send + Sync>>, base: Option<(wgpu::Texture, i32)>, first_level: u32) -> Result<u32, TextureError>;
         /// A whole texture over `desc`'s levels, made and written before the call
         /// returns, touching no store: the CPU-heavy half of an in-place change of

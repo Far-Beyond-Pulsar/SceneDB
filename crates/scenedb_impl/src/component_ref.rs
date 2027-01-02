@@ -16,13 +16,10 @@ pub use pulsar_scenedb::component_ref::*;
 #[allow(unused_imports)]
 use crate::imps::*;
 use std::any::Any;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::marker::PhantomData;
 
-use crate::component::{component_id, Component, ComponentId};
+use crate::component::ComponentId;
 use crate::entity::Entity;
-use crate::mut_guard::{Mut, MutDyn};
+use crate::mut_guard::MutDyn;
 use crate::world::World;
 
 
